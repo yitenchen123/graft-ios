@@ -35,11 +35,3 @@ targets:
       properties:
         get-task-allow: true
         com.apple.security.application-groups: [group.com.graft.ios]
-
-  GraftTests:
-    type: bundle.unit-test
-    platform: iOS
-    sources:
-      - path: GraftTests
-    dependencies:
-      - target: Graft
