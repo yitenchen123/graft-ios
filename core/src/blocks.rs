@@ -182,7 +182,7 @@ impl BlockEngine {
         for w in words {
             bytes.extend_from_slice(&w.to_le_bytes());
         }
-        self.vm.mem.map(base, bytes);
+        self.vm.mem.map(base, bytes)?;
         self.vm.cpu.pc = base;
         self.vm.cpu.sp = base + 0x1000;
         self.run(max_steps)
