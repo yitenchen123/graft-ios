@@ -24,6 +24,14 @@ targets:
     platform: iOS
     sources:
       - path: Graft
+        excludes:
+          - Core
+    # Rust core static library, downloaded by CI into Graft/Core/libgraft_core.a.
+    # Declared as an implicit framework so xcodegen does not require the binary
+    # to exist at generate time (it is fetched by CI before xcodebuild).
+    dependencies:
+      - framework: Graft/Core/libgraft_core.a
+        implicit: true
     settings:
       base:
         INFOPLIST_FILE: Graft/Info.plist
