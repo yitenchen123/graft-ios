@@ -62,12 +62,21 @@ pub fn classify(word: u32) -> Option<PassthroughStop> {
 /// Emit a native passthrough block from guest words.
 ///
 /// Copies words verbatim until the first non-passthrough instruction, the
-/// first decode failure, or `max` words. Returns the emitted native words and
-/// the reason the block stopped (`None` = exhausted the input cleanly).
+/// first decode failure, or `max` words. `RET` is included in the output as a
+/// native return-to-host terminator (the block still stops there). Returns the
+/// emitted native words and the reason the block stopped (`None` = exhausted
+/// the input cleanly).
 pub fn emit_block(guest_words: &[u32], max: usize) -> (Vec<u32>, Option<PassthroughStop>) {
     let mut out = Vec::with_capacity(guest_words.len().min(max));
     for &w in guest_words.iter().take(max) {
+        // RET is a block terminator but is natively executable: it returns to
+        // the host caller. Keep it in the emitted code, then stop the block.
+        let is_ret = matches!(decode(w), Ok(Insn::Ret(_)));
         if let Some(stop) = classify(w) {
+            if is_ret {
+                out.push(w);
+                return (out, Some(stop));
+            }
             return (out, Some(stop));
         }
         out.push(w);
@@ -256,6 +265,16 @@ mod tests {
             JitBackend::Native => assert_eq!(result, Some(42), "JIT self-check must return 42"),
             JitBackend::Unavailable => assert_eq!(result, None),
         }
+    }
+
+    #[test]
+    fn emitted_block_matches_selfcheck_bytes() {
+        // End-to-end proof that the passthrough emitter produces executable
+        // native code: feed guest words through emit_block, and the result must
+        // equal the hand-assembled self-check that we actually jump into.
+        let (code, stop) = emit_block(&SELFCHECK, 16);
+        assert_eq!(stop, Some(PassthroughStop::Branch), "ret terminates the block");
+        assert_eq!(code, SELFCHECK.to_vec(), "emitter must pass native words through verbatim");
     }
 
     #[test]

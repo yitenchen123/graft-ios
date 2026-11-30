@@ -8,7 +8,7 @@ Graft 是一个**开源、可自研**的 iOS 运行时项目，目标是在 iPho
 
 **这是一个结构完整的工程骨架（skeleton），不是可运行的成品。**
 
-- ✅ 核心模块有**真实、可编译、带单元测试**的代码（Rust core：41 项单测 + 2 doc 测试全过）
+- ✅ 核心模块有**真实、可编译、带单元测试**的代码（Rust core：42 项单测 + 2 doc 测试全过）
 - ✅ **JIT 地基**（参考 Henge/Husk）：ARM64 同构直通 + `movz w0,#42` 真实自检 + 三设备授权路径（越狱 / 调试器 bless / iOS 27 自配对）
 - ✅ **执行链路已跑通真实 ARM64 ELF**：单步解释器（M1）与无 JIT 块解释器（M2.5）都能执行 `hello.elf` 并经 FFI 返回输出
 - ✅ syscall 分发层（M2）：`openat/read/write/close/brk` + fd 表，固件跑通 `brk→openat→read→write→exit`
