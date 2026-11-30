@@ -1,0 +1,8 @@
+[package]
+name = "aotc"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Graft AOT compiler driver: scans Android ELF/OAT libraries and emits a translation manifest for the iOS build"
+
+[dependencies]

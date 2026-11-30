@@ -1,0 +1,45 @@
+# XcodeGen project spec — generate Graft.xcodeproj with: xcodegen generate
+name: Graft
+options:
+  deploymentTarget:
+    iOS: "16.0"
+  groupSortPosition: top
+
+settings:
+  base:
+    PRODUCT_BUNDLE_IDENTIFIER: com.graft.ios
+    MARKETING_VERSION: 0.1.0
+    CURRENT_PROJECT_VERSION: 1
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    SWIFT_VERSION: "5.9"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    SUPPORTS_MACCATALYST: false
+    CODE_SIGN_STYLE: Manual
+    DEVELOPMENT_TEAM: ""
+    ENABLE_BITCODE: false
+
+targets:
+  Graft:
+    type: application
+    platform: iOS
+    sources:
+      - path: Graft
+    settings:
+      base:
+        INFOPLIST_FILE: Graft/Info.plist
+        # get-task-allow enables JIT when signed with a debug/enterprise cert.
+        # On jailbroken devices (TrollStore) JIT is available without it.
+        CODE_SIGN_ENTITLEMENTS: Graft/Graft.entitlements
+    entitlements:
+      path: Graft/Graft.entitlements
+      properties:
+        get-task-allow: true
+        com.apple.security.application-groups: [group.com.graft.ios]
+
+  GraftTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: GraftTests
+    dependencies:
+      - target: Graft

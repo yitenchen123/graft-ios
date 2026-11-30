@@ -1,0 +1,20 @@
+[package]
+name = "graft-core"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Graft runtime core: Linux ABI compatibility + AOT/JIT hybrid translation engine for running Android on iOS"
+
+[lib]
+name = "graft_core"
+crate-type = ["staticlib", "rlib"]
+
+# Keep the core dependency-light on purpose: it must cross-compile to
+# aarch64-apple-ios with no C toolchain beyond the iOS SDK.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

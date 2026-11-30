@@ -1,0 +1,96 @@
+name: Build Graft
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "签名通道"
+        required: true
+        default: "trollstore"
+        type: choice
+        options: [trollstore, enterprise, apple-id]
+      dry_run:
+        description: "仅构建不发布"
+        required: false
+        default: true
+        type: boolean
+
+  push:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  core:
+    name: Rust core (unit tests + iOS staticlib)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust iOS target
+        run: |
+          rustup target add aarch64-apple-ios
+          rustup target add aarch64-apple-darwin
+
+      - name: Test core on host
+        working-directory: core
+        run: cargo test --verbose
+
+      - name: Build aotc host tool
+        working-directory: tools/aotc
+        run: cargo build --release
+
+      - name: Cross-compile core for iOS
+        working-directory: core
+        run: cargo build --release --target aarch64-apple-ios
+
+      - name: Upload static library
+        uses: actions/upload-artifact@v4
+        with:
+          name: graft-core-ios
+          path: core/target/aarch64-apple-ios/release/libgraft_core.a
+
+  ipa:
+    name: Build IPA (${{ inputs.channel || 'trollstore' }})
+    runs-on: macos-14
+    needs: core
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download core static library
+        uses: actions/download-artifact@v4
+        with:
+          name: graft-core-ios
+          path: app/Graft/Core
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: app
+        run: xcodegen generate
+
+      - name: Build unsigned app
+        working-directory: app
+        run: |
+          xcodebuild -project Graft.xcodeproj \
+            -scheme Graft \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package IPA
+        working-directory: app
+        run: |
+          mkdir -p Payload ipa
+          cp -R build/Build/Products/Release-iphoneos/Graft.app Payload/
+          zip -qry ipa/Graft.ipa Payload
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Graft-${{ inputs.channel || 'trollstore' }}
+          path: app/ipa/Graft.ipa
