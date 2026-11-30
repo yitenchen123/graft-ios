@@ -81,12 +81,14 @@ jobs:
       - name: Build unsigned app
         working-directory: app
         run: |
+          LIB="$PWD/Graft/Core/libgraft_core.a"
           xcodebuild -project Graft.xcodeproj \
             -scheme Graft \
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
+            OTHER_LDFLAGS="$(inherited) $LIB" \
             build
 
       - name: Package IPA

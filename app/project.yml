@@ -25,9 +25,10 @@ targets:
     sources:
       - path: Graft
         excludes:
-          - Core/README.md
-    # Graft/Core/libgraft_core.a (downloaded by CI) is picked up from sources:
-    # XcodeGen treats .a files as static libraries and links them by full path.
+          - Core
+    # Graft/Core/libgraft_core.a (downloaded by CI) is linked explicitly via
+    # OTHER_LDFLAGS with an absolute path in the workflow, because XcodeGen
+    # does not emit .a files found under sources into the link file list.
     settings:
       base:
         INFOPLIST_FILE: Graft/Info.plist
