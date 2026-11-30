@@ -114,7 +114,7 @@ impl Memory {
         Ok(())
     }
 
-    fn read_u32(&self, addr: u64) -> Result<u32, InterpError> {
+    pub fn read_u32(&self, addr: u64) -> Result<u32, InterpError> {
         if addr % 4 != 0 {
             return Err(InterpError::BadAlignment(addr));
         }
@@ -163,11 +163,22 @@ impl Vm {
         Ok(())
     }
 
-    /// Execute exactly one instruction.
+    /// Execute exactly one instruction (fetch + decode + execute).
     pub fn step(&mut self) -> Result<(), InterpError> {
         let pc = self.cpu.pc;
         let insn = self.mem.read_u32(pc)?;
         let decoded = decode(insn)?;
+        self.exec_one(decoded, pc)
+    }
+
+    /// Execute one *pre-decoded* instruction at `pc`, updating PC.
+    ///
+    /// This is the shared execution kernel used by both `step` (M1) and the
+    /// block interpreter (M3). Keeping a single kernel means the interpreter
+    /// and block engine can never drift in semantics. `insn_word` is only used
+    /// for diagnostics on invalid encodings.
+    pub fn exec_one(&mut self, decoded: Insn, pc: u64) -> Result<(), InterpError> {
+        let insn_word = self.mem.read_u32(pc).unwrap_or(0);
         // Default: sequential flow. Branch instructions override `next`.
         let mut next = pc.wrapping_add(4);
         match decoded {
@@ -177,7 +188,7 @@ impl Vm {
                     0 => !shifted,                       // MOVN
                     2 => shifted,                        // MOVZ
                     3 => (read_reg(&self.cpu, rd as u8, sf) & !(0xffffu64 << (hw * 16))) | shifted, // MOVK
-                    _ => return Err(InterpError::InvalidInstruction(insn)),
+                    _ => return Err(InterpError::InvalidInstruction(insn_word)),
                 };
                 write_reg(&mut self.cpu, rd as u8, val, sf);
             }
@@ -206,6 +217,21 @@ impl Vm {
             Insn::AddSub { sf, sub, set_flags, imm12, shift, rn, rd } => {
                 let a = read_reg(&self.cpu, rn as u8, sf);
                 let b = (imm12 as u64) << (shift * 12);
+                let result = if sub { a.wrapping_sub(b) } else { a.wrapping_add(b) };
+                write_reg(&mut self.cpu, rd as u8, result, sf);
+                if set_flags {
+                    self.cpu.n = (result as i64) < 0;
+                    self.cpu.z = result == 0;
+                    self.cpu.c = if sub { a >= b } else { result < a };
+                    self.cpu.v = false;
+                }
+            }
+            Insn::AddSubReg { sf, sub, set_flags, shift, rm, imm6, rn, rd } => {
+                if shift != 0 || imm6 != 0 {
+                    return Err(InterpError::Unsupported("shifted add/sub register"));
+                }
+                let a = read_reg(&self.cpu, rn as u8, sf);
+                let b = read_reg(&self.cpu, rm as u8, sf);
                 let result = if sub { a.wrapping_sub(b) } else { a.wrapping_add(b) };
                 write_reg(&mut self.cpu, rd as u8, result, sf);
                 if set_flags {
@@ -359,6 +385,8 @@ pub enum Insn {
     LogicalReg { sf: bool, opc: u32, shift: u32, rn: u32, rm: u32, rd: u32 },
     Adr { adrp: bool, rd: u32, imm: i64 },
     AddSub { sf: bool, sub: bool, set_flags: bool, imm12: u32, shift: u32, rn: u32, rd: u32 },
+    /// ADD/SUB (shifted register) — required by virtually every real guest.
+    AddSubReg { sf: bool, sub: bool, set_flags: bool, shift: u32, rm: u32, imm6: u32, rn: u32, rd: u32 },
     Svc(u32),
     Nop,
     Ret(u32),
@@ -413,6 +441,20 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             set_flags: (insn >> 29) & 1 == 1,
             imm12: (insn >> 10) & 0xfff,
             shift: (insn >> 22) & 0x3,
+            rn: (insn >> 5) & 0x1f,
+            rd: insn & 0x1f,
+        });
+    }
+    // ADD/SUB (shifted register): sf op S 01011 shift 0 Rm imm6 Rn Rd
+    // bit21 must be 0 (extended-register variant uses 1).
+    if (insn >> 24) & 0x1f == 0x0b && (insn >> 21) & 1 == 0 {
+        return Ok(Insn::AddSubReg {
+            sf: (insn >> 31) & 1 == 1,
+            sub: (insn >> 30) & 1 == 1,
+            set_flags: (insn >> 29) & 1 == 1,
+            shift: (insn >> 22) & 0x3,
+            rm: (insn >> 16) & 0x1f,
+            imm6: (insn >> 10) & 0x3f,
             rn: (insn >> 5) & 0x1f,
             rd: insn & 0x1f,
         });

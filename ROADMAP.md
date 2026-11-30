@@ -1,7 +1,7 @@
 # Graft 路线图
 
 > 诚实说明：这是数年量级的开源工程。下面按"可验证的里程碑"拆分，每完成一个都有明确产出。
-> 当前完成度：**M1（最小执行闭环）✅**。
+> 当前完成度：**M2（最小 Linux ABI）+ M2.5（无 JIT 块解释器）+ M5 镜像 groundwork ✅**。
 
 ## 已完成
 
@@ -28,13 +28,35 @@
 - **验收**：真实静态 AArch64 ELF 调用 `write(1,"hello\n",6)` 经 FFI 输出 `hello\n`，exit 0 ✅
 - **仍缺**（留待 M1.5/JIT 阶段）：`xmem` 双视图在 JIT 设备上真正跳入执行；AOT 单元的实际代码生成
 
-### M2 — 最小 Linux ABI（下一步）
+### M2 — 最小 Linux ABI ✅（核心部分）
 **目标**：让一个静态链接的 ARM64 Linux 二进制跑起来。
-- [ ] Binder  userspace 消息总线接通（Mach msg / local socket）
-- [ ] property trie 精确构造 + `__system_property_get` 可用
-- [ ] futex WAIT/WAKE/PI 完整语义
-- [ ] syscall 转发层：文件/内存/线程/时间
-- **验收**： toybox `sh` 在客体里执行 `echo`、读写文件
+- [x] syscall 转发层：`write/read/openat/close/exit/getpid/gettid/brk` + 信号 no-op；未知 syscall 返回 ENOSYS
+- [x] 用户态 fd 表 `GuestFs`：stdio 捕获、内存文件、读写光标（可预置客体文件）
+- [x] AArch64 解释器补 logical shifted-register（MOV 寄存器别名），修复 XZR vs SP（reg31）
+- [x] `Memory::read/write` checked_add 防溢出
+- [x] 更完整指令子集与 ENOSYS 兜底（28 项单测 + 1 doc 测试全过）
+- **验收**：真实 ARM64 固件 `syscalls.elf` 跑通 `brk→openat→read→write→exit`，输出 `M2-OK\n` ✅
+- **仍缺**：Binder userspace 消息总线接通（Mach msg / local socket）、property trie 精确构造与 `__system_property_get`、futex WAIT/WAKE/PI 完整语义、线程/时钟 syscall。这些是让 toybox `sh` 完整跑 `echo` 的后续工作。
+
+### M5 groundwork — 安卓镜像接入 ✅
+**目标**：让 App 真正能校验/挂载镜像，并暴露 AOT/JIT 能力。
+- [x] EROFS 超级块校验（经典 magic + mkfs≥1.7 的 v2 布局，偏移 1024）+ overlay 挂载规划
+- [x] FFI：`graft_validate_image` / `graft_validate_image_file` / `graft_capabilities`（bit0 AOT / bit1 JIT / bit2 解释器）
+- [x] Swift `GuestBoot` 真正校验 `system.erofs` 并回报能力位；`RuntimeEngine` 传入引擎位掩码
+- [x] `tools/image/build-rootfs.sh`（mkfs.erofs）+ 文档：最小镜像 vs 完整 AOSP 两条路径
+- [x] 真实生成的 erofs fixture，校验测试通过
+- **仍缺**：完整 AOSP rootfs（数百 MB，需数小时构建）；真正的内核态 overlay 挂载（当前是规划字符串）
+
+### M2.5 — 无 JIT 块解释器 ✅
+**目标**：在免 JIT 设备上提供比单步解释快得多的执行路径（复刻 Twoyi `blocks` / Andarium Gadget 思路）。
+- [x] `blocks.rs`：把 guest AArch64 预解码成基本块（`DecodedBlock`，纯数据、零可执行内存，天然过审）
+- [x] 256 槽 L1 解码缓存（FIFO 驱逐）+ block 尾链接统计，命中即跳过重复 fetch/decode
+- [x] 共享执行内核：从 `Vm::step` 抽出 `exec_one(decoded, pc)`，单步与块执行语义零漂移
+- [x] 解释器补 AArch64 ADD/SUB 寄存器指令（真实代码必需）
+- [x] FFI `graft_run_elf_block` + Swift `GraftFFI.runELFBlock`（回传 L1 命中/未命中）
+- [x] 循环固件验证热路径反复命中缓存；真实 `hello.elf` 经块引擎输出 `hello\n`
+- **验收**：`hello.elf` 块解释器输出 `hello\n` exit 0；热循环 `block_hits ≥ 7`（33 单测 + 2 doc 测试全过）✅
+- **仍缺**：块级 AOT 身份绑定（命中 AOT 单元直接跳翻译码）、跨块常量传播。这是 M3 之后与 ART 结合时再做。
 
 ### M3 — ART 与 DEX
 **目标**：运行一个纯 Java 的 Android App。

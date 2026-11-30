@@ -75,10 +75,37 @@ enum GraftFFI {
         return GuestResult(output: text, exitCode: exitCode, errorCode: errCode)
     }
 
+    /// Load and execute an ELF with the pure-data block interpreter (no JIT,
+    /// always available on stock iOS). `blockHits`/`blockMisses` report L1
+    /// decoded-block cache activity so the UI can prove the fast path engages.
+    static func runELFBlock(_ bytes: [UInt8], maxSteps: UInt64 = 1_000_000) -> GuestResult {
+        var exitCode: Int32 = -1
+        var errCode: Int32 = -1
+        var stats: UInt64 = 0
+        let out = bytes.withUnsafeBytes { raw in
+            graft_run_elf_block(
+                raw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                bytes.count,
+                maxSteps,
+                &exitCode,
+                &errCode,
+                &stats
+            )
+        }
+        defer { graft_string_free(out) }
+        let text = out.map { String(cString: $0) } ?? ""
+        let hits = UInt32(truncatingIfNeeded: stats >> 32)
+        let misses = UInt32(truncatingIfNeeded: stats)
+        return GuestResult(output: text, exitCode: exitCode, errorCode: errCode,
+                           blockHits: UInt64(hits), blockMisses: UInt64(misses))
+    }
+
     struct GuestResult {
         let output: String
         let exitCode: Int32
         let errorCode: Int32
+        var blockHits: UInt64 = 0
+        var blockMisses: UInt64 = 0
         var succeeded: Bool { errorCode == 0 }
     }
 
@@ -126,6 +153,16 @@ private func graft_run_elf(
     _ maxSteps: UInt64,
     _ exitCode: UnsafeMutablePointer<Int32>?,
     _ errCode: UnsafeMutablePointer<Int32>?
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("graft_run_elf_block")
+private func graft_run_elf_block(
+    _ elfBytes: UnsafePointer<UInt8>?,
+    _ len: Int,
+    _ maxSteps: UInt64,
+    _ exitCode: UnsafeMutablePointer<Int32>?,
+    _ errCode: UnsafeMutablePointer<Int32>?,
+    _ blockStats: UnsafeMutablePointer<UInt64>?
 ) -> UnsafeMutablePointer<CChar>?
 
 @_silgen_name("graft_capabilities")

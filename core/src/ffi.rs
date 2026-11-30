@@ -4,7 +4,7 @@
 //! heap-allocated `*mut c_char` that Swift frees with `graft_string_free`.
 //! No Rust types cross the boundary.
 
-use crate::{aot::{Engine, Unit}, loader, ExecutionMode, VERSION};
+use crate::{aot::{Engine, Unit}, blocks::BlockEngine, loader, ExecutionMode, VERSION};
 use std::ffi::{c_char, c_int, CString};
 
 /// Opaque handle returned to Swift for the engine instance.
@@ -130,6 +130,60 @@ pub unsafe extern "C" fn graft_run_elf(
     }
 }
 
+/// Execute an ELF with the block interpreter (pure-data, no JIT). Identical
+/// contract to `graft_run_elf`, plus `block_stats` optionally receives a
+/// JSON-ish packed value: `(hits << 32) | misses` for verifying cache use.
+#[no_mangle]
+pub unsafe extern "C" fn graft_run_elf_block(
+    elf_bytes: *const u8,
+    len: usize,
+    max_steps: u64,
+    exit_code: *mut c_int,
+    err_code: *mut c_int,
+    block_stats: *mut u64,
+) -> *mut c_char {
+    let result = (|| -> Result<(crate::interp::Vm, u64), c_int> {
+        if elf_bytes.is_null() {
+            return Err(-1);
+        }
+        let bytes = std::slice::from_raw_parts(elf_bytes, len);
+        let vm = loader::load(bytes).map_err(|_| -2)?;
+        let mut engine = BlockEngine::from_vm(vm);
+        let stats = engine.run(max_steps).map_err(|_| -3)?;
+        let packed = ((stats.block_hits & 0xffff_ffff) << 32) | (stats.block_misses & 0xffff_ffff);
+        Ok((engine.into_vm(), packed))
+    })();
+
+    match result {
+        Ok((vm, packed)) => {
+            if !exit_code.is_null() {
+                *exit_code = vm.exited.unwrap_or(0);
+            }
+            if !err_code.is_null() {
+                *err_code = 0;
+            }
+            if !block_stats.is_null() {
+                *block_stats = packed;
+            }
+            let mut safe: Vec<u8> = vm.output.clone();
+            safe.retain(|&b| b != 0);
+            CString::new(safe).unwrap_or_else(|_| CString::new("").unwrap()).into_raw()
+        }
+        Err(code) => {
+            if !exit_code.is_null() {
+                *exit_code = -1;
+            }
+            if !err_code.is_null() {
+                *err_code = code;
+            }
+            if !block_stats.is_null() {
+                *block_stats = 0;
+            }
+            CString::new("").unwrap().into_raw()
+        }
+    }
+}
+
 /// Validate an Android guest EROFS image. `image` points to the whole image
 /// (or at least its first 1036 bytes); `len` is the number of readable bytes
 /// and `size` is the full file size. Returns 1 if valid, 0 if bad, -1 on null.
@@ -204,6 +258,24 @@ mod tests {
         assert_eq!(exit_code, 0);
         let text = unsafe { CStr::from_ptr(out).to_str().unwrap().to_string() };
         assert_eq!(text, "hello\n");
+        unsafe { graft_string_free(out) };
+    }
+
+    #[test]
+    fn runs_hello_elf_through_block_interpreter() {
+        let elf = include_bytes!("../tests/fixtures/hello.elf");
+        let mut exit_code: c_int = -99;
+        let mut err_code: c_int = -99;
+        let mut stats: u64 = 0;
+        let out = unsafe {
+            graft_run_elf_block(elf.as_ptr(), elf.len(), 100, &mut exit_code, &mut err_code, &mut stats)
+        };
+        assert_eq!(err_code, 0, "block engine should execute the ELF");
+        assert_eq!(exit_code, 0);
+        let text = unsafe { CStr::from_ptr(out).to_str().unwrap().to_string() };
+        assert_eq!(text, "hello\n");
+        let misses = stats & 0xffff_ffff;
+        assert!(misses >= 1, "at least one block must be decoded");
         unsafe { graft_string_free(out) };
     }
 
