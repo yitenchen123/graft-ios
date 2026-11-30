@@ -1,7 +1,7 @@
 # Graft 路线图
 
 > 诚实说明：这是数年量级的开源工程。下面按"可验证的里程碑"拆分，每完成一个都有明确产出。
-> 当前完成度：**M0（骨架）✅**。
+> 当前完成度：**M1（最小执行闭环）✅**。
 
 ## 已完成
 
@@ -14,14 +14,21 @@
 
 ## 进行中 / 下一步
 
-### M1 — 最小执行闭环（建议下一个目标）
-**目标**：跑通一段 AOT 翻译的 ARM64 代码，验证执行链路。
-- [ ] 接入一个开源二进制翻译后端（如 `binaryen`/自研 DBT），把单个 `libc.so` 函数翻译为 ARM64
-- [ ] `xmem` 双视图内存在 JIT 设备上真正分配并跳入执行
-- [ ] 解释器覆盖翻译失败的路径
-- **验收**： guest 调用 `printf("hello")` 在 iOS 上输出
+### M1 — 最小执行闭环 ✅
+**目标**：跑通一段真实 ARM64 代码，验证完整执行链路。
 
-### M2 — 最小 Linux ABI
+方向修正：原计划"接入 binaryen 做二进制翻译"不成立——binaryen 是 WASM 工具而非 ARM64 DBT，且 iOS 设备本身就是 ARM64，客体代码与宿主同指令集，无需逐指令翻译。真正缺的是 Linux ABI（syscall/ELF 加载/进程启动）。据此改为构建 AArch64 解释器作为正确性地基（同时也是 iOS 上的 interpreter fallback 路径）。
+
+- [x] AArch64 解释器：MOVZ/MOVN/MOVK、ADR/ADRP、ADD/SUB、B/BL/B.cond/CBZ、LDR/STR、RET、SVC
+- [x] ELF 加载器：PT_LOAD 映射 + bss 零填充 + 入口设置（真实固件 `hello.elf`）
+- [x] Syscall 转发：write(1/2) 捕获输出、exit、getpid
+- [x] 动态段解析：PT_DYNAMIC → DT_NEEDED/DT_STRTAB/DT_RELA（真实固件 `dyn.so`）
+- [x] FFI 入口：`graft_run_elf()` → Swift 拿到客体 stdout（20 项单测 + 1 doc 测试全过）
+- [x] 可复现固件：`tests/fixtures/make_fixtures.py`
+- **验收**：真实静态 AArch64 ELF 调用 `write(1,"hello\n",6)` 经 FFI 输出 `hello\n`，exit 0 ✅
+- **仍缺**（留待 M1.5/JIT 阶段）：`xmem` 双视图在 JIT 设备上真正跳入执行；AOT 单元的实际代码生成
+
+### M2 — 最小 Linux ABI（下一步）
 **目标**：让一个静态链接的 ARM64 Linux 二进制跑起来。
 - [ ] Binder  userspace 消息总线接通（Mach msg / local socket）
 - [ ] property trie 精确构造 + `__system_property_get` 可用
@@ -63,7 +70,8 @@
 
 | 里程碑 | 越狱 iPhone X / iOS 16.7 | 17 Pro Max / iOS 26.3 |
 |---|---|---|
-| M0–M2 | ✅（无沙盒，JIT 天然可用） | ✅（纯 AOT 路径） |
+| M0–M1 | ✅（解释器链路通用，无需 JIT） | ✅（解释器链路通用，无需 JIT） |
+| M2 | ✅（无沙盒，JIT 天然可用） | ✅（纯 AOT 路径） |
 | M3–M4 | ✅ | ✅（AOT + 可选 JIT） |
 | M5–M6 | ✅（A11 性能受限） | ✅（A19 Pro + 120Hz） |
 

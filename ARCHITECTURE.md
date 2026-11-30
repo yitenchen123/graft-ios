@@ -89,10 +89,14 @@ Android 代码按 bionic 编译，绝不能静默回落到 Darwin 同名导出�
 | `MetalDisplay` | display.metal + MoltenVK | KosmicKrisp + Zink |
 | 无（用户态 VMA） | 48-bit VMA | 固定 48 GiB 内核窗口（需 EVA） |
 
-## 7. 已知限制（当前骨架）
+## 7. 已知限制（M1 完成后）
 
-- 翻译后端（ELF→ARM64 的实际指令翻译）尚未接入，`aotc` 目前只做单元选择。
-- 客体 rootfs（system.erofs）未随骨架提供，需单独构建 AOSP。
+- **执行链路已通**：AArch64 解释器 (`interp.rs`) + ELF 加载器 (`loader.rs`) 能跑真实静态 ELF 并经 `graft_run_elf()` 返回 stdout，验收固件 `hello.elf` 输出 `hello\n`。
+- **方向修正**：iOS 是 ARM64，客体代码与宿主同指令集，不需要逐指令二进制翻译。原"binaryen DBT"方案已废弃；解释器是正确性地基，AOT 仅作为性能叠加（构建期把代码编入签名 `__TEXT`）。
+- 解释器当前覆盖 M1 指令子集，浮点/SIMD/原子/更多 syscall 待 M2+ 补齐。
+- `xmem` 双视图内存尚未在 JIT 设备上真正跳入执行（AOT 代码生成未接入）。
+- 动态段已解析（DT_NEEDED/DT_STRTAB/DT_RELA），但**重定位实际应用**与符号绑定待 M2。
+- 客体 rootfs（system.erofs）未随工程提供，需单独构建 AOSP。
 - Binder/futex 目前是数据结构与分派框架，具体 syscall 实现待补。
 - 未做 DEX 验证与 binary XML 解码。
 

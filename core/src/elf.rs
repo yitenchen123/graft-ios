@@ -12,11 +12,18 @@ pub const ET_DYN: u16 = 3;
 pub const EM_AARCH64: u16 = 183;
 pub const PT_LOAD: u32 = 1;
 pub const PT_DYNAMIC: u32 = 2;
-pub const DT_NEEDED: i64 = 1;
 pub const DT_NULL: i64 = 0;
+pub const DT_NEEDED: i64 = 1;
+pub const DT_STRTAB: i64 = 5;
+pub const DT_SYMTAB: i64 = 6;
+pub const DT_STRSZ: i64 = 10;
+pub const DT_RELA: i64 = 7;
+pub const DT_RELASZ: i64 = 8;
+pub const DT_JMPREL: i64 = 23;
+pub const DT_PLTRELSZ: i64 = 2;
 
 /// Parsed ELF header (the 64-byte e_ident + fields we care about).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct ElfHeader {
     pub etype: u16,
     pub machine: u16,
@@ -52,11 +59,37 @@ pub enum ElfError {
 }
 
 /// A parsed ELF image, ready for mapping.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct ElfImage {
     pub header: ElfHeader,
     pub loads: Vec<LoadSegment>,
+    /// Sonames referenced via DT_NEEDED, decoded from .dynstr.
     pub needed: Vec<String>,
+    /// Virtual address of the dynamic string table (DT_STRTAB).
+    pub strtab_vaddr: Option<u64>,
+    /// Size of the dynamic string table (DT_STRSZ).
+    pub strtab_size: Option<u64>,
+    /// Virtual address of the RELA relocation table (DT_RELA).
+    pub rela_vaddr: Option<u64>,
+    /// Byte size of the RELA table (DT_RELASZ).
+    pub rela_size: Option<u64>,
+}
+
+/// One EL64 RELA relocation (24 bytes: r_offset, r_info, r_addend).
+#[derive(Debug, Clone, Copy)]
+pub struct Rela {
+    pub offset: u64,
+    pub info: u64,
+    pub addend: i64,
+}
+
+impl Rela {
+    pub fn sym(&self) -> u32 {
+        (self.info >> 32) as u32
+    }
+    pub fn reloc_type(&self) -> u32 {
+        self.info as u32 & 0xffff_ffff
+    }
 }
 
 impl ElfImage {
@@ -101,7 +134,8 @@ impl ElfImage {
         }
 
         let mut loads = Vec::new();
-        let needed = Vec::new();
+        // Raw (tag, value) pairs harvested from PT_DYNAMIC.
+        let mut dynamic: Vec<(i64, u64)> = Vec::new();
         for i in 0..header.phnum as usize {
             let off = header.phoff as usize + i * header.phentsize as usize;
             if off + 56 > bytes.len() {
@@ -116,15 +150,127 @@ impl ElfImage {
                     memsz: rd64(off + 40),
                     flags: rd32(off + 4),
                 });
+            } else if p_type == PT_DYNAMIC {
+                let d_off = rd64(off + 8) as usize;
+                let d_size = rd64(off + 32) as usize;
+                if d_off + d_size > bytes.len() {
+                    return Err(ElfError::BadProgramHeader);
+                }
+                let mut j = d_off;
+                while j + 16 <= d_off + d_size {
+                    let tag = rd64(j) as i64;
+                    let val = rd64(j + 8);
+                    if tag == DT_NULL {
+                        break;
+                    }
+                    dynamic.push((tag, val));
+                    j += 16;
+                }
             }
-            // DT_NEEDED strings live in .dynstr; a full loader walks PT_DYNAMIC.
-            // Here we record the count so the mapping layer can size the table.
-            let _ = PT_DYNAMIC;
-            let _ = DT_NEEDED;
-            let _ = DT_NULL;
         }
+
+        // Resolve DT_* virtual addresses to file offsets via the load segments.
+        let vaddr_to_offset = |vaddr: u64| -> Option<usize> {
+            loads.iter().find_map(|s| {
+                if vaddr >= s.vaddr && vaddr < s.vaddr + s.filesz {
+                    Some(s.offset as usize + (vaddr - s.vaddr) as usize)
+                } else {
+                    None
+                }
+            })
+        };
+
+        let mut needed = Vec::new();
+        let mut strtab_vaddr = None;
+        let mut strtab_size = None;
+        let mut rela_vaddr = None;
+        let mut rela_size = None;
+        let mut needed_offsets = Vec::new();
+
+        for (tag, val) in &dynamic {
+            match *tag {
+                DT_NEEDED => needed_offsets.push(*val as usize),
+                DT_STRTAB => strtab_vaddr = Some(*val),
+                DT_STRSZ => strtab_size = Some(*val),
+                DT_RELA => rela_vaddr = Some(*val),
+                DT_RELASZ => rela_size = Some(*val),
+                DT_JMPREL => {
+                    if rela_vaddr.is_none() {
+                        rela_vaddr = Some(*val);
+                    }
+                }
+                DT_PLTRELSZ => {
+                    if rela_size.is_none() {
+                        rela_size = Some(*val);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Decode DT_NEEDED strings from .dynstr.
+        if let Some(sv) = strtab_vaddr {
+            if let Some(str_off) = vaddr_to_offset(sv) {
+                for name_off in needed_offsets {
+                    let start = str_off + name_off;
+                    if start >= bytes.len() {
+                        continue;
+                    }
+                    let end = (start..bytes.len())
+                        .find(|&k| bytes[k] == 0)
+                        .unwrap_or(bytes.len());
+                    if let Ok(s) = std::str::from_utf8(&bytes[start..end]) {
+                        needed.push(s.to_string());
+                    }
+                }
+            }
+        }
+
         let _ = (&header.shoff, header.shentsize, header.shnum);
-        Ok(ElfImage { header, loads, needed })
+        Ok(ElfImage {
+            header,
+            loads,
+            needed,
+            strtab_vaddr,
+            strtab_size,
+            rela_vaddr,
+            rela_size,
+        })
+    }
+
+    /// Parse the RELA relocation table into typed entries. Requires that the
+    /// image has DT_RELA/DT_RELASZ and that the table overlaps a PT_LOAD.
+    pub fn relocations(&self, bytes: &[u8]) -> Result<Vec<Rela>, ElfError> {
+        let (Some(rv), Some(rs)) = (self.rela_vaddr, self.rela_size) else {
+            return Ok(Vec::new());
+        };
+        let offset = self.loads.iter().find_map(|s| {
+            if rv >= s.vaddr && rv < s.vaddr + s.filesz {
+                Some(s.offset as usize + (rv - s.vaddr) as usize)
+            } else {
+                None
+            }
+        }).ok_or(ElfError::BadProgramHeader)?;
+        let end = offset + rs as usize;
+        if end > bytes.len() {
+            return Err(ElfError::BadProgramHeader);
+        }
+        let rd64 = |off: usize| {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&bytes[off..off + 8]);
+            u64::from_le_bytes(b)
+        };
+        let mut out = Vec::new();
+        let mut j = offset;
+        while j + 24 <= end {
+            out.push(Rela {
+                offset: rd64(j),
+                info: rd64(j + 8),
+                addend: rd64(j + 16) as i64,
+            });
+            j += 24;
+        }
+        Ok(out)
     }
 
     /// A bionic-style soname → resolved path map used during relocation.
@@ -177,5 +323,21 @@ mod tests {
         let mut b = minimal_elf();
         b[0] = 0;
         assert!(matches!(ElfImage::parse(&b), Err(ElfError::BadMagic)));
+    }
+
+    #[test]
+    fn parses_dynamic_needed() {
+        let bytes = std::fs::read("tests/fixtures/dyn.so").unwrap();
+        let img = ElfImage::parse(&bytes).unwrap();
+        assert_eq!(img.needed, vec!["libc.so"]);
+        assert_eq!(img.strtab_size, Some(9)); // "\0libc.so\0"
+    }
+
+    #[test]
+    fn minimal_elf_has_no_dynamic() {
+        let img = ElfImage::parse(&minimal_elf()).unwrap();
+        assert!(img.needed.is_empty());
+        assert!(img.strtab_vaddr.is_none());
+        assert!(img.relocations(&minimal_elf()).unwrap().is_empty());
     }
 }

@@ -54,6 +54,33 @@ enum GraftFFI {
     static func freeEngine(_ engine: UnsafeMutableRawPointer) {
         graft_engine_free(engine)
     }
+
+    /// Load and execute a real AArch64 ELF on the interpreter, returning its
+    /// captured stdout. This is the M1 execution-chain proof: a static ELF
+    /// calling write(1, "hello", n) yields that string back to Swift.
+    static func runELF(_ bytes: [UInt8], maxSteps: UInt64 = 1_000_000) -> GuestResult {
+        var exitCode: Int32 = -1
+        var errCode: Int32 = -1
+        let out = bytes.withUnsafeBytes { raw in
+            graft_run_elf(
+                raw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                bytes.count,
+                maxSteps,
+                &exitCode,
+                &errCode
+            )
+        }
+        defer { graft_string_free(out) }
+        let text = out.map { String(cString: $0) } ?? ""
+        return GuestResult(output: text, exitCode: exitCode, errorCode: errCode)
+    }
+
+    struct GuestResult {
+        let output: String
+        let exitCode: Int32
+        let errorCode: Int32
+        var succeeded: Bool { errorCode == 0 }
+    }
 }
 
 // MARK: - C function declarations
@@ -80,3 +107,12 @@ private func graft_engine_mode_label(_ engine: UnsafeMutableRawPointer) -> Unsaf
 
 @_silgen_name("graft_engine_free")
 private func graft_engine_free(_ engine: UnsafeMutableRawPointer)
+
+@_silgen_name("graft_run_elf")
+private func graft_run_elf(
+    _ elfBytes: UnsafePointer<UInt8>?,
+    _ len: Int,
+    _ maxSteps: UInt64,
+    _ exitCode: UnsafeMutablePointer<Int32>?,
+    _ errCode: UnsafeMutablePointer<Int32>?
+) -> UnsafeMutablePointer<CChar>?
