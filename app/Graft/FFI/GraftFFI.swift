@@ -114,6 +114,41 @@ enum GraftFFI {
         graft_capabilities(engine)
     }
 
+    // MARK: - JIT
+
+    /// Authorization paths, matching Rust `JitAuth::code`.
+    enum JitAuthCode: Int32 {
+        case jailbreak = 0
+        case debuggerBless = 1
+        case onDevicePairing = 2
+        case unavailable = 3
+    }
+
+    /// Result of a real JIT self-check (write `movz w0,#42; ret` into RX, call it).
+    struct JitSelfCheck {
+        let executedNatively: Bool
+        let value: Int32
+        var works: Bool { executedNatively && value == 42 }
+    }
+
+    /// Run the Henge-style JIT self-check through the Rust core. A `works == true`
+    /// proves runtime code generation is genuinely available, not just assumed.
+    static func jitSelfCheck() -> JitSelfCheck {
+        var result: Int32 = -1
+        let backend = graft_jit_selfcheck(&result)
+        return JitSelfCheck(executedNatively: backend == 0, value: result)
+    }
+
+    static func jitAuthLabel(_ code: JitAuthCode) -> String {
+        guard let p = graft_jit_auth_label(code.rawValue) else { return "?" }
+        defer { graft_string_free(p) }
+        return String(cString: p)
+    }
+
+    static func jitAuthGrants(_ code: JitAuthCode) -> Bool {
+        graft_jit_auth_grants(code.rawValue) != 0
+    }
+
     /// Validate an EROFS guest image at a filesystem path.
     /// 1 = valid, 0 = invalid image, -1 = unreadable.
     static func validateImage(at path: String) -> Int32 {
@@ -170,3 +205,12 @@ private func graft_capabilities(_ engine: UnsafeMutableRawPointer) -> Int32
 
 @_silgen_name("graft_validate_image_file")
 private func graft_validate_image_file(_ path: UnsafePointer<CChar>?) -> Int32
+
+@_silgen_name("graft_jit_selfcheck")
+private func graft_jit_selfcheck(_ result: UnsafeMutablePointer<Int32>?) -> Int32
+
+@_silgen_name("graft_jit_auth_label")
+private func graft_jit_auth_label(_ code: Int32) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("graft_jit_auth_grants")
+private func graft_jit_auth_grants(_ code: Int32) -> Int32

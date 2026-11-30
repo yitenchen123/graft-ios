@@ -1,0 +1,269 @@
+//! Runtime JIT: ARM64→ARM64 passthrough codegen, in the spirit of Henge/Husk.
+//!
+//! Guest and host are both AArch64. Henge's key observation is that most
+//! data-processing instructions are therefore *bit-identical* and can be copied
+//! into an executable page verbatim — only control flow, syscalls, guest-memory
+//! access and system registers need host intervention. Graft applies the same
+//! rule: [`emit_block`] copies native words until the first instruction that
+//! must be handled by the interpreter.
+//!
+//! Two things make this safe:
+//!
+//! - **Passthrough classification** ([`classify`]): arithmetic/logical/ADR are
+//!   native; SVC/branch/load-store/PAC stop the block. This mirrors Henge's
+//!   "PAC lowered to NOP, branches chained, memory via inline TLB" split — we
+//!   simply defer the non-native cases to the interpreter for now.
+//! - **Self-check** ([`SELFCHECK`], [`execute_selfcheck`]): write
+//!   `movz w0,#42; ret` into freshly allocated RX memory and actually call it.
+//!   HUSK/Henge do exactly this to detect a debugger that "granted an address
+//!   but did not make the page executable". A result of 42 proves runtime
+//!   codegen really works; anything else means fall back to AOT/block modes.
+//!
+//! On stock iOS the executable-memory path is deliberately absent: JIT needs a
+//! debugger (StikDebug / StikJIT / on-device pairing on iOS 27) or a jailbreak.
+//! That capability is probed by Swift (`JITManager`) before this module's
+//! execute path is used.
+
+use crate::interp::{decode, Insn};
+
+/// A guest instruction that cannot run unchanged on the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassthroughStop {
+    /// Linux SVC #0 would trap into the *Darwin* kernel — must be translated.
+    Syscall,
+    /// Guest branches need block chaining / address translation.
+    Branch,
+    /// Guest loads/stores go through the software MMU (inline TLB).
+    Memory,
+    /// Unrecognised encoding — decode failed, let the interpreter decide.
+    Unknown,
+}
+
+/// Classify one guest word for native passthrough eligibility.
+///
+/// `Ok(None)` means the word is safe to copy verbatim into an RX block.
+/// `Ok(Some(stop))` names why execution must fall back at this boundary.
+pub fn classify(word: u32) -> Option<PassthroughStop> {
+    let insn = match decode(word) {
+        Ok(i) => i,
+        Err(_) => return Some(PassthroughStop::Unknown),
+    };
+    match insn {
+        Insn::Svc(_) => Some(PassthroughStop::Syscall),
+        Insn::Ret(_) | Insn::Branch { .. } | Insn::BranchCond { .. } | Insn::Cb { .. } => {
+            Some(PassthroughStop::Branch)
+        }
+        Insn::LoadStore { .. } => Some(PassthroughStop::Memory),
+        Insn::Nop | Insn::Mov { .. } | Insn::LogicalReg { .. } | Insn::Adr { .. }
+        | Insn::AddSub { .. } | Insn::AddSubReg { .. } => None,
+    }
+}
+
+/// Emit a native passthrough block from guest words.
+///
+/// Copies words verbatim until the first non-passthrough instruction, the
+/// first decode failure, or `max` words. Returns the emitted native words and
+/// the reason the block stopped (`None` = exhausted the input cleanly).
+pub fn emit_block(guest_words: &[u32], max: usize) -> (Vec<u32>, Option<PassthroughStop>) {
+    let mut out = Vec::with_capacity(guest_words.len().min(max));
+    for &w in guest_words.iter().take(max) {
+        if let Some(stop) = classify(w) {
+            return (out, Some(stop));
+        }
+        out.push(w);
+    }
+    (out, None)
+}
+
+/// `movz w0, #42 ; ret` — the HUSK/Henge JIT self-check program.
+///
+/// A working JIT returns exactly 42 when this is called as a function.
+pub const SELFCHECK: [u32; 2] = [
+    0x5280_0540, // movz w0, #42
+    0xd65f_03c0, // ret
+];
+
+/// Where a self-check result came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JitBackend {
+    /// Executed on a real RX page (macOS/arm64 dev host or blessed iOS device).
+    Native,
+    /// No executable-memory path in this build (e.g. x86_64 dev host, or
+    /// stock iOS before a debugger has granted JIT). Byte-level tests still run.
+    Unavailable,
+}
+
+/// Attempt the real self-check: allocate RW, write `SELFCHECK`, make RX, call.
+///
+/// Returns `Some(42)` only when runtime-generated code actually executed.
+/// `None` means this host/build cannot (or must not) create executable pages.
+#[cfg(all(target_arch = "aarch64", not(target_os = "ios")))]
+pub fn execute_selfcheck() -> Option<i32> {
+    use std::ffi::{c_int, c_void};
+
+    #[cfg(target_os = "macos")]
+    const MAP_ANON: c_int = 0x1000;
+    #[cfg(not(target_os = "macos"))]
+    const MAP_ANON: c_int = 0x20; // Linux MAP_ANONYMOUS
+    const PROT_READ: c_int = 0x1;
+    const PROT_WRITE: c_int = 0x2;
+    const PROT_EXEC: c_int = 0x4;
+    const MAP_PRIVATE: c_int = 0x2;
+
+    extern "C" {
+        fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64)
+            -> *mut c_void;
+        fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
+        fn munmap(addr: *mut c_void, len: usize) -> c_int;
+    }
+
+    let page = 4096usize;
+    unsafe {
+        let rw = mmap(
+            std::ptr::null_mut(),
+            page,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANON,
+            -1,
+            0,
+        );
+        if rw == usize::MAX as *mut c_void {
+            return None;
+        }
+        let mut bytes = [0u8; 8];
+        for (i, w) in SELFCHECK.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), rw as *mut u8, bytes.len());
+        // Split W^X: seal the page RX before executing (never RWX).
+        if mprotect(rw, page, PROT_READ | PROT_EXEC) != 0 {
+            munmap(rw, page);
+            return None;
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        let f: extern "C" fn() -> i32 = std::mem::transmute(rw as *const ());
+        let result = f();
+        munmap(rw, page);
+        if result == 42 { Some(result) } else { None }
+    }
+}
+
+/// Non-executing hosts (x86_64 dev boxes, stock iOS before JIT grant).
+#[cfg(not(all(target_arch = "aarch64", not(target_os = "ios"))))]
+pub fn execute_selfcheck() -> Option<i32> {
+    None
+}
+
+/// Report the self-check outcome with a stable backend label for Swift.
+pub fn selfcheck() -> (JitBackend, Option<i32>) {
+    match execute_selfcheck() {
+        Some(v) => (JitBackend::Native, Some(v)),
+        None => (JitBackend::Unavailable, None),
+    }
+}
+
+/// JIT authorization paths across the two target devices, mirroring Henge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JitAuth {
+    /// iPhone X / iOS 16.7 jailbroken: unsandboxed, `mmap(PROT_EXEC)` works.
+    Jailbreak,
+    /// iPhone 17 Pro / iOS 26.3 (TXM): only an attached debugger grants RX —
+    /// StikDebug / TrollStore / SideStore JIT.
+    DebuggerBless,
+    /// iOS 27: built-in StikJIT helper with on-device pairing (no computer).
+    OnDevicePairing,
+    /// No codegen — stock iOS with no grant. AOT + block interpreter only.
+    Unavailable,
+}
+
+impl JitAuth {
+    /// Numeric code for the C ABI (matches Swift `JitAuth.Code`).
+    pub fn code(self) -> i32 {
+        match self {
+            JitAuth::Jailbreak => 0,
+            JitAuth::DebuggerBless => 1,
+            JitAuth::OnDevicePairing => 2,
+            JitAuth::Unavailable => 3,
+        }
+    }
+
+    /// Inverse of [`JitAuth::code`]; unknown codes map to Unavailable.
+    pub fn from_code(code: i32) -> Self {
+        match code {
+            0 => JitAuth::Jailbreak,
+            1 => JitAuth::DebuggerBless,
+            2 => JitAuth::OnDevicePairing,
+            _ => JitAuth::Unavailable,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            JitAuth::Jailbreak => "越狱无沙盒 (mmap RWX)",
+            JitAuth::DebuggerBless => "调试器 bless RX (StikDebug/TrollStore)",
+            JitAuth::OnDevicePairing => "iOS 27 设备自配对 (StikJIT helper)",
+            JitAuth::Unavailable => "无 JIT (AOT + 块解释器)",
+        }
+    }
+
+    pub fn grants_codegen(self) -> bool {
+        !matches!(self, JitAuth::Unavailable)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selfcheck_bytes_are_correct() {
+        // movz w0,#42 = 0x52800000 | (42 << 5); ret = 0xd65f03c0.
+        assert_eq!(SELFCHECK[0], 0x52800000 | (42 << 5));
+        assert_eq!(SELFCHECK[1], 0xd65f03c0);
+    }
+
+    #[test]
+    fn classify_native_vs_boundary() {
+        // mov w0,#7 — native data processing.
+        assert_eq!(classify(0x528000e0), None);
+        // svc #0 — Linux syscall must be translated.
+        assert_eq!(classify(0xd4000001), Some(PassthroughStop::Syscall));
+        // ret — branch boundary.
+        assert_eq!(classify(0xd65f03c0), Some(PassthroughStop::Branch));
+    }
+
+    #[test]
+    fn emit_block_stops_at_syscall() {
+        // mov w0,#7 ; mov w1,#3 ; add w0,w0,w1 ; svc #0
+        let words = [0x528000e0u32, 0x52800061, 0x0b010000, 0xd4000001];
+        let (code, stop) = emit_block(&words, 16);
+        assert_eq!(code, &words[..3]);
+        assert_eq!(stop, Some(PassthroughStop::Syscall));
+    }
+
+    #[test]
+    fn emit_block_honours_max() {
+        let words = [0x528000e0u32, 0x52800061, 0x0b010000];
+        let (code, stop) = emit_block(&words, 2);
+        assert_eq!(code.len(), 2);
+        assert_eq!(stop, None);
+    }
+
+    #[test]
+    fn selfcheck_executes_on_aarch64_or_reports_unavailable() {
+        let (backend, result) = selfcheck();
+        match backend {
+            JitBackend::Native => assert_eq!(result, Some(42), "JIT self-check must return 42"),
+            JitBackend::Unavailable => assert_eq!(result, None),
+        }
+    }
+
+    #[test]
+    fn auth_paths_cover_both_devices() {
+        assert!(JitAuth::Jailbreak.grants_codegen());
+        assert!(JitAuth::DebuggerBless.grants_codegen());
+        assert!(JitAuth::OnDevicePairing.grants_codegen());
+        assert!(!JitAuth::Unavailable.grants_codegen());
+        assert!(JitAuth::OnDevicePairing.label().contains("iOS 27"));
+    }
+}

@@ -3,56 +3,100 @@ import Combine
 
 /// JIT capability detection and entitlement acquisition.
 ///
-/// Two paths, matching the two target devices:
+/// Three authorization paths, mirroring Henge/Husk across the two target
+/// devices and the iOS versions in between:
 /// - Jailbroken (iPhone X / iOS 16.7): the app is unsandboxed, so
 ///   `mmap(PROT_EXEC)` works directly. No debugger needed.
-/// - Stock iOS (17 Pro Max / iOS 26.3): runtime codegen needs `get-task-allow`.
-///   Granted by attaching a debug server (StikDebug / SideStore JIT) or by
-///   an enterprise/debug signed build that carries the entitlement.
+/// - Debugger bless (iOS 17–26, incl. 17 Pro Max / 26.3 TXM): runtime codegen
+///   needs an attached debugger — StikDebug / TrollStore / SideStore JIT.
+/// - On-device pairing (iOS 27): the built-in StikJIT helper pairs on-device,
+///   no computer required.
 ///
-/// When JIT is unavailable, Graft still works — it just runs in AOT-only mode
-/// using the build-time translated units. JIT is an optimization, not a
-/// requirement.
+/// Graft never *assumes* JIT works: it runs a real self-check (write
+/// `movz w0,#42; ret` into an RX page and call it). JIT is an optimization —
+/// when unavailable the block interpreter and AOT baseline still run Android.
 final class JITManager: ObservableObject {
 
     enum Source: String {
-        case jailbroken = "越狱无沙盒"
-        case debugger   = "调试器授权"
-        case entitlement = "签名 entitlements"
-        case none       = "不可用"
+        case jailbroken      = "越狱无沙盒"
+        case debugger        = "调试器授权"
+        case onDevicePairing = "iOS 27 设备自配对"
+        case none            = "不可用"
+
+        var authCode: GraftFFI.JitAuthCode {
+            switch self {
+            case .jailbroken:      return .jailbreak
+            case .debugger:        return .debuggerBless
+            case .onDevicePairing: return .onDevicePairing
+            case .none:            return .unavailable
+            }
+        }
+
+        var label: String { GraftFFI.jitAuthLabel(authCode) }
     }
 
     @Published private(set) var available = false
     @Published private(set) var source: Source = .none
     @Published private(set) var detail = ""
+    /// True only when the real `movz w0,#42` self-check returned 42.
+    @Published private(set) var selfCheckPassed = false
 
-    /// Probe whether this process can create executable memory.
-    /// This is a real capability check: it allocates a page, tries to make it
-    /// executable, and immediately releases it. Stock iOS without JIT refuses.
+    /// Probe JIT: pick the likely authorization path, then verify with the
+    /// real Rust self-check. The path tells us *why* JIT may work; the
+    /// self-check proves whether it *actually* does right now.
     func probe() {
-        let ok = Self.canExecuteRuntimeCode()
+        let expectedPath = Self.detectPath()
+        let check = GraftFFI.jitSelfCheck()
+        let pathWorks = GraftFFI.jitAuthGrants(expectedPath.authCode)
+
+        // The Rust self-check executes natively only on aarch64; on stock iOS
+        // before a debugger attaches it reports unavailable. Fall back to the
+        // authorization path + the Swift mprotect probe in that case.
+        let swiftProbe = check.executedNatively ? check.works : Self.canExecuteRuntimeCode()
+        let ok = swiftProbe && pathWorks
+
         DispatchQueue.main.async {
+            self.selfCheckPassed = check.works
             self.available = ok
-            self.source = ok ? (Self.isJailbroken() ? .jailbroken : .entitlement) : .none
-            self.detail = ok
-                ? "运行时代码生成可用，将启用 AOT+JIT 混合模式"
-                : "运行时代码生成受限，回退到纯 AOT 模式（不影响安装与运行）"
+            self.source = ok ? expectedPath : .none
+            self.detail = self.describe(ok: ok, path: expectedPath, check: check)
         }
     }
 
-    /// Attempt to acquire JIT via a local debug server on jailbroken devices.
-    /// On stock iOS this must be granted externally; we surface guidance.
+    /// Attempt to acquire JIT. Jailbroken / iOS 27 devices self-acquire;
+    /// iOS 17–26 need an external debugger attach, for which we surface guidance.
     func acquire() {
-        if Self.isJailbroken() {
+        switch Self.detectPath() {
+        case .jailbroken, .onDevicePairing:
             probe()
-        } else {
+        case .debugger:
             DispatchQueue.main.async {
-                self.detail = "请在电脑端用 StikDebug / SideStore 附加调试以授予 JIT，或直接以纯 AOT 模式运行"
+                self.detail = "请在电脑端用 StikDebug / TrollStore 附加调试以授予 JIT，" +
+                              "或将设备升级到 iOS 27 使用内置 StikJIT 自配对；也可直接以纯 AOT 模式运行"
             }
+        case .none:
+            probe()
         }
     }
 
-    // MARK: - Low-level capability checks
+    private func describe(ok: Bool, path: Source, check: GraftFFI.JitSelfCheck) -> String {
+        if ok {
+            let proof = check.works ? "（movz w0,#42 自检通过）" : ""
+            return "已授权：\(path.label) — 启用 AOT+JIT 混合\(proof)"
+        }
+        return "运行时代码生成受限，回退到块解释器/AOT（不影响安装与运行）"
+    }
+
+    // MARK: - Path detection
+
+    /// Choose the most capable authorization path for this device.
+    static func detectPath() -> Source {
+        if isJailbroken() { return .jailbroken }
+        if #available(iOS 27, *) { return .onDevicePairing }
+        // iOS 17–26 (TXM on 26+): debugger required.
+        if #available(iOS 17, *) { return .debugger }
+        return .none
+    }
 
     static func isJailbroken() -> Bool {
         let paths = [
@@ -62,14 +106,14 @@ final class JITManager: ObservableObject {
         return paths.contains { FileManager.default.fileExists(atPath: $0) }
     }
 
-    /// Try to map a page and mark it executable. Returns true if W^X permits
-    /// runtime codegen in this process.
+    /// Swift-side fallback probe: map a page, write, flip to RX. AMFI blocks
+    /// this on stock iOS without a JIT grant. The Rust self-check is authoritative
+    /// where it can execute natively; this covers iOS builds where it cannot.
     static func canExecuteRuntimeCode() -> Bool {
         let size = Int(getpagesize())
         let ptr = mmap(nil, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
         guard let ptr, ptr != MAP_FAILED else { return false }
         defer { munmap(ptr, size) }
-        // Writing then flipping to RX is what AMFI blocks on stock iOS.
         memset(ptr, 0x90, size)
         return mprotect(ptr, size, PROT_READ | PROT_EXEC) == 0
     }

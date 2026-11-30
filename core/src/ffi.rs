@@ -241,6 +241,39 @@ pub unsafe extern "C" fn graft_validate_image_file(path: *const c_char) -> c_int
     }
 }
 
+/// Real JIT self-check (Henge/Husk style): write `movz w0,#42; ret` into a
+/// freshly allocated RX page and actually call it.
+///
+/// Returns the backend code: 0 = executed natively (self-check ran, `result`
+/// receives 42), 1 = no executable-memory path in this build. `result` is set
+/// to -1 on a null pointer. A value of 42 proves runtime codegen works.
+#[no_mangle]
+pub unsafe extern "C" fn graft_jit_selfcheck(result: *mut c_int) -> c_int {
+    let (backend, value) = crate::jit::selfcheck();
+    if !result.is_null() {
+        *result = value.unwrap_or(-1);
+    }
+    match backend {
+        crate::jit::JitBackend::Native => 0,
+        crate::jit::JitBackend::Unavailable => 1,
+    }
+}
+
+/// Human-readable label for a JIT authorization path code. Caller frees via
+/// `graft_string_free`. Codes: 0 jailbreak, 1 debugger bless, 2 iOS 27 pairing,
+/// 3 unavailable.
+#[no_mangle]
+pub unsafe extern "C" fn graft_jit_auth_label(code: c_int) -> *mut c_char {
+    let auth = crate::jit::JitAuth::from_code(code);
+    CString::new(auth.label()).unwrap().into_raw()
+}
+
+/// Whether a JIT authorization path grants runtime codegen. 1 yes, 0 no.
+#[no_mangle]
+pub unsafe extern "C" fn graft_jit_auth_grants(code: c_int) -> c_int {
+    if crate::jit::JitAuth::from_code(code).grants_codegen() { 1 } else { 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,6 +321,32 @@ mod tests {
         assert_eq!(unsafe { graft_validate_image(buf.as_ptr(), buf.len(), 8 * 1024 * 1024) }, 1);
         let short = [0u8; 4];
         assert_eq!(unsafe { graft_validate_image(short.as_ptr(), 4, 8 * 1024 * 1024) }, 0);
+    }
+
+    #[test]
+    fn jit_selfcheck_through_ffi() {
+        let mut result: c_int = -99;
+        let backend = unsafe { graft_jit_selfcheck(&mut result) };
+        assert!(backend == 0 || backend == 1);
+        if backend == 0 {
+            assert_eq!(result, 42, "native self-check must return 42");
+        } else {
+            assert_eq!(result, -1);
+        }
+    }
+
+    #[test]
+    fn jit_auth_labels_through_ffi() {
+        for code in 0..=3 {
+            let p = unsafe { graft_jit_auth_label(code) };
+            assert!(!p.is_null());
+            let s = unsafe { CStr::from_ptr(p).to_str().unwrap().to_string() };
+            assert!(!s.is_empty());
+            unsafe { graft_string_free(p) };
+        }
+        assert_eq!(unsafe { graft_jit_auth_grants(0) }, 1); // jailbreak
+        assert_eq!(unsafe { graft_jit_auth_grants(2) }, 1); // iOS 27 pairing
+        assert_eq!(unsafe { graft_jit_auth_grants(3) }, 0); // unavailable
     }
 
     #[test]

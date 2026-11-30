@@ -89,13 +89,13 @@ Android 代码按 bionic 编译，绝不能静默回落到 Darwin 同名导出�
 | `MetalDisplay` | display.metal + MoltenVK | KosmicKrisp + Zink |
 | 无（用户态 VMA） | 48-bit VMA | 固定 48 GiB 内核窗口（需 EVA） |
 
-## 7. 已知限制（M2.5 完成后）
+## 7. 已知限制（M2.6 完成后）
 
 - **执行链路已通**：AArch64 解释器 (`interp.rs`) + ELF 加载器 (`loader.rs`) 能跑真实静态 ELF 并经 `graft_run_elf()` 返回 stdout，验收固件 `hello.elf` 输出 `hello\n`。
 - **块解释器已通**（`blocks.rs`）：guest 代码预解码成基本块 + 256 槽 L1 缓存，纯数据、零可执行内存，免 JIT 设备可用；`graft_run_elf_block()` 回传命中统计。与单步解释器共用 `exec_one` 内核，语义零漂移。
 - **方向修正**：iOS 是 ARM64，客体代码与宿主同指令集，不需要逐指令二进制翻译。原"binaryen DBT"方案已废弃；解释器/块解释器是正确性地基，AOT 仅作为性能叠加（构建期把代码编入签名 `__TEXT`）。
 - 解释器当前覆盖 M1/M2 指令子集（含 ADD/SUB 寄存器），浮点/SIMD/原子/更多 syscall 待后续补齐。
-- `xmem` 双视图内存尚未在 JIT 设备上真正跳入执行（AOT 代码生成未接入）。
+- **JIT 地基已接入**（`jit.rs`）：ARM64 同构直通 + Henge 式 `movz w0,#42` 自检（aarch64 host 上 RW→RX split 后真实调用，返回 42 才算可用）。三设备授权路径建模完成（越狱 / 调试器 bless / iOS 27 自配对），Swift `JITManager` 以自检为准。但仍只是地基：完整 DBT（访存 inline TLB、块链、PAC 降级、系统寄存器改写）未做，JIT 目前只覆盖纯计算直通块，ctrl-flow/访存/SVC 仍回退解释器。stock iOS 未授权时不会走执行路径。
 - 动态段已解析（DT_NEEDED/DT_STRTAB/DT_RELA），但**重定位实际应用**与符号绑定待 M2。
 - 客体 rootfs（system.erofs）未随工程提供，需单独构建 AOSP。
 - Binder/futex 目前是数据结构与分派框架，具体 syscall 实现待补。

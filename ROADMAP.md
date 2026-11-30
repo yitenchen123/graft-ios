@@ -1,7 +1,7 @@
 # Graft 路线图
 
 > 诚实说明：这是数年量级的开源工程。下面按"可验证的里程碑"拆分，每完成一个都有明确产出。
-> 当前完成度：**M2（最小 Linux ABI）+ M2.5（无 JIT 块解释器）+ M5 镜像 groundwork ✅**。
+> 当前完成度：**M2（最小 Linux ABI）+ M2.5（无 JIT 块解释器）+ M2.6（JIT 地基 + 自检）+ M5 镜像 groundwork ✅**。
 
 ## 已完成
 
@@ -57,6 +57,15 @@
 - [x] 循环固件验证热路径反复命中缓存；真实 `hello.elf` 经块引擎输出 `hello\n`
 - **验收**：`hello.elf` 块解释器输出 `hello\n` exit 0；热循环 `block_hits ≥ 7`（33 单测 + 2 doc 测试全过）✅
 - **仍缺**：块级 AOT 身份绑定（命中 AOT 单元直接跳翻译码）、跨块常量传播。这是 M3 之后与 ART 结合时再做。
+
+### M2.6 — JIT 地基与自检（参考 Henge / Husk）✅
+**目标**：证明运行时代码生成真实可用，而非伪造地址。
+- [x] `jit.rs`：ARM64→ARM64 同构直通。`classify()` 区分原生可直通指令（MOV/ADD/SUB/ADR/逻辑）与必须回退的边界（SVC/分支/访存），`emit_block()` 逐字拷贝直到首个边界
+- [x] Henge 式自检：`movz w0,#42; ret` 写入 RX 页并真实调用，返回 42 才算 JIT 可用（aarch64 host 上 mmap RW→mprotect RX，split W^X，绝不是 RWX）
+- [x] 三设备授权路径建模：iOS 16.7 越狱（mmap RWX）、iOS 26.3 TXM（调试器 bless）、iOS 27（StikJIT 设备自配对）
+- [x] FFI `graft_jit_selfcheck` / `graft_jit_auth_label` / `graft_jit_auth_grants` + Swift `JITManager` 接线（自检为准，路径为辅）
+- [x] 验收：41 单测 + 2 doc 测试全过；aarch64 runner 上自检真实执行
+- 说明：这是 JIT **地基**（直通 + 自检 + 授权），完整 DBT（访存 inline TLB、分支链、PAC 降级）仍属 M3+ 性能工作
 
 ### M3 — ART 与 DEX
 **目标**：运行一个纯 Java 的 Android App。
