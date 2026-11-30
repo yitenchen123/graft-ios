@@ -88,7 +88,7 @@ jobs:
             -sdk iphoneos \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
-            OTHER_LDFLAGS="$(inherited) $LIB" \
+            OTHER_LDFLAGS='$(inherited) '"$LIB" \
             build
 
       - name: Package IPA
