@@ -81,6 +81,17 @@ enum GraftFFI {
         let errorCode: Int32
         var succeeded: Bool { errorCode == 0 }
     }
+
+    /// Runtime capability bitmask: bit0 AOT, bit1 JIT, bit2 interpreter fallback.
+    static func capabilities(_ engine: UnsafeMutableRawPointer) -> Int32 {
+        graft_capabilities(engine)
+    }
+
+    /// Validate an EROFS guest image at a filesystem path.
+    /// 1 = valid, 0 = invalid image, -1 = unreadable.
+    static func validateImage(at path: String) -> Int32 {
+        path.withCString { graft_validate_image_file($0) }
+    }
 }
 
 // MARK: - C function declarations
@@ -116,3 +127,9 @@ private func graft_run_elf(
     _ exitCode: UnsafeMutablePointer<Int32>?,
     _ errCode: UnsafeMutablePointer<Int32>?
 ) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("graft_capabilities")
+private func graft_capabilities(_ engine: UnsafeMutableRawPointer) -> Int32
+
+@_silgen_name("graft_validate_image_file")
+private func graft_validate_image_file(_ path: UnsafePointer<CChar>?) -> Int32

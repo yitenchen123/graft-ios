@@ -46,9 +46,10 @@ final class RuntimeEngine: ObservableObject {
         aotBlocks = GraftFFI.aotBlocks(handle)
         appendLog("执行模式：\(mode.label)（AOT \(aotBlocks) 块）")
 
-        // Guest boot sequence (GuestBoot) runs here in later rounds.
+        // Boot the guest with the negotiated AOT/JIT capability bits.
+        let caps = GraftFFI.capabilities(handle)
         DispatchQueue.global(qos: .userInitiated).async {
-            GuestBoot.boot { [weak self] result in
+            GuestBoot.boot(capabilities: caps) { [weak self] result in
                 DispatchQueue.main.async {
                     switch result {
                     case .success(let message):

@@ -130,6 +130,63 @@ pub unsafe extern "C" fn graft_run_elf(
     }
 }
 
+/// Validate an Android guest EROFS image. `image` points to the whole image
+/// (or at least its first 1036 bytes); `len` is the number of readable bytes
+/// and `size` is the full file size. Returns 1 if valid, 0 if bad, -1 on null.
+#[no_mangle]
+pub unsafe extern "C" fn graft_validate_image(image: *const u8, len: usize, size: u64) -> c_int {
+    if image.is_null() {
+        return -1;
+    }
+    let bytes = std::slice::from_raw_parts(image, len);
+    let start = crate::image::EROFS_SUPER_OFFSET;
+    if bytes.len() < start + 12 {
+        return 0;
+    }
+    match crate::image::validate(&bytes[start..start + 12], size) {
+        Ok(_) => 1,
+        Err(_) => 0,
+    }
+}
+
+/// Capability bits for the negotiated runtime, consumed by the guest boot flow.
+/// bit0 = AOT available, bit1 = JIT available, bit2 = interpreter fallback.
+#[no_mangle]
+pub unsafe extern "C" fn graft_capabilities(handle: EngineHandle) -> c_int {
+    use crate::ExecutionMode;
+    let engine = handle.as_ref().expect("null engine handle");
+    let mut bits = 0;
+    if engine.aot_blocks() > 0 {
+        bits |= 1; // AOT
+    }
+    match engine.mode() {
+        ExecutionMode::AotPlusJit => bits |= 2, // JIT
+        ExecutionMode::Interpreter => bits |= 4, // interpreter fallback
+        ExecutionMode::AotOnly => {}
+    }
+    bits
+}
+
+/// Validate an EROFS image file at `path`. Returns 1 valid, 0 invalid, -1
+/// unreadable. Caller does not free anything.
+#[no_mangle]
+pub unsafe extern "C" fn graft_validate_image_file(path: *const c_char) -> c_int {
+    use std::ffi::CStr;
+    if path.is_null() {
+        return -1;
+    }
+    let Ok(p) = CStr::from_ptr(path).to_str() else { return -1 };
+    let Ok(bytes) = std::fs::read(p) else { return -1 };
+    let start = crate::image::EROFS_SUPER_OFFSET;
+    if bytes.len() < start + 12 {
+        return 0;
+    }
+    match crate::image::validate(&bytes[start..start + 12], bytes.len() as u64) {
+        Ok(_) => 1,
+        Err(_) => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,5 +205,26 @@ mod tests {
         let text = unsafe { CStr::from_ptr(out).to_str().unwrap().to_string() };
         assert_eq!(text, "hello\n");
         unsafe { graft_string_free(out) };
+    }
+
+    #[test]
+    fn validates_image_through_ffi() {
+        // Whole-image buffer with a classic superblock at offset 1024.
+        let mut buf = vec![0u8; 1024 + 12];
+        let sb = crate::image::EROFS_MAGIC.to_le_bytes();
+        buf[1024..1028].copy_from_slice(&sb);
+        assert_eq!(unsafe { graft_validate_image(buf.as_ptr(), buf.len(), 8 * 1024 * 1024) }, 1);
+        let short = [0u8; 4];
+        assert_eq!(unsafe { graft_validate_image(short.as_ptr(), 4, 8 * 1024 * 1024) }, 0);
+    }
+
+    #[test]
+    fn reports_capabilities() {
+        let handle = graft_engine_new(2, 1); // AOT + JIT
+        assert_eq!(unsafe { graft_capabilities(handle) }, 0b011);
+        unsafe { graft_engine_free(handle) };
+        let handle = graft_engine_new(0, 0); // interpreter fallback
+        assert_eq!(unsafe { graft_capabilities(handle) }, 0b100);
+        unsafe { graft_engine_free(handle) };
     }
 }

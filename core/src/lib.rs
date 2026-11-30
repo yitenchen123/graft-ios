@@ -20,6 +20,7 @@ pub mod aot;
 pub mod elf;
 pub mod ffi;
 pub mod guest;
+pub mod image;
 pub mod interp;
 pub mod loader;
 pub mod mem;
