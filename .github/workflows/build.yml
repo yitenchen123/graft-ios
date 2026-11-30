@@ -71,6 +71,13 @@ jobs:
         working-directory: app
         run: xcodegen generate
 
+      - name: Verify core static library
+        working-directory: app
+        run: |
+          test -f Graft/Core/libgraft_core.a
+          file Graft/Core/libgraft_core.a
+          lipo -info Graft/Core/libgraft_core.a
+
       - name: Build unsigned app
         working-directory: app
         run: |
