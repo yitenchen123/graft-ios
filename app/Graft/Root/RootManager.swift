@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 
 /// Guest `root` (KernelSU-style) management inside the Android environment.
 ///

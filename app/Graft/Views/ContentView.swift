@@ -18,7 +18,7 @@ struct ContentView: View {
             }
             .navigationTitle("Graft 嫁接")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button("日志") { showLog = true }
                 }
             }
@@ -113,7 +113,7 @@ struct LogView: View {
             }
             .navigationTitle("运行日志")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button("完成") { dismiss() }
                 }
             }

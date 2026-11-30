@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 
 /// Manages the build-time translated (AOT) unit manifest.
 ///

@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 
 /// JIT capability detection and entitlement acquisition.
 ///
