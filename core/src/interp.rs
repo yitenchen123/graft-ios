@@ -96,19 +96,21 @@ impl Memory {
     pub fn read(&self, addr: u64, len: usize) -> Result<Vec<u8>, InterpError> {
         let (base, data) = self.region(addr).ok_or(InterpError::Unmapped(addr))?;
         let off = (addr - *base) as usize;
-        if off + len > data.len() {
-            return Err(InterpError::Unmapped(addr + len as u64));
+        let end = off.checked_add(len).ok_or(InterpError::Unmapped(addr))?;
+        if end > data.len() {
+            return Err(InterpError::Unmapped(addr.wrapping_add(len as u64)));
         }
-        Ok(data[off..off + len].to_vec())
+        Ok(data[off..end].to_vec())
     }
 
     pub fn write(&mut self, addr: u64, bytes: &[u8]) -> Result<(), InterpError> {
         let (base, data) = self.region_mut(addr).ok_or(InterpError::Unmapped(addr))?;
         let off = (addr - *base) as usize;
-        if off + bytes.len() > data.len() {
-            return Err(InterpError::Unmapped(addr + bytes.len() as u64));
+        let end = off.checked_add(bytes.len()).ok_or(InterpError::Unmapped(addr))?;
+        if end > data.len() {
+            return Err(InterpError::Unmapped(addr.wrapping_add(bytes.len() as u64)));
         }
-        data[off..off + bytes.len()].copy_from_slice(bytes);
+        data[off..end].copy_from_slice(bytes);
         Ok(())
     }
 
@@ -121,7 +123,7 @@ impl Memory {
     }
 }
 
-/// Guest VM state: CPU, memory, and syscall output.
+/// Guest VM state: CPU, memory, syscall output, fd table, and brk heap.
 #[derive(Debug, Default)]
 pub struct Vm {
     pub cpu: Cpu,
@@ -130,6 +132,10 @@ pub struct Vm {
     pub output: Vec<u8>,
     /// Set when the guest calls exit().
     pub exited: Option<i32>,
+    /// Userspace file-descriptor table (stdio + in-memory guest files).
+    pub fs: crate::abi::syscalls::GuestFs,
+    /// Program break for the guest heap (brk syscall).
+    pub brk: u64,
 }
 
 impl Vm {
@@ -139,6 +145,8 @@ impl Vm {
             mem: Memory::new(),
             output: Vec::new(),
             exited: None,
+            fs: crate::abi::syscalls::GuestFs::new(),
+            brk: 0,
         }
     }
 
@@ -170,6 +178,23 @@ impl Vm {
                     2 => shifted,                        // MOVZ
                     3 => (read_reg(&self.cpu, rd as u8, sf) & !(0xffffu64 << (hw * 16))) | shifted, // MOVK
                     _ => return Err(InterpError::InvalidInstruction(insn)),
+                };
+                write_reg(&mut self.cpu, rd as u8, val, sf);
+            }
+            Insn::LogicalReg { sf, opc, shift, rn, rm, rd } => {
+                if shift != 0 {
+                    return Err(InterpError::Unsupported("shifted logical register"));
+                }
+                // In logical instructions, register 31 is XZR (not SP).
+                // ORR Rd, XZR, Rm is the canonical MOV-register alias.
+                let a = if rn == 31 { 0 } else { read_reg(&self.cpu, rn as u8, sf) };
+                let b = if rm == 31 { 0 } else { read_reg(&self.cpu, rm as u8, sf) };
+                let val = match opc {
+                    0 => a & b,            // AND
+                    1 => a | b,            // ORR (also the MOV register alias when rn==31)
+                    2 => a ^ b,            // EOR
+                    3 => !(a & b),         // ANDS/BIC family (approximated)
+                    _ => unreachable!(),
                 };
                 write_reg(&mut self.cpu, rd as u8, val, sf);
             }
@@ -246,32 +271,83 @@ impl Vm {
 
     /// Linux syscall convention: X8 = number, X0..X5 = args, X0 = return.
     fn syscall(&mut self) -> Result<(), InterpError> {
+        use crate::abi::syscalls::*;
         let nr = self.cpu.x[8];
+        let a0 = self.cpu.x[0];
+        let a1 = self.cpu.x[1];
+        let a2 = self.cpu.x[2];
         match nr {
-            64 => {
+            SYS_WRITE => {
                 // write(fd, buf, len)
-                let fd = self.cpu.x[0];
-                let buf = self.cpu.x[1];
-                let len = self.cpu.x[2] as usize;
-                let data = self.mem.read(buf, len)?;
-                if fd == 1 || fd == 2 {
-                    self.output.extend_from_slice(&data);
+                let data = self.mem.read(a1, a2 as usize)?;
+                self.cpu.x[0] = self.fs.write(a0, &data, &mut self.output) as u64;
+            }
+            SYS_READ => {
+                // read(fd, buf, count) — copy into guest memory.
+                match self.fs.read(a0, a2 as usize) {
+                    Ok(data) => {
+                        if !data.is_empty() {
+                            self.mem.write(a1, &data)?;
+                        }
+                        self.cpu.x[0] = data.len() as u64;
+                    }
+                    Err(e) => self.cpu.x[0] = e as u64,
                 }
-                self.cpu.x[0] = len as u64;
             }
-            93 => {
-                // exit(status)
-                self.exited = Some(self.cpu.x[0] as i32);
+            SYS_OPENAT => {
+                // openat(dirfd, pathname, flags, mode) — decode NUL-terminated path.
+                let path = self.read_cstring(a1)?;
+                self.cpu.x[0] = self.fs.open(&path) as u64;
             }
-            39 => {
-                // getpid — stable synthetic value.
+            SYS_CLOSE => {
+                self.cpu.x[0] = self.fs.close(a0) as u64;
+            }
+            SYS_EXIT | SYS_EXIT_GROUP => {
+                self.exited = Some(a0 as i32);
+            }
+            SYS_GETPID | SYS_GETTID => {
                 self.cpu.x[0] = 1;
             }
+            SYS_BRK => {
+                // brk(0) queries, brk(addr) extends. Heap starts at a fixed
+                // guest address; we only track the break, not real pages.
+                const HEAP_BASE: u64 = 0x0000_7fff_0000_0000;
+                if a0 == 0 {
+                    self.cpu.x[0] = if self.brk == 0 { HEAP_BASE } else { self.brk };
+                } else {
+                    self.brk = a0;
+                    self.cpu.x[0] = a0;
+                }
+            }
+            SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK | SYS_SET_TID_ADDRESS => {
+                // Accepted as no-ops: single-threaded guest, no signals to deliver.
+                self.cpu.x[0] = 0;
+            }
             _ => {
-                return Err(InterpError::Unsupported("unimplemented syscall"));
+                // Unknown syscalls surface ENOSYS rather than aborting, so a
+                // guest can probe optional features and fall back gracefully.
+                self.cpu.x[0] = ENOSYS as u64;
             }
         }
         Ok(())
+    }
+
+    /// Read a NUL-terminated string from guest memory.
+    fn read_cstring(&self, addr: u64) -> Result<String, InterpError> {
+        let mut out = Vec::new();
+        let mut cur = addr;
+        loop {
+            let b = self.mem.read(cur, 1)?;
+            if b[0] == 0 {
+                break;
+            }
+            out.push(b[0]);
+            cur += 1;
+            if out.len() > 4096 {
+                return Err(InterpError::Unsupported("path too long"));
+            }
+        }
+        String::from_utf8(out).map_err(|_| InterpError::Unsupported("invalid utf8 path"))
     }
 }
 
@@ -279,6 +355,8 @@ impl Vm {
 #[derive(Debug, Clone, Copy)]
 pub enum Insn {
     Mov { sf: bool, opc: u32, hw: u32, rd: u32, imm16: u32 },
+    /// Logical (shifted register) op — ORR with Rn==31 is the MOV register alias.
+    LogicalReg { sf: bool, opc: u32, shift: u32, rn: u32, rm: u32, rd: u32 },
     Adr { adrp: bool, rd: u32, imm: i64 },
     AddSub { sf: bool, sub: bool, set_flags: bool, imm12: u32, shift: u32, rn: u32, rd: u32 },
     Svc(u32),
@@ -305,6 +383,18 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             hw: (insn >> 21) & 0x3,
             rd: insn & 0x1f,
             imm16: (insn >> 5) & 0xffff,
+        });
+    }
+    // Logical shifted register: sf 0 opc 01010 shift N Rm imm6 Rn Rd
+    // bit21 (N) must be 0 for AND/ORR/EOR/ANDS; MOV register = ORR with Rn=31.
+    if (insn >> 24) & 0x1f == 0x0a && (insn >> 21) & 1 == 0 {
+        return Ok(Insn::LogicalReg {
+            sf: (insn >> 31) & 1 == 1,
+            opc: (insn >> 29) & 0x3,
+            shift: (insn >> 22) & 0x3,
+            rn: (insn >> 5) & 0x1f,
+            rm: (insn >> 16) & 0x1f,
+            rd: insn & 0x1f,
         });
     }
     // ADR / ADRP: op immlo 10000 immhi Rd

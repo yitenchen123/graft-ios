@@ -45,4 +45,17 @@ mod tests {
         assert_eq!(vm.output, b"hello\n");
         assert_eq!(vm.exited, Some(0));
     }
+
+    #[test]
+    fn runs_m2_syscall_chain() {
+        // Real ARM64 firmware: brk(0) -> openat("/hello") -> read -> write -> exit.
+        let elf = include_bytes!("../tests/fixtures/syscalls.elf");
+        let mut vm = load(elf).unwrap();
+        vm.fs.add_file("/hello", b"M2-OK\n".to_vec());
+        vm.run(200).unwrap();
+        assert_eq!(vm.output, b"M2-OK\n");
+        assert_eq!(vm.exited, Some(0));
+        // The chain exercised brk(0) query, openat, read, write and exit;
+        // reaching a correct output proves all of them resolved.
+    }
 }

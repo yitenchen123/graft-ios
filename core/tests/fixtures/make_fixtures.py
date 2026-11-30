@@ -11,12 +11,12 @@ from pathlib import Path
 HERE = Path(__file__).parent
 
 
-def build_hello():
-    """Static ELF: write(1, "hello\\n", 6); exit(0)."""
-    src = HERE / "hello.s"
-    obj = HERE / "hello.o"
+def build_asm(name):
+    """Assemble+link one .s fixture into a static ELF."""
+    src = HERE / f"{name}.s"
+    obj = HERE / f"{name}.o"
     subprocess.run(["aarch64-linux-gnu-as", "-o", str(obj), str(src)], check=True)
-    subprocess.run(["aarch64-linux-gnu-ld", "-o", str(HERE / "hello.elf"), str(obj)], check=True)
+    subprocess.run(["aarch64-linux-gnu-ld", "-o", str(HERE / f"{name}.elf"), str(obj)], check=True)
     obj.unlink(missing_ok=True)
 
 
@@ -72,6 +72,7 @@ def build_dyn():
 
 
 if __name__ == "__main__":
-    build_hello()
+    build_asm("hello")
+    build_asm("syscalls")
     build_dyn()
     print("fixtures rebuilt:", ", ".join(p.name for p in HERE.glob("*.elf")) + ", dyn.so")
