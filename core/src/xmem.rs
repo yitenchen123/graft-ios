@@ -13,10 +13,13 @@
 //! Memory is intentionally never returned (a one-shot quota) to avoid W^X
 //! page flips that AMFI would reject.
 
-#[cfg(target_vendor = "apple")]
+// Only real iOS devices get the mach_vm double-map path. macOS CI runners
+// also report target_vendor=apple, but there the unit tests only exercise
+// bookkeeping — running mach_vm_remap on a host test binary caused SIGBUS.
+#[cfg(target_os = "ios")]
 use std::ffi::c_int;
 
-#[cfg(target_vendor = "apple")]
+#[cfg(target_os = "ios")]
 extern "C" {
     fn mach_vm_allocate(task: u32, address: *mut u64, size: u64, flags: c_int) -> c_int;
     fn mach_vm_remap(
@@ -71,7 +74,7 @@ impl DualView {
         if len == 0 {
             return Err(XmemError::AllocationFailed);
         }
-        #[cfg(target_vendor = "apple")]
+        #[cfg(target_os = "ios")]
         {
             let task = mach_task_self();
             let mut rw_addr: u64 = 0;
@@ -94,10 +97,11 @@ impl DualView {
                 len,
             })
         }
-        #[cfg(not(target_vendor = "apple"))]
+        #[cfg(not(target_os = "ios"))]
         {
-            // Non-Apple hosts (CI, Linux dev): model the dual view with a
-            // single allocation. The unit tests only exercise bookkeeping.
+            // macOS CI runners and Linux dev hosts: model the dual view with
+            // a single allocation. Unit tests only exercise bookkeeping; the
+            // real mach_vm path is compiled only for iOS devices.
             let layout = std::alloc::Layout::from_size_align(len, 16)
                 .map_err(|_| XmemError::AllocationFailed)?;
             let ptr = std::alloc::alloc_zeroed(layout);
