@@ -1,7 +1,7 @@
 # Graft 路线图
 
 > 诚实说明：这是数年量级的开源工程。下面按"可验证的里程碑"拆分，每完成一个都有明确产出。
-> 当前完成度：**M2（最小 Linux ABI）+ M2.5（无 JIT 块解释器）+ M2.6（JIT 地基 + 自检）+ M2.7（PC 相对感知直通编译器）+ M2.8（固定窗口访存原生直通）+ M5 镜像 groundwork ✅**。
+> 当前完成度：**M2（最小 Linux ABI）+ M2.5（无 JIT 块解释器）+ M2.6（JIT 地基 + 自检）+ M2.7（PC 相对感知直通编译器）+ M2.8（固定窗口访存原生直通）+ M3 DEX groundwork + M5 镜像 groundwork ✅**。
 >
 > **对齐用户最终要求后的进度**：要求 = 完整安卓17 + 近乎原生 + 无虚拟化（排除 Hypervisor.framework/QEMU，UML 原生内核符合）+ 镜像内置 IPA + A11/iOS16+。当前落在 **M2.8**，终点是 **M6**。唯一能真跑完整安卓17的现成基座是 Andarium/Kernarium（UML + LineageOS24 + AOT + 内置 1.1GB 镜像，GPL-2.0，iOS26+）；Graft 自研用户态引擎到 M6 仍需 M3（ART/DEX）、M4（图形）、M5（系统服务）。iPhone X（A11/3GB/iOS16）物理上无法运行完整安卓17。
 
@@ -90,12 +90,14 @@
 - [x] 用 `aarch64-linux-gnu-as` 生成的真实机器码验证：`movz w0,#42; str w0,[sp,#-16]!; ldr w1,[sp]; add; ret`，aarch64 host 上原生执行返回 84
 - **验收**：55 单测 + 3 doc 测试全过；aarch64-apple-ios 静态库交叉编译通过 ✅
 
-### M3 — ART 与 DEX
+### M3 — ART 与 DEX（进行中：DEX groundwork）
 **目标**：运行一个纯 Java 的 Android App。
+- [x] `dex.rs` DEX 容器解析：header 校验（magic/endian/size）、string/type/proto/field/method/class 六表偏移、uleb128、MUTF-8 字符串解码、`DexSummary`（5 项单测）
+- [ ] DEX 校验器（结构完整性 + 字节码验证）
 - [ ] 移植 ART 到 iOS（参考 Husk / twoyi platform_art）
-- [ ] DEX 校验与加载
 - [ ] boot-image OAT 的 AOT 预编译
-- **验收**： 一个 "Hello World" APK 显示 TextView
+- **当前验收**：内存构造的结构合法 DEX 能解析出全部表计数与字符串 ✅
+- **最终验收**： 一个 "Hello World" APK 显示 TextView
 
 ### M4 — 图形栈
 **目标**：有画面、能触控。

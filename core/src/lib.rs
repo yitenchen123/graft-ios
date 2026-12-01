@@ -19,6 +19,7 @@ pub mod abi;
 pub mod aot;
 pub mod blocks;
 pub mod codegen;
+pub mod dex;
 pub mod elf;
 pub mod ffi;
 pub mod guest;
