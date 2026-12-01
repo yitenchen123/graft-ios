@@ -2,8 +2,9 @@
 """Generate a minimal, valid EROFS image for Graft's bundled guest boot.
 
 Why a placeholder?
-    A production Android 17 system image is 8-10 GiB and cannot be shipped
-    inside an IPA or built on a GitHub Actions runner. This script emits a
+    A real Android 17 system image is ~1.1 GiB (or ~132 MiB AOT-stripped),
+    which is large for CI but shippable inside a sideloaded IPA (Andarium
+    does exactly this). This script emits a
     tiny image that passes the exact same validation path as a real one
     (EROFS superblock at byte 1024, classic magic 0xE05F2447), so the whole
     "image bundled in IPA -> validate -> mount plan -> overlay" chain is

@@ -6,7 +6,8 @@
 |---|---|---|---|
 | 占位镜像 | 16 KB `system.erofs` | 随 IPA 内置，打通「零下载 → 校验 → 只读挂载 → overlay」全链路 | ✅ `make_placeholder.py`，CI 默认 |
 | 最小镜像 | 几十 KB 的 `system.erofs` | 带真实目录树的 erofs，验证 mount | ✅ 可用 `build-rootfs.sh` |
-| 完整 AOSP 17 | 8–10 GB `system.erofs` | 真正运行 Android 17 桌面 / 任意 APK | 🚧 需 AOSP 源码 + 数小时构建 |
+| 现成 LineageOS 24 | ~1.1 GB（AOT 版 ~132 MB） | Andarium/Kernarium release 直接下载的 Android 17 镜像 | ✅ 可从 releases 获取 |
+| 自建 AOSP 17 | ~1.1 GB `system.erofs` | 自己从源码构建 | 🚧 需 AOSP 源码 + 数小时构建 |
 
 ## 占位镜像（随 IPA 内置，零下载）
 
@@ -19,9 +20,10 @@ python3 tools/image/make_placeholder.py app/Graft/Resources/system.erofs
 的全部校验。XcodeGen 把它作为 bundle 资源打进 IPA，`GuestBoot.boot()` 从
 `Bundle.main` 读取——**安装完即可用，不需要额外下载镜像**。
 
-> 物理限制：完整 Android 17 镜像 8–10 GB，苹果 IPA 与 GitHub Actions runner
-> 都放不下。当前内置的是占位镜像（能过校验、能规划挂载，但不含真实系统）。
-> 注入真镜像见下方「完整 AOSP 17 镜像」。
+> 尺寸说明：真实 Android 17 镜像约 1.1 GB（AOT 版约 132 MB），GitHub Actions
+> artifact 单文件上传较慢但对侧载 IPA 无硬限制——Andarium 自身 1.2 GB IPA 就是
+> 内置 1.1 GB 镜像发布的。占位镜像只在 CI 未提供真镜像时兜底，保证构建链通。
+> 注入真镜像见下方「现成 LineageOS 24 镜像」。
 
 ## 最小镜像（已可用）
 
@@ -40,7 +42,26 @@ bash tools/image/build-rootfs.sh rootfs system.erofs
 > 超级块在文件偏移 1024。经典 erofs 在该处写 magic `0xE05F2447`；
 > mkfs.erofs >= 1.7 写 v2 超级块（checksum + version=3）。两者都支持。
 
-## 完整 AOSP 17 镜像（路线图 M5）
+## 现成 LineageOS 24（Android 17）镜像 —— 首选来源
+
+不用自己构建 AOSP。Andarium/Kernarium 的 GitHub release 直接提供现成镜像：
+
+| 资源 | 大小 | 用途 |
+|---|---|---|
+| `lineage24-...-los24-r29.tar.gz` | ~1.1 GB | 完整 Android 17 系统 |
+| `lineage24-...-los24-r29-aot.tar.gz` | ~132 MB | AOT 裁剪版 |
+
+来源：`https://github.com/imxieyi/Kernarium/releases/tag/andarium-1.1`
+
+```bash
+# 下载并解出镜像，放到内置路径
+curl -L -o /tmp/los24.tar.gz "<上面的 browser_download_url>"
+tar xzf /tmp/los24.tar.gz -C /tmp
+# 把解出的 system.erofs（或对应镜像）覆盖到内置路径
+cp /tmp/<image> app/Graft/Resources/system.erofs
+```
+
+## 自建 AOSP 17 镜像（可选）
 
 1. `repo init -u https://android.googlesource.com/platform/manifest -b android-17.0.0_rXX`
 2. `lunch generic_arm64-ap1a-userdebug && m -j`
