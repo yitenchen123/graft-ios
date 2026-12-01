@@ -15,6 +15,7 @@ Graft 是一个**开源、可自研**的 iOS 运行时项目，目标是在 iPho
 - ✅ syscall 分发层（M2）：`openat/read/write/close/brk` + fd 表，固件跑通 `brk→openat→read→write→exit`
 - ✅ AOT 工具链可运行（`aotc` 已能扫描 Android ELF 并生成单元清单）
 - ✅ EROFS 镜像校验 + AOT/JIT 能力探测（M5 groundwork），`tools/image/` 可生成真实 erofs
+- ✅ **安卓镜像随 IPA 内置，零额外下载**：`GuestBoot` 从 `Bundle.main` 加载 `system.erofs`，CI 内置合法占位镜像打通全链路，注入真 AOSP 17 镜像零代码改动（见 `tools/image/README.md`）
 - ✅ iOS App 骨架、双设备签名路径、CI 工作流齐备
 - ❌ 还不能启动 Android 桌面、还不能跑 APK —— 这些都是**明确标注的后续阶段**（见 [ROADMAP.md](ROADMAP.md)）
 

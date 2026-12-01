@@ -26,6 +26,12 @@ targets:
       - path: Graft
         excludes:
           - Core
+          - Resources
+    # The Android 17 guest image ships INSIDE the IPA (zero extra download).
+    # Bundle.main.url(forResource: "system", withExtension: "erofs") resolves it.
+    # CI replaces this placeholder with a real AOSP EROFS when available.
+    resources:
+      - path: Graft/Resources/system.erofs
     # Graft/Core/libgraft_core.a (downloaded by CI) is linked explicitly via
     # OTHER_LDFLAGS with an absolute path in the workflow, because XcodeGen
     # does not emit .a files found under sources into the link file list.

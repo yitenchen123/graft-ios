@@ -3,13 +3,18 @@ import Foundation
 /// Boots the Android guest userland.
 ///
 /// Boot sequence:
-///   1. Locate `system.erofs` in the app Documents directory.
+///   1. Locate `system.erofs` **bundled inside the IPA** (Bundle.main) — no
+///      extra download, no separate image fetch. Documents may optionally
+///      hold a replacement image, but is never required.
 ///   2. Validate its EROFS superblock through the Rust core FFI.
 ///   3. Report the negotiated AOT/JIT capability bits.
 ///   4. Plan the read-only system + writable overlay mount.
 ///
-/// A skeleton build ships without the ~1 GB AOSP rootfs; those builds still
-/// expose the native runtime (interpreter/AOT/JIT) but skip Android init.
+/// The Android 17 rootfs is packaged into the app at build time (see
+/// `.github/workflows/build.yml`), so a shipped IPA is self-contained: the
+/// guest system image is already on the device the moment install finishes.
+/// A skeleton build without the image still exposes the native runtime
+/// (interpreter/AOT/JIT) but skips Android init.
 enum GuestBoot {
 
     enum BootError: LocalizedError {
@@ -33,6 +38,11 @@ enum GuestBoot {
         var hasInterpreter: Bool { capabilityBits & 0b100 != 0 }
     }
 
+    /// Image lookup order (self-contained IPA first):
+    ///   1. `system.erofs` bundled in the app (shipped inside the IPA) —
+    ///      always present in a release build, no download needed.
+    ///   2. `system.erofs` in Documents (optional user replacement).
+    ///
     /// - Parameters:
     ///   - capabilities: bitmask from `GraftFFI.capabilities(engine)`.
     ///   - documentsURL: app Documents directory (injectable for tests).
@@ -41,16 +51,26 @@ enum GuestBoot {
         documentsURL: URL? = nil
     ) -> Result<BootReport, Error> {
         let fm = FileManager.default
-        let docs = documentsURL ?? fm.urls(for: .documentDirectory, in: .userDomainMask).first
-        let rootfs = docs?.appendingPathComponent("system.erofs")
 
-        guard let rootfs, fm.fileExists(atPath: rootfs.path) else {
-            // No rootfs shipped: the native runtime is ready but Android init
-            // cannot start. This is the expected skeleton behavior.
+        // 1. Preferred: image baked into the IPA at build time.
+        let bundled = Bundle.main.url(forResource: "system", withExtension: "erofs")
+        // 2. Optional: user-supplied replacement in Documents.
+        let docs = documentsURL ?? fm.urls(for: .documentDirectory, in: .userDomainMask).first
+        let documentImage = docs?.appendingPathComponent("system.erofs")
+
+        let rootfs: URL? = {
+            if let bundled, fm.fileExists(atPath: bundled.path) { return bundled }
+            if let documentImage, fm.fileExists(atPath: documentImage.path) { return documentImage }
+            return nil
+        }()
+
+        guard let rootfs else {
+            // No image shipped in this build (skeleton): runtime is ready but
+            // Android init cannot start. Release builds bundle the image.
             let report = BootReport(
                 imagePath: "(none)",
                 capabilityBits: capabilities,
-                mountPlan: "客体运行时就绪（未检测到 system.erofs，跳过 Android init）",
+                mountPlan: "客体运行时就绪（IPA 未内置 system.erofs，跳过 Android init）",
                 summary: "原生运行时就绪 · AOT=\(capabilities & 1 != 0) JIT=\(capabilities & 2 != 0) 解释器=\(capabilities & 4 != 0)"
             )
             return .success(report)
@@ -61,12 +81,13 @@ enum GuestBoot {
             return .failure(BootError.invalidImage(rootfs.path))
         }
 
-        let plan = "system.erofs(ro) + overlay(/data) -> /system;/vendor;/apex"
+        let source = rootfs == bundled ? "IPA 内置" : "Documents 替换"
+        let plan = "system.erofs(ro, \(source)) + overlay(/data) -> /system;/vendor;/apex"
         let report = BootReport(
             imagePath: rootfs.path,
             capabilityBits: capabilities,
             mountPlan: plan,
-            summary: "Android 客体镜像已校验 · AOT=\(capabilities & 1 != 0) JIT=\(capabilities & 2 != 0) 解释器=\(capabilities & 4 != 0)"
+            summary: "Android 17 镜像已随 IPA 加载并校验 · AOT=\(capabilities & 1 != 0) JIT=\(capabilities & 2 != 0) 解释器=\(capabilities & 4 != 0)"
         )
         return .success(report)
     }

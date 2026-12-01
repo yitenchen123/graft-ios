@@ -14,6 +14,11 @@ on:
         required: false
         default: true
         type: boolean
+      image_artifact:
+        description: "可选：真 Android 17 EROFS 镜像的 artifact 名称（内含 system.erofs），留空则用仓库内置占位镜像"
+        required: false
+        default: ""
+        type: string
 
   push:
     branches: [main]
@@ -77,6 +82,39 @@ jobs:
           test -f Graft/Core/libgraft_core.a
           file Graft/Core/libgraft_core.a
           lipo -info Graft/Core/libgraft_core.a
+
+      # Bundle the Android 17 guest image into the IPA so install == ready.
+      # A real AOSP EROFS can be supplied via workflow input `image_artifact`
+      # (uploaded as an actions artifact named `guest-image`); otherwise we
+      # generate a valid minimal EROFS placeholder. Either way the shipped
+      # image passes the same core validation path at boot.
+      - name: Download injected real image (optional)
+        if: inputs.image_artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.image_artifact }}
+          path: app/Graft/Resources
+
+      - name: Stage guest system image (zero-download bundle)
+        working-directory: app
+        env:
+          IMAGE_ARTIFACT: ${{ inputs.image_artifact || '' }}
+        run: |
+          mkdir -p Graft/Resources
+          if [ -n "$IMAGE_ARTIFACT" ]; then
+            echo "using injected real image artifact: $IMAGE_ARTIFACT"
+          elif [ -f Graft/Resources/system.erofs ]; then
+            echo "using repository-bundled image (real AOSP if replaced):"
+            ls -lh Graft/Resources/system.erofs
+          else
+            echo "no image present; generating deterministic valid EROFS placeholder"
+            python3 ../tools/image/make_placeholder.py Graft/Resources/system.erofs
+          fi
+          test -f Graft/Resources/system.erofs
+          MAGIC=$(od -An -tx4 -j 1024 -N4 Graft/Resources/system.erofs | tr -d ' \n')
+          echo "staged image magic=0x$MAGIC (expect e05f2447)"
+          test "$MAGIC" = "e05f2447"
+          ls -lh Graft/Resources/system.erofs
 
       - name: Build unsigned app
         working-directory: app

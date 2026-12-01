@@ -117,7 +117,7 @@ Android 代码按 bionic 编译，绝不能静默回落到 Darwin 同名导出�
 - 解释器当前覆盖 M1/M2 指令子集（含 ADD/SUB 寄存器），浮点/SIMD/原子/更多 syscall 待后续补齐。
 - **JIT 地基已接入**（`jit.rs`）：ARM64 同构直通 + Henge 式 `movz w0,#42` 自检（aarch64 host 上 RW→RX split 后真实调用，返回 42 才算可用）。三设备授权路径建模完成（越狱 / 调试器 bless / iOS 27 自配对），Swift `JITManager` 以自检为准。但仍只是地基：完整 DBT（访存 inline TLB、块链、PAC 降级、系统寄存器改写）未做，JIT 目前只覆盖纯计算直通块，ctrl-flow/访存/SVC 仍回退解释器。stock iOS 未授权时不会走执行路径。
 - 动态段已解析（DT_NEEDED/DT_STRTAB/DT_RELA），但**重定位实际应用**与符号绑定待 M2。
-- 客体 rootfs（system.erofs）未随工程提供，需单独构建 AOSP。
+- 客体 rootfs（system.erofs）**随 IPA 内置**：`GuestBoot` 优先从 `Bundle.main` 读取，Documents 仅作可选替换。CI 默认内置 `tools/image/make_placeholder.py` 生成的合法占位 EROFS（16 KB，过全部校验）——安装即 ready、零额外下载。完整 Android 17 镜像 8–10 GB 超出 IPA/runner 上限，需单独构建 AOSP 后覆盖 `app/Graft/Resources/system.erofs` 或经 `image_artifact` 注入，零代码改动。
 - Binder/futex 目前是数据结构与分派框架，具体 syscall 实现待补。
 - 未做 DEX 验证与 binary XML 解码。
 
