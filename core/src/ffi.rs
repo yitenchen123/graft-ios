@@ -259,6 +259,46 @@ pub unsafe extern "C" fn graft_jit_selfcheck(result: *mut c_int) -> c_int {
     }
 }
 
+/// Analyze native passthrough coverage of the first `max` guest words at the
+/// ELF entry point, compiled as if running in a fixed address window. Fills
+/// `coverage[0..6]` with `[total, verbatim, relocated, internal_branch,
+/// returns, boundary]`. Returns the passthrough ratio * 1000 (0..1000), or -1
+/// on bad arguments. This lets the App show a real, measured "how much runs
+/// natively" number instead of an assumed one — the metric that distinguishes
+/// Graft's AOT/JIT path from an interpreter.
+#[no_mangle]
+pub unsafe extern "C" fn graft_jit_coverage(
+    elf_bytes: *const u8,
+    len: usize,
+    max: usize,
+    coverage: *mut u32,
+) -> c_int {
+    if elf_bytes.is_null() || coverage.is_null() {
+        return -1;
+    }
+    let bytes = std::slice::from_raw_parts(elf_bytes, len);
+    let vm = match loader::load(bytes) {
+        Ok(vm) => vm,
+        Err(_) => return -1,
+    };
+    let entry = vm.cpu.pc;
+    let mut words = Vec::with_capacity(max.min(4096));
+    for i in 0..max.min(4096) {
+        let addr = entry.wrapping_add(4 * i as u64);
+        match vm.mem.read_u32(addr) {
+            Ok(w) => words.push(w),
+            Err(_) => break,
+        }
+    }
+    let block = crate::codegen::compile_block(&words, entry, entry, max);
+    let mut buf = [0u32; 6];
+    if !crate::codegen::coverage_into(&block, &mut buf) {
+        return -1;
+    }
+    std::ptr::copy_nonoverlapping(buf.as_ptr(), coverage, 6);
+    (block.coverage.passthrough_ratio() * 1000.0) as c_int
+}
+
 /// Human-readable label for a JIT authorization path code. Caller frees via
 /// `graft_string_free`. Codes: 0 jailbreak, 1 debugger bless, 2 iOS 27 pairing,
 /// 3 unavailable.
@@ -333,6 +373,18 @@ mod tests {
         } else {
             assert_eq!(result, -1);
         }
+    }
+
+    #[test]
+    fn jit_coverage_through_ffi() {
+        let elf = include_bytes!("../tests/fixtures/hello.elf");
+        let mut cov = [0u32; 6];
+        let ratio = unsafe { graft_jit_coverage(elf.as_ptr(), elf.len(), 32, cov.as_mut_ptr()) };
+        assert!((0..=1000).contains(&ratio), "ratio per mille must be in 0..1000");
+        assert!(cov[0] > 0, "must have inspected at least one guest word");
+        assert_eq!(cov[0], cov[1] + cov[2] + cov[3] + cov[4] + cov[5]);
+        // Null pointer is rejected.
+        assert_eq!(unsafe { graft_jit_coverage(elf.as_ptr(), elf.len(), 32, std::ptr::null_mut()) }, -1);
     }
 
     #[test]

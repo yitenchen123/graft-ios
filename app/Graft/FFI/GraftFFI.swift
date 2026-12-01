@@ -149,6 +149,39 @@ enum GraftFFI {
         graft_jit_auth_grants(code.rawValue) != 0
     }
 
+    /// Measured native-passthrough coverage of an ELF's entry code.
+    /// `ratioPerMille` is 0..1000 (1000 = every instruction runs natively).
+    /// The six counters are [total, verbatim, relocated, internalBranch,
+    /// returns, boundary]. This is the real "how much runs natively" number.
+    struct JitCoverage {
+        let ratioPerMille: Int32
+        let total: UInt32
+        let verbatim: UInt32
+        let relocated: UInt32
+        let internalBranch: UInt32
+        let returns: UInt32
+        let boundary: UInt32
+        var percent: Double { Double(ratioPerMille) / 10.0 }
+    }
+
+    static func jitCoverage(_ bytes: [UInt8], maxWords: Int = 32) -> JitCoverage? {
+        var counters = [UInt32](repeating: 0, count: 6)
+        let ratio: Int32 = bytes.withUnsafeBytes { raw in
+            graft_jit_coverage(
+                raw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                bytes.count,
+                maxWords,
+                &counters
+            )
+        }
+        guard ratio >= 0 else { return nil }
+        return JitCoverage(
+            ratioPerMille: ratio,
+            total: counters[0], verbatim: counters[1], relocated: counters[2],
+            internalBranch: counters[3], returns: counters[4], boundary: counters[5]
+        )
+    }
+
     /// Validate an EROFS guest image at a filesystem path.
     /// 1 = valid, 0 = invalid image, -1 = unreadable.
     static func validateImage(at path: String) -> Int32 {
@@ -214,3 +247,11 @@ private func graft_jit_auth_label(_ code: Int32) -> UnsafeMutablePointer<CChar>?
 
 @_silgen_name("graft_jit_auth_grants")
 private func graft_jit_auth_grants(_ code: Int32) -> Int32
+
+@_silgen_name("graft_jit_coverage")
+private func graft_jit_coverage(
+    _ elfBytes: UnsafePointer<UInt8>?,
+    _ len: Int,
+    _ maxWords: Int,
+    _ coverage: UnsafeMutablePointer<UInt32>?
+) -> Int32

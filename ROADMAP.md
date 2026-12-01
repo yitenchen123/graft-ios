@@ -1,7 +1,7 @@
 # Graft 路线图
 
 > 诚实说明：这是数年量级的开源工程。下面按"可验证的里程碑"拆分，每完成一个都有明确产出。
-> 当前完成度：**M2（最小 Linux ABI）+ M2.5（无 JIT 块解释器）+ M2.6（JIT 地基 + 自检）+ M5 镜像 groundwork ✅**。
+> 当前完成度：**M2（最小 Linux ABI）+ M2.5（无 JIT 块解释器）+ M2.6（JIT 地基 + 自检）+ M2.7（PC 相对感知直通编译器）+ M5 镜像 groundwork ✅**。
 
 ## 已完成
 
@@ -66,6 +66,17 @@
 - [x] FFI `graft_jit_selfcheck` / `graft_jit_auth_label` / `graft_jit_auth_grants` + Swift `JITManager` 接线（自检为准，路径为辅）
 - [x] 验收：41 单测 + 2 doc 测试全过；aarch64 runner 上自检真实执行
 - 说明：这是 JIT **地基**（直通 + 自检 + 授权），完整 DBT（访存 inline TLB、分支链、PAC 降级）仍属 M3+ 性能工作
+
+### M2.7 — PC 相对感知的 AOT/JIT 直通编译器 ✅
+**目标**：把直通从"仅算术"推进到可量化、地址正确的原生执行路径——这是比 Andarium 用户态解释器更快的根本。
+- [x] `codegen.rs`：`NativeKind` 五分类（Verbatim/PcRel/InternalBranch/Return/Boundary）
+- [x] 修复 M2.6 遗留 bug：`ADR/ADRP` 曾被误判为无条件直通（PC 相对 → 换到不同 host PC 会算出错误客体地址，是"假直通"）；现在 `jit::classify` 将其判为边界，由 PC 感知编译器重编码
+- [x] `relocate_adr`：ADR/ADRP 的 21 位立即数按 guest/host PC 差重编码；溢出则安全回退解释器而非生成错误地址
+- [x] 块内分支直通（相对偏移不变）、`BL`/`SVC`/访存保留为边界（待 M3 块链接 + inline TLB）
+- [x] `BlockCoverage` + `graft_jit_coverage` FFI + Swift `jitCoverage`：可测量的"原生直通率"，取代口头宣称
+- [x] aarch64 host 上真实执行编译块返回 42；`compile_native_block` 暴露给上层
+- **验收**：52 单测 + 3 doc 测试全过；aarch64-apple-ios 静态库交叉编译通过 ✅
+- **为何关键**：Kernarium/Andarium 已支持 JIT 但用户态仍是 iSH 式解释器，缺的是 AOT（作者称做完快 60–100%）。Graft 的 AOT 静态直通 + 热点 JIT 正是这块，且 syscall 走用户态函数调用、无内核陷出，这是"完整 Android 跑得快"的正确路径。
 
 ### M3 — ART 与 DEX
 **目标**：运行一个纯 Java 的 Android App。

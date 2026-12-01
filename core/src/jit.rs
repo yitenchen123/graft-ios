@@ -24,6 +24,7 @@
 //! That capability is probed by Swift (`JITManager`) before this module's
 //! execute path is used.
 
+use crate::codegen::{compile_block, NativeKind};
 use crate::interp::{decode, Insn};
 
 /// A guest instruction that cannot run unchanged on the host.
@@ -54,9 +55,33 @@ pub fn classify(word: u32) -> Option<PassthroughStop> {
             Some(PassthroughStop::Branch)
         }
         Insn::LoadStore { .. } => Some(PassthroughStop::Memory),
-        Insn::Nop | Insn::Mov { .. } | Insn::LogicalReg { .. } | Insn::Adr { .. }
+        // ADR/ADRP are PC-relative: copying them verbatim to a different host
+        // PC yields a wrong guest address. The old code classified them as
+        // native — a false passthrough. Treat them as a boundary here; the
+        // PC-aware compiler in `codegen` re-encodes them when safe.
+        Insn::Adr { .. } => Some(PassthroughStop::Unknown),
+        Insn::Nop | Insn::Mov { .. } | Insn::LogicalReg { .. }
         | Insn::AddSub { .. } | Insn::AddSubReg { .. } => None,
     }
+}
+
+/// Compile a block with full PC-relative awareness (ADR/ADRP relocation,
+/// intra-block branch passthrough) and return the emitted native words plus
+/// coverage. This supersedes [`emit_block`] for real guest code; `emit_block`
+/// stays as the byte-level passthrough primitive used by the self-check.
+pub fn compile_native_block(
+    guest_words: &[u32],
+    guest_pc: u64,
+    host_pc: u64,
+    max: usize,
+) -> (Vec<u32>, crate::codegen::BlockCoverage) {
+    let block = compile_block(guest_words, guest_pc, host_pc, max);
+    (block.words, block.coverage)
+}
+
+/// Whether a word is safe to copy verbatim at an identical guest/host PC.
+pub fn is_verbatim_native(word: u32) -> bool {
+    crate::codegen::native_kind(word) == NativeKind::Verbatim
 }
 
 /// Emit a native passthrough block from guest words.
