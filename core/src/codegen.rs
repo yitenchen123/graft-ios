@@ -318,6 +318,7 @@ pub fn compile_block_in(
 /// Execute compiled native words on an aarch64 host. Returns the function's
 /// `w0` result when runtime codegen is genuinely available, else `None`.
 #[cfg(all(target_arch = "aarch64", not(target_os = "ios")))]
+#[allow(dead_code)] // used by #[cfg(test)] native-execution checks
 fn execute_native(words: &[u32]) -> Option<i32> {
     use std::ffi::{c_int, c_void};
 
@@ -490,13 +491,15 @@ mod tests {
     #[test]
     fn m28_fixed_window_passes_through_real_load_store_block() {
         // Assembled with aarch64-linux-gnu-as:
-        //   movz w0,#42 ; str w0,[sp,#-16]! ; ldr w1,[sp]
+        //   movz w0,#42 ; str w0,[sp,#-16]! ; ldr w1,[sp],#16
         //   add w0,w1,w0 ; ret
-        // [sp,#-16]! is pre-index (decoder cannot see it); [sp] is unsigned.
+        // Both memory ops are pre/post-index (decoder cannot see them). The
+        // ldr is post-index so sp is restored before ret — required by AAPCS
+        // for the native execution test (an unbalanced sp aborts the host).
         let guest = [
             0x5280_0540u32, // movz w0, #42
             0xb81f_0fe0,    // str  w0, [sp, #-16]!
-            0xb940_03e1,    // ldr  w1, [sp]
+            0xb841_07e1,    // ldr  w1, [sp], #16
             0x0b00_0020,    // add  w0, w1, w0
             0xd65f_03c0,    // ret
         ];
@@ -526,7 +529,7 @@ mod tests {
         // Same real firmware; on an aarch64 host the verbatim block must run
         // the store/load natively and return 42 + 42 = 84.
         let guest = [
-            0x5280_0540u32, 0xb81f_0fe0, 0xb940_03e1, 0x0b00_0020, 0xd65f_03c0,
+            0x5280_0540u32, 0xb81f_0fe0, 0xb841_07e1, 0x0b00_0020, 0xd65f_03c0,
         ];
         let block = compile_block_in(&guest, 0x400000, 0x400000, 16, AddressMode::FixedWindow);
         match execute_native(&block.words) {
