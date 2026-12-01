@@ -290,7 +290,17 @@ pub unsafe extern "C" fn graft_jit_coverage(
             Err(_) => break,
         }
     }
-    let block = crate::codegen::compile_block(&words, entry, entry, max);
+    // M2.8: measure the AOT fixed-window reality (guest VA == host VA), where
+    // loads/stores and ADR/ADRP are byte-identical and run natively. This is
+    // the number that reflects "how fast Android libraries really run"; the
+    // conservative Relocated mode remains available via compile_block().
+    let block = crate::codegen::compile_block_in(
+        &words,
+        entry,
+        entry,
+        max,
+        crate::codegen::AddressMode::FixedWindow,
+    );
     let mut buf = [0u32; 6];
     if !crate::codegen::coverage_into(&block, &mut buf) {
         return -1;

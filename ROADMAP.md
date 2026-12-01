@@ -1,7 +1,9 @@
 # Graft 路线图
 
 > 诚实说明：这是数年量级的开源工程。下面按"可验证的里程碑"拆分，每完成一个都有明确产出。
-> 当前完成度：**M2（最小 Linux ABI）+ M2.5（无 JIT 块解释器）+ M2.6（JIT 地基 + 自检）+ M2.7（PC 相对感知直通编译器）+ M5 镜像 groundwork ✅**。
+> 当前完成度：**M2（最小 Linux ABI）+ M2.5（无 JIT 块解释器）+ M2.6（JIT 地基 + 自检）+ M2.7（PC 相对感知直通编译器）+ M2.8（固定窗口访存原生直通）+ M5 镜像 groundwork ✅**。
+>
+> **对齐用户最终要求后的进度**：要求 = 完整安卓17 + 近乎原生 + 无虚拟化（排除 Hypervisor.framework/QEMU，UML 原生内核符合）+ 镜像内置 IPA + A11/iOS16+。当前落在 **M2.8**，终点是 **M6**。唯一能真跑完整安卓17的现成基座是 Andarium/Kernarium（UML + LineageOS24 + AOT + 内置 1.1GB 镜像，GPL-2.0，iOS26+）；Graft 自研用户态引擎到 M6 仍需 M3（ART/DEX）、M4（图形）、M5（系统服务）。iPhone X（A11/3GB/iOS16）物理上无法运行完整安卓17。
 
 ## 已完成
 
@@ -77,6 +79,16 @@
 - [x] aarch64 host 上真实执行编译块返回 42；`compile_native_block` 暴露给上层
 - **验收**：52 单测 + 3 doc 测试全过；aarch64-apple-ios 静态库交叉编译通过 ✅
 - **为何关键**：Kernarium/Andarium 已支持 JIT 但用户态仍是 iSH 式解释器，缺的是 AOT（作者称做完快 60–100%）。Graft 的 AOT 静态直通 + 热点 JIT 正是这块，且 syscall 走用户态函数调用、无内核陷出，这是"完整 Android 跑得快"的正确路径。
+
+### M2.8 — 固定窗口访存原生直通 ✅
+**目标**：把"吃满硬件"从算术推进到访存——真实代码以内存操作为主，这是逼近原生的关键瓶颈。
+- [x] `codegen.rs` 新增 `AddressMode`（FixedWindow / Relocated）
+- [x] `is_gpr_memory_op`：按 ARM64 编码位识别 GPR load/store（含 pre/post-index、register offset），不依赖解释器的窄解码
+- [x] 固定窗口（AOT，guest VA == host VA，即 Husk/Andarium 映射模型）：LDR/STR/ADR/ADRP 字节级直通，**零边界**；JIT 重定位模式仍保守回退，待 inline TLB
+- [x] `compile_block_in` 带显式 mode；`compile_block`/`native_kind` 作为 Relocated 兼容包装，FFI/Swift 签名不变
+- [x] 修正 FFI `graft_jit_coverage` 注释与实现不符（原注释称 fixed window 却用保守模式）——现在按 AOT 固定窗口测量真实直通率
+- [x] 用 `aarch64-linux-gnu-as` 生成的真实机器码验证：`movz w0,#42; str w0,[sp,#-16]!; ldr w1,[sp]; add; ret`，aarch64 host 上原生执行返回 84
+- **验收**：55 单测 + 3 doc 测试全过；aarch64-apple-ios 静态库交叉编译通过 ✅
 
 ### M3 — ART 与 DEX
 **目标**：运行一个纯 Java 的 Android App。
