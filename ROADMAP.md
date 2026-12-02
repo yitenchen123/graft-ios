@@ -1,7 +1,7 @@
 # Graft 路线图
 
 > 诚实说明：这是数年量级的开源工程。下面按"可验证的里程碑"拆分，每完成一个都有明确产出。
-> 当前完成度：**M2（最小 Linux ABI）+ M2.5（无 JIT 块解释器）+ M2.6（JIT 地基 + 自检）+ M2.7（PC 相对感知直通编译器）+ M2.8（固定窗口访存原生直通）+ M3 DEX groundwork + M5 镜像 groundwork ✅**。
+> 当前完成度：**M2（最小 Linux ABI）+ M2.5（无 JIT 块解释器）+ M2.6（JIT 地基 + 自检）+ M2.7（PC 相对感知直通编译器）+ M2.8（固定窗口访存原生直通）+ M3 DEX 解析（method/class/code_item/opcode）+ M4 图形后端协商 + M5 镜像 groundwork ✅**。69 单测 + 3 doc 全过，aarch64-apple-ios 交叉编译通过。
 >
 > **对齐用户最终要求后的进度**：要求 = 完整安卓17 + 近乎原生 + 无虚拟化（排除 Hypervisor.framework/QEMU，UML 原生内核符合）+ 镜像内置 IPA + A11/iOS16+。当前落在 **M2.8**，终点是 **M6**。唯一能真跑完整安卓17的现成基座是 Andarium/Kernarium（UML + LineageOS24 + AOT + 内置 1.1GB 镜像，GPL-2.0，iOS26+）；Graft 自研用户态引擎到 M6 仍需 M3（ART/DEX）、M4（图形）、M5（系统服务）。iPhone X（A11/3GB/iOS16）物理上无法运行完整安卓17。
 
@@ -90,21 +90,28 @@
 - [x] 用 `aarch64-linux-gnu-as` 生成的真实机器码验证：`movz w0,#42; str w0,[sp,#-16]!; ldr w1,[sp]; add; ret`，aarch64 host 上原生执行返回 84
 - **验收**：55 单测 + 3 doc 测试全过；aarch64-apple-ios 静态库交叉编译通过 ✅
 
-### M3 — ART 与 DEX（进行中：DEX groundwork）
+### M3 — ART 与 DEX（进行中：DEX 解析）
 **目标**：运行一个纯 Java 的 Android App。
 - [x] `dex.rs` DEX 容器解析：header 校验（magic/endian/size）、string/type/proto/field/method/class 六表偏移、uleb128、MUTF-8 字符串解码、`DexSummary`（5 项单测）
-- [ ] DEX 校验器（结构完整性 + 字节码验证）
+- [x] `method_id_at`/`resolve_method`/`type_descriptor_at`：method_id → 类名 + 方法名
+- [x] `class_def_at`：class_def_item（class_idx/flags/superclass/class_data_off）
+- [x] `code_item_at`：code_item 头 + insns 流边界校验
+- [x] `instruction_width`/`decode_instruction`：fail-closed Dalvik 操作码宽度表（只建模确定格式，未知 → BadOpcode，验证器绝不同步错位）
+- [ ] DEX 校验器（结构完整性 + 字节码验证，操作数解码待补）
 - [ ] 移植 ART 到 iOS（参考 Husk / twoyi platform_art）
 - [ ] boot-image OAT 的 AOT 预编译
-- **当前验收**：内存构造的结构合法 DEX 能解析出全部表计数与字符串 ✅
+- **当前验收**：真实结构 DEX 能解析出方法→类名/方法名、code_item、操作码宽度（9 项单测）✅
 - **最终验收**： 一个 "Hello World" APK 显示 TextView
 
-### M4 — 图形栈
+### M4 — 图形栈（进行中：后端协商）
 **目标**：有画面、能触控。
-- [ ] ANGLE (GLES) → MoltenVK → Metal 链路
+- [x] `core/src/graphics.rs`：VulkanBackend/DeviceGPUClass、`classify_device`（iPhone/iPad/Mac model-major → Metal4/Legacy）、`resolve` 协商（A11–A13 上 KosmicKrisp→MoltenVK 回退）、`default_backend`
+- [x] FFI：`graft_graphics_classify`/`resolve`/`default_backend`（稳定整数码，Swift 与 core 共用同一决策）
+- [ ] ANGLE (GLES) → MoltenVK/KosmicKrisp → Metal 渲染链路接通
 - [ ] gfxstream / hwcomposer 协议层
 - [ ] `MultiTouchBridge` 接通 guest InputReader
-- **验收**： 一个 OpenGL 三角形旋转，触控可拖动
+- **当前验收**：设备→后端协商纯逻辑 4 项单测 + FFI 1 项通过，iOS 交叉编译 OK ✅
+- **最终验收**： 一个 OpenGL 三角形旋转，触控可拖动
 
 ### M5 — 系统服务与完整启动
 **目标**：进入 Android 桌面。
