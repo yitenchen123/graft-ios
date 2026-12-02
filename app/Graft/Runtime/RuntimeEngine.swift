@@ -17,6 +17,11 @@ final class RuntimeEngine: ObservableObject {
     @Published var modeLabel = "—"
     @Published var aotBlocks: UInt64 = 0
 
+    // --- Graphics backend switch -------------------------------------------
+    @Published var gpuClass: DeviceGPUClass = .unknown
+    @Published var vulkanBackend: VulkanBackend = .moltenVK
+    @Published var graphicsChain = ""
+
     let jit = JITManager()
     let aot = AOTManager()
 
@@ -26,9 +31,29 @@ final class RuntimeEngine: ObservableObject {
     func prepare() {
         jit.probe()
         aot.loadManifest()
+        gpuClass = GraphicsResolver.detectDeviceClass()
+        vulkanBackend = GraphicsResolver.restoredPreference(device: gpuClass)
+        refreshGraphicsChain()
         appendLog("Graft core v\(GraftFFI.version())")
         appendLog(jit.detail)
         appendLog("AOT 单元 \(aot.translatedCount) 个，共 \(aot.totalBlocks) 块")
+        appendLog("图形后端：\(graphicsChain)")
+    }
+
+    /// User flipped the Vulkan backend switch. Persist + re-negotiate against
+    /// the real device class (A11–A13 never get KosmicKrisp/Metal 4).
+    func setVulkanBackend(_ backend: VulkanBackend) {
+        vulkanBackend = backend
+        GraphicsResolver.persist(backend)
+        refreshGraphicsChain()
+        appendLog("切换 Vulkan 后端：\(graphicsChain)")
+    }
+
+    private func refreshGraphicsChain() {
+        let chain = GraphicsResolver.resolve(requested: vulkanBackend, device: gpuClass)
+        // Reflect the *effective* backend so the UI never lies about what runs.
+        vulkanBackend = chain.effective
+        graphicsChain = chain.description
     }
 
     /// Start the guest Android system. On stock iOS this is AOT-only; on a

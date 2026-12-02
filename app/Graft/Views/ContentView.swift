@@ -11,6 +11,7 @@ struct ContentView: View {
                     header
                     statusCard
                     capabilityCard
+                    graphicsCard
                     startButton
                     infoCard
                 }
@@ -69,6 +70,36 @@ struct ContentView: View {
                 .font(.caption).foregroundStyle(.secondary)
             Button("重新探测 JIT") { engine.jit.acquire() }
                 .font(.caption)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding()
+        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var graphicsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("图形渲染后端", systemImage: "rectangle.on.rectangle.angled")
+            Text("OpenGL/ES 固定走 Mesa Virgl + Zink（同 Andarium）；Vulkan 驱动可选：")
+                .font(.caption).foregroundStyle(.secondary)
+            Picker("Vulkan 驱动", selection: Binding(
+                get: { engine.vulkanBackend },
+                set: { engine.setVulkanBackend($0) }
+            )) {
+                ForEach(VulkanBackend.allCases) { backend in
+                    Text(backend.rawValue).tag(backend)
+                }
+            }
+            .pickerStyle(.segmented)
+            Text(engine.vulkanBackend.summary)
+                .font(.caption2).foregroundStyle(.secondary)
+            Text(engine.graphicsChain)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if engine.gpuClass == .legacy && engine.vulkanBackend == .kosmicKrisp {
+                Label("本机无 Metal 4，KosmicKrisp 已回退 MoltenVK", systemImage: "exclamationmark.triangle")
+                    .font(.caption2).foregroundStyle(.orange)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding()
