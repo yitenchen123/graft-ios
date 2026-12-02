@@ -324,6 +324,72 @@ pub unsafe extern "C" fn graft_jit_auth_grants(code: c_int) -> c_int {
     if crate::jit::JitAuth::from_code(code).grants_codegen() { 1 } else { 0 }
 }
 
+// --- M4 graphics negotiation FFI -------------------------------------------
+//
+// Stable integer codes so no Rust type crosses the boundary:
+//   device class : 0 = Unknown, 1 = Legacy, 2 = Metal4
+//   backend      : 0 = MoltenVK, 1 = KosmicKrisp
+// Swift mirrors these in `GraphicsResolver` / `VulkanBackend.code`.
+
+use crate::graphics::{self, DeviceGPUClass, VulkanBackend};
+
+fn device_from_code(code: c_int) -> DeviceGPUClass {
+    match code {
+        2 => DeviceGPUClass::Metal4,
+        1 => DeviceGPUClass::Legacy,
+        _ => DeviceGPUClass::Unknown,
+    }
+}
+
+fn device_to_code(d: DeviceGPUClass) -> c_int {
+    match d {
+        DeviceGPUClass::Metal4 => 2,
+        DeviceGPUClass::Legacy => 1,
+        DeviceGPUClass::Unknown => 0,
+    }
+}
+
+fn backend_from_code(code: c_int) -> VulkanBackend {
+    if code == 1 { VulkanBackend::KosmicKrisp } else { VulkanBackend::MoltenVK }
+}
+
+fn backend_to_code(b: VulkanBackend) -> c_int {
+    match b {
+        VulkanBackend::KosmicKrisp => 1,
+        VulkanBackend::MoltenVK => 0,
+    }
+}
+
+/// Classify an `hw.machine` model identifier (NUL-terminated C string) into a
+/// device GPU class code (0 Unknown / 1 Legacy / 2 Metal4).
+#[no_mangle]
+pub unsafe extern "C" fn graft_graphics_classify(model: *const c_char) -> c_int {
+    if model.is_null() {
+        return 0;
+    }
+    let model_str = match std::ffi::CStr::from_ptr(model).to_str() {
+        Ok(s) => s,
+        Err(_) => return 0,
+    };
+    device_to_code(graphics::classify_device(model_str))
+}
+
+/// Negotiate a requested backend code against a device class code, returning
+/// the effective backend code (0 MoltenVK / 1 KosmicKrisp).
+#[no_mangle]
+pub extern "C" fn graft_graphics_resolve(requested: c_int, device: c_int) -> c_int {
+    backend_to_code(graphics::resolve(
+        backend_from_code(requested),
+        device_from_code(device),
+    ).effective)
+}
+
+/// First-run default backend code for a device class code.
+#[no_mangle]
+pub extern "C" fn graft_graphics_default_backend(device: c_int) -> c_int {
+    backend_to_code(graphics::default_backend(device_from_code(device)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,5 +485,22 @@ mod tests {
         let handle = graft_engine_new(0, 0); // interpreter fallback
         assert_eq!(unsafe { graft_capabilities(handle) }, 0b100);
         unsafe { graft_engine_free(handle) };
+    }
+
+    #[test]
+    fn graphics_ffi_negotiates_backends() {
+        // Device classification through the C boundary.
+        let iphone_x = std::ffi::CString::new("iPhone10,3").unwrap();
+        let iphone17 = std::ffi::CString::new("iPhone18,1").unwrap();
+        assert_eq!(unsafe { graft_graphics_classify(iphone_x.as_ptr()) }, 1); // Legacy
+        assert_eq!(unsafe { graft_graphics_classify(iphone17.as_ptr()) }, 2); // Metal4
+
+        // Requesting KosmicKrisp (1) downgrades to MoltenVK (0) on legacy (1).
+        assert_eq!(graft_graphics_resolve(1, 1), 0);
+        // On Metal4 (2) it is honoured.
+        assert_eq!(graft_graphics_resolve(1, 2), 1);
+        // Defaults.
+        assert_eq!(graft_graphics_default_backend(1), 0);
+        assert_eq!(graft_graphics_default_backend(2), 1);
     }
 }

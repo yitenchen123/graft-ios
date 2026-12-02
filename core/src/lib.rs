@@ -22,6 +22,7 @@ pub mod codegen;
 pub mod dex;
 pub mod elf;
 pub mod ffi;
+pub mod graphics;
 pub mod guest;
 pub mod image;
 pub mod interp;
