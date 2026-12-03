@@ -35,6 +35,21 @@ jobs:
         with:
           fetch-depth: 1
 
+      - name: Cache prebuilt + dependency sources/builds
+        uses: actions/cache@v4
+        with:
+          path: |
+            vendor/kernarium/.build/android/inputs
+            vendor/kernarium/.build/android/releases
+            vendor/kernarium/.build/kernel/artifacts
+            vendor/kernarium/.build/dependencies
+            vendor/kernarium/.build/dependency-cache
+            vendor/kernarium/.build/dependency-build
+            vendor/kernarium/external/sources
+          key: graft-ios26-${{ hashFiles('vendor/kernarium/dependencies/manifest.tsv', 'vendor/kernarium/dependencies/build.sh', 'vendor/kernarium/CMakeLists.txt', '.github/workflows/build-graft-ios.yml') }}
+          restore-keys: |
+            graft-ios26-
+
       - name: Toolchain + homebrew deps
         run: |
           set -euxo pipefail
@@ -91,7 +106,9 @@ jobs:
           sed -i '' 's|https://git.savannah.gnu.org/git/gnulib.git|https://github.com/coreutils/gnulib.git|' "$F" || true
           sed -i '' 's|https://git.savannah.gnu.org/git/libiconv.git|https://github.com/GitMirroring/libiconv.git|' "$F" || true
           sed -i '' 's|https://git.savannah.gnu.org/git/gawk.git|https://github.com/GitMirroring/gawk.git|' "$F" || true
-          for PRODUCT in macos ios-network kernel-host-tools apple-gpu-vulkan-experiment; do
+          # ios-storage(gptfdisk) / ios-compression(zstd) 供 package-ios-frameworks.sh
+          # 构建 GPTFDisk.xcframework + LibZstd.xcframework（系统镜像磁盘工具必需）。
+          for PRODUCT in macos ios-network kernel-host-tools apple-gpu-vulkan-experiment ios-storage ios-compression; do
             ok=0
             for attempt in 1 2 3 4; do
               if dependencies/prepare.sh --product "$PRODUCT" 2>&1 | tee /tmp/prepare-$PRODUCT.log; then ok=1; break; fi
