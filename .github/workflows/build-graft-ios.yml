@@ -1,4 +1,4 @@
-name: Graft for iOS 26 (Android 17 guest, unsigned IPA)
+name: Graft for iOS 26.2 (Android 17 guest, unsigned IPA)
 
 # Graft 自己的 iOS 容器：从本仓库内的完整源码（vendor/kernarium）编译。
 # - 品牌：Graft（bundle id com.graft.graft），不是 Andarium 换皮。
@@ -14,8 +14,8 @@ on:
   workflow_dispatch:
     inputs:
       min_ios:
-        description: "deployment target"
-        default: "26.0"
+        description: "deployment target (源码原生 26.2；降到 26.0 会触发 iOS 26.2 API 的 -Werror)"
+        default: "26.2"
       release_tag:
         description: "Kernarium prebuilt release tag"
         default: "1.0b15-release"
@@ -28,7 +28,7 @@ jobs:
     runs-on: xcode-27   # 官方唯一带 Xcode 27 的标签（macos-27 不存在）
     timeout-minutes: 360
     env:
-      MIN_IOS: ${{ github.event.inputs.min_ios || '26.0' }}
+      MIN_IOS: ${{ github.event.inputs.min_ios || '26.2' }}
       REL_TAG: ${{ github.event.inputs.release_tag || '1.0b15-release' }}
     steps:
       - uses: actions/checkout@v4
