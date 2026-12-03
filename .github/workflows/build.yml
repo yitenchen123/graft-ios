@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: "签名通道"
+        description: "构建通道标签（产出始终为 unsigned IPA；签名在装机时完成）"
         required: true
         default: "trollstore"
         type: choice
@@ -29,7 +29,7 @@ env:
 jobs:
   core:
     name: Rust core (unit tests + iOS staticlib)
-    runs-on: macos-latest
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
 
@@ -58,7 +58,7 @@ jobs:
 
   ipa:
     name: Build IPA (${{ inputs.channel || 'trollstore' }})
-    runs-on: macos-latest
+    runs-on: xcode-27
     needs: core
     steps:
       - uses: actions/checkout@v4
@@ -136,50 +136,10 @@ jobs:
           cp -R build/Build/Products/Release-iphoneos/Graft.app Payload/
           zip -qry ipa/Graft.ipa Payload
 
-      # Enterprise distribution signing. Configure repo secrets:
-      #   ENTERPRISE_CERT_P12      base64 of the .p12 (with private key)
-      #   ENTERPRISE_CERT_PASSWORD .p12 password
-      #   ENTERPRISE_PROVISION     base64 of the .mobileprovision
-      # When channel=enterprise and all three are set, the IPA is re-signed;
-      # otherwise it stays unsigned for local re-signing. No EVA entitlement
-      # is requested (get-task-allow only) so this works with enterprise certs.
-      - name: Sign IPA with enterprise certificate (optional)
-        if: inputs.channel == 'enterprise'
-        working-directory: app
-        env:
-          CERT_P12_B64: ${{ secrets.ENTERPRISE_CERT_P12 }}
-          CERT_PASSWORD: ${{ secrets.ENTERPRISE_CERT_PASSWORD }}
-          PROFILE_B64: ${{ secrets.ENTERPRISE_PROVISION }}
-          KEYCHAIN_PASSWORD: graft-ci-keychain
-        run: |
-          if [ -z "$CERT_P12_B64" ] || [ -z "$CERT_PASSWORD" ] || [ -z "$PROFILE_B64" ]; then
-            echo "::warning::Enterprise signing secrets not configured; IPA left unsigned (re-sign locally)."
-            exit 0
-          fi
-          set -euo pipefail
-          echo "$CERT_P12_B64" | base64 --decode > /tmp/graft.p12
-          echo "$PROFILE_B64" | base64 --decode > /tmp/graft.mobileprovision
-          KC="$HOME/Library/Keychains/graft-ci.keychain-db"
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KC" 2>/dev/null || true
-          security set-keychain-settings -t 3600 -u "$KC"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KC"
-          security import /tmp/graft.p12 -k "$KC" -P "$CERT_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KC" >/dev/null 2>&1 || true
-          PDIR="$HOME/Library/MobileDevice/Provisioning Profiles"
-          mkdir -p "$PDIR"
-          UUID=$(security cms -D -i /tmp/graft.mobileprovision | plutil -extract UUID raw -o - -)
-          cp /tmp/graft.mobileprovision "$PDIR/$UUID.mobileprovision"
-          IDENTITY=$(security find-identity -v -p codesigning "$KC" | awk -F'"' '/iPhone Distribution/{print $2; exit}')
-          if [ -z "$IDENTITY" ]; then
-            IDENTITY=$(security find-identity -v -p codesigning "$KC" | awk -F'"' 'NR==1{print $2}')
-          fi
-          echo "signing identity: $IDENTITY"
-          codesign --force --timestamp=none --sign "$IDENTITY" \
-            --entitlements Graft/Graft.entitlements \
-            Payload/Graft.app
-          rm -f ipa/Graft.ipa
-          zip -qry ipa/Graft.ipa Payload
-          codesign --verify --deep --strict Payload/Graft.app && echo "ENTERPRISE_SIGN_OK"
+      # NOTE: CI deliberately produces an UNSIGNED IPA. Code signing happens
+      # at install time with the enterprise certificate on the target device,
+      # not during the build. See tools/resign-android17.sh and
+      # tools/sign-enterprise.sh. The channel input only labels the artifact.
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4

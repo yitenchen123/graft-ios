@@ -390,10 +390,55 @@ pub extern "C" fn graft_graphics_default_backend(device: c_int) -> c_int {
     backend_to_code(graphics::default_backend(device_from_code(device)))
 }
 
+/// Negotiate with the OS major version taken into account. Metal 4 needs both
+/// an A14+ GPU and iOS 26+; an A14 device on iOS 16-25 must fall back to
+/// MoltenVK. Returns effective backend code (0 MoltenVK / 1 KosmicKrisp).
+#[no_mangle]
+pub extern "C" fn graft_graphics_resolve_with_os(
+    requested: c_int,
+    device: c_int,
+    ios_major: c_int,
+) -> c_int {
+    let major = if ios_major < 0 { 0 } else { ios_major as u32 };
+    backend_to_code(graphics::resolve_with_os(
+        backend_from_code(requested),
+        device_from_code(device),
+        major,
+    ).effective)
+}
+
+/// Whether Metal 4 (and hence KosmicKrisp) is available for this device/OS.
+/// 1 yes, 0 no.
+#[no_mangle]
+pub extern "C" fn graft_graphics_metal4_available(device: c_int, ios_major: c_int) -> c_int {
+    let major = if ios_major < 0 { 0 } else { ios_major as u32 };
+    if graphics::metal4_available(device_from_code(device), major) { 1 } else { 0 }
+}
+
+/// First-run default backend with OS version considered.
+#[no_mangle]
+pub extern "C" fn graft_graphics_default_backend_with_os(device: c_int, ios_major: c_int) -> c_int {
+    let major = if ios_major < 0 { 0 } else { ios_major as u32 };
+    backend_to_code(graphics::default_backend_with_os(device_from_code(device), major))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::CStr;
+
+    #[test]
+    fn graphics_ffi_respects_ios_version() {
+        // codes: device 2 = Metal4, 1 = Legacy; backend 0 = MoltenVK, 1 = KosmicKrisp
+        assert_eq!(graft_graphics_metal4_available(2, 26), 1);
+        assert_eq!(graft_graphics_metal4_available(2, 25), 0);
+        assert_eq!(graft_graphics_metal4_available(1, 26), 0); // A11 never
+        // A14 hardware on iOS 16 -> requested KosmicKrisp downgraded to MoltenVK.
+        assert_eq!(graft_graphics_resolve_with_os(1, 2, 16), 0);
+        // A14 hardware on iOS 26 -> KosmicKrisp stays.
+        assert_eq!(graft_graphics_resolve_with_os(1, 2, 26), 1);
+        assert_eq!(graft_graphics_default_backend_with_os(1, 16), 0);
+    }
 
     #[test]
     fn runs_hello_elf_through_ffi() {
