@@ -76,6 +76,13 @@ jobs:
           # 可用性 warning 降级为非致命（运行时走系统 API 的旧路径，不影响进系统）。
           sed -i '' 's/-Wall;-Wextra;-Werror>/-Wall;-Wextra;-Werror;-Wno-error=unguarded-availability-new>/' CMakeLists.txt
           grep -q 'Wno-error=unguarded-availability-new' CMakeLists.txt
+          # SwiftPM 本地包 AndariumCore / GuestHostCore 的 platform 也写死 27.0，
+          # 与主 App 的 26.2 不一致会导致 "compiling for iOS 26.2 but module has
+          # minimum deployment target iOS 27.0" 编译失败。同步到目标版本。
+          for PKG in Andarium/AndariumCore/Package.swift GuestHost/Core/Package.swift; do
+            sed -i '' "s/\.iOS(\"27.0\")/.iOS(\"${MIN_IOS}\")/g; s/\.macOS(\"27.0\")/.macOS(\"${MIN_IOS}\")/g" "$PKG"
+            grep -q "\.iOS(\"${MIN_IOS}\")" "$PKG" || { echo "pin platform failed: $PKG" >&2; exit 1; }
+          done
 
       - name: Download prebuilt kernel + Android 17 system image
         working-directory: vendor/kernarium
