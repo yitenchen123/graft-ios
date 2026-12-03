@@ -32,12 +32,24 @@ targets:
     # CI replaces this placeholder with a real AOSP EROFS when available.
     resources:
       - path: Graft/Resources/system.erofs
+      # M4 graphics: the REAL MoltenVK.framework must physically ship inside
+      # the IPA (user requirement R11), not just be referenced in backend
+      # selection logic. It is a 4.7 MB arm64 Mach-O dylib, min iOS 15, so it
+      # covers A11/iOS16. KosmicKrisp is NOT used (needs Metal 4/A14+).
+      # tools/fetch-moltenvk.sh stages it; the framework is also committed so
+      # the build works offline. Xcode copies it into Frameworks/ and signs it.
+      - path: Graft/Frameworks/MoltenVK.framework
     # Graft/Core/libgraft_core.a (downloaded by CI) is linked explicitly via
     # OTHER_LDFLAGS with an absolute path in the workflow, because XcodeGen
     # does not emit .a files found under sources into the link file list.
     settings:
       base:
         INFOPLIST_FILE: Graft/Info.plist
+        # Link the embedded framework + runtime lookup. Without the runpath,
+        # dyld cannot find MoltenVK.framework at launch even though it ships.
+        LD_RUNPATH_SEARCH_PATHS: ["$(inherited)", "@executable_path/Frameworks"]
+        LIBRARY_SEARCH_PATHS: ["$(inherited)", "$(SRCROOT)/Graft/Frameworks"]
+        FRAMEWORK_SEARCH_PATHS: ["$(inherited)", "$(SRCROOT)/Graft/Frameworks"]
         # get-task-allow enables JIT when signed with a debug/enterprise cert.
         # On jailbroken devices (TrollStore) JIT is available without it.
         CODE_SIGN_ENTITLEMENTS: Graft/Graft.entitlements

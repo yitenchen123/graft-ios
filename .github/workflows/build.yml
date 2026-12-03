@@ -72,6 +72,20 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
+      # M4 graphics (R10/R11): embed the REAL MoltenVK dylib. MoltenVK-only —
+      # works from A11/iOS16 (Metal 2) up; no KosmicKrisp (needs Metal 4).
+      - name: Fetch MoltenVK iOS dylib
+        working-directory: app
+        run: ../tools/fetch-moltenvk.sh v1.4.2
+
+      - name: Verify MoltenVK dylib staged
+        working-directory: app
+        run: |
+          set -euo pipefail
+          test -f Graft/Frameworks/MoltenVK.framework/MoltenVK
+          file Graft/Frameworks/MoltenVK.framework/MoltenVK | grep -q 'Mach-O'
+          echo "MoltenVK.framework staged OK"
+
       - name: Generate Xcode project
         working-directory: app
         run: xcodegen generate
@@ -135,6 +149,15 @@ jobs:
           mkdir -p Payload ipa
           cp -R build/Build/Products/Release-iphoneos/Graft.app Payload/
           zip -qry ipa/Graft.ipa Payload
+
+      # R11 verify: the dylib must physically be inside the shipped IPA, not
+      # merely referenced in backend-selection logic. Fail the build if not.
+      - name: Verify MoltenVK embedded in IPA
+        working-directory: app
+        run: |
+          set -euo pipefail
+          unzip -l ipa/Graft.ipa | grep -q 'Frameworks/MoltenVK.framework/MoltenVK'
+          echo "R11 OK: MoltenVK.framework is embedded in Graft.ipa"
 
       # NOTE: CI deliberately produces an UNSIGNED IPA. Code signing happens
       # at install time with the enterprise certificate on the target device,
