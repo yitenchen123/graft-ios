@@ -54,8 +54,33 @@ TEAM=$(security cms -D -i "$PROVISION" | plutil -extract TeamIdentifier.0 raw -o
 cp "$PROVISION" "$PDIR/$UUID.mobileprovision"
 echo "    profile UUID=$UUID team=${TEAM:-unknown}"
 
+# 提前取出签名身份：嵌套 framework 重签与主 app 签名都要用。
+IDENTITY=$(security find-identity -v -p codesigning "$KC" \
+  | awk -F'"' '/iPhone Distribution/{print $2; exit}')
+[ -n "$IDENTITY" ] || { echo "no iPhone Distribution identity in p12" >&2; exit 1; }
+echo "    identity: $IDENTITY"
+
 echo "==> stripping any existing signature"
 rm -rf "$APP/_CodeSignature"
+
+# E1 图形栈：MesaEGL/MesaGallium 经 patch 后无签名，framework 又来自 Andarium
+# （旧的 team ID）。codesign --deep 对嵌套 framework 不可靠，必须先逐个重签
+# 所有 embedded framework / dylib，再签主 app，否则 verify --deep --strict 失败。
+echo "==> re-signing embedded frameworks / dylibs (one by one)"
+FWROOT="$APP/Frameworks"
+if [ -d "$FWROOT" ]; then
+  while IFS= read -r -d '' bin; do
+    echo "    signing $(basename "$bin")"
+    codesign --force --timestamp=none --sign "$IDENTITY" "$bin"
+  done < <(find "$FWROOT" -type f \( -name 'MesaEGL' -o -name 'MesaGallium' \
+            -o -name 'MoltenVK' -o -name 'libMoltenVK.dylib' \
+            -o -name 'KRuntime_Android_6_18_4K' -o -name 'UmlArm64Aot' \) -print0)
+  # 逐个签 framework bundle 本身（含 Info.plist / _CodeSignature）
+  while IFS= read -r -d '' fw; do
+    echo "    signing framework bundle $(basename "$fw")"
+    codesign --force --timestamp=none --sign "$IDENTITY" "$fw"
+  done < <(find "$FWROOT" -type d -name '*.framework' -print0)
+fi
 
 echo "==> embedding provisioning profile"
 cp "$PROVISION" "$APP/embedded.mobileprovision"
@@ -73,12 +98,7 @@ security cms -D -i "$PROVISION" \
 </dict></plist>
 PLIST
 
-echo "==> signing"
-IDENTITY=$(security find-identity -v -p codesigning "$KC" \
-  | awk -F'"' '/iPhone Distribution/{print $2; exit}')
-[ -n "$IDENTITY" ] || { echo "no iPhone Distribution identity in p12" >&2; exit 1; }
-echo "    identity: $IDENTITY"
-
+echo "==> signing main app"
 BUNDLE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")
 echo "    bundle id: $BUNDLE"
 

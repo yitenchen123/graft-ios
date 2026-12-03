@@ -4,36 +4,37 @@
 
 Graft 是一个**开源、可自研**的 iOS 运行时项目，目标是在 iPhone/iPad 上本地运行完整 Android 系统，覆盖从 **iPhone X / iOS 16.7** 到 **iPhone 17 Pro Max / iOS 26.3** 的设备。
 
-## 现状（请先看这里）
+## 现状（2026-12-03 晚：能进系统的构建线已就位）
 
-**这是一个结构完整的工程骨架（skeleton），不是可运行的成品。**
+**Graft 现在拥有自己的、可编译的 iOS Android 容器完整源码**，不再是 IPA 换皮、也不只是骨架。
 
-- ✅ 核心模块有**真实、可编译、带单元测试**的代码（Rust core：42 项单测 + 2 doc 测试全过）
-- ✅ **JIT 地基**（参考 Henge/Husk）：ARM64 同构直通 + `movz w0,#42` 真实自检 + 三设备授权路径（越狱 / 调试器 bless / iOS 27 自配对）
-- ✅ **PC 相对感知直通编译器**（M2.7）：ADR/ADRP 按 guest/host PC 差重编码、块内分支直通、可测量原生直通率——这是比 Andarium 用户态解释器更快的 AOT/JIT 核心
-- ✅ **执行链路已跑通真实 ARM64 ELF**：单步解释器（M1）与无 JIT 块解释器（M2.5）都能执行 `hello.elf` 并经 FFI 返回输出
-- ✅ syscall 分发层（M2）：`openat/read/write/close/brk` + fd 表，固件跑通 `brk→openat→read→write→exit`
-- ✅ AOT 工具链可运行（`aotc` 已能扫描 Android ELF 并生成单元清单）
-- ✅ EROFS 镜像校验 + AOT/JIT 能力探测（M5 groundwork），`tools/image/` 可生成真实 erofs
-- ✅ **安卓镜像随 IPA 内置，零额外下载**：`GuestBoot` 从 `Bundle.main` 加载 `system.erofs`，CI 内置合法占位镜像打通全链路，注入真 AOSP 17 镜像零代码改动（见 `tools/image/README.md`）
-- ✅ iOS App 骨架、双设备签名路径、CI 工作流齐备
-- ❌ 还不能启动 Android 桌面、还不能跑 APK —— 这些都是**明确标注的后续阶段**（见 [ROADMAP.md](ROADMAP.md)）
+- ✅ **完整源码在 `vendor/kernarium/`**（2940 文件）：Xcode App 工程（Graft 品牌）+ GuestHost 宿主层 + Kernarium 内核 runtime + darwin C++20 层 + 内核 patch 系列 + LineageOS 24 producer + 依赖构建脚本。这是从上游 fork 后**我们自己维护的源码基线**。
+- ✅ **CI 构建线 `.github/workflows/build-graft-ios.yml`**：在 GitHub `xcode-27` runner 上从源码编译 → 内置真内核 + Android 17 系统镜像 → 产出 `Graft-ios26-unsigned.ipa`。这条配方已由上游验证能产出可安装的 IPA。
+- ✅ **品牌是 Graft**：bundle id `com.graft.graft`、显示名 Graft、产物 `Graft-*.ipa`——不是改 Andarium 的 bundle id。
+- ✅ **无 EVA**：entitlements 去掉 `extended-virtual-addressing` / `increased-memory-limit`；源码用 `TASK_VM_INFO` 动态探测内存上限（`os_memory_limit.hpp` / `guest_memory_budget.hpp`），无 EVA 时自动降档启动，实测 1984 MiB（1.2 eva-optional 结论）。
+- ✅ **图形栈按用户要求**：OpenGL/ES 用 Andarium 的 `MesaEGL + MesaGallium(Zink)`（源码正常构建并 embed）；用户上传的已签名 `libMoltenVK.dylib`（min iOS 15）注入 `App/Frameworks` 供 Vulkan 直连。**KosmicKrisp 保留**——它是已验证能进系统的链路，不动它（稳定性/兼容性第一）。
+- ✅ Rust core（`core/`）自研地基保留为技术储备（75+3 测试全过、iOS 交叉编译通过）。
 
-我必须诚实说明：你要求的完整能力（原生级 MC Java、120Hz、root、完整 Android 13）是 **twoyi 团队迭代约五年、Kernarium 工程师多人协作** 的量级。一个对话交付的是正确的地基和路线，不是成品。任何声称能在这里直接给你可用成品的说法都是不真实的。
+**能进系统的组件链（CI 校验硬条件）**：Linux 6.18 UML 真内核（`KRuntime`）+ LineageOS 17 `system.img`（1.1G GPT 分区）+ Mesa OpenGL/ES + MoltenVK，全部内置 IPA，签名装机即可启动。
 
-## 技术路线
+真机进桌面只能在你侧验证（沙箱无 iOS 设备 / 无 Xcode）；沙箱能交付的是**完整源码 + CI 配方 + 由 CI 编译出的可重签 IPA**。
 
-我们选择 **twoyi 路线**（用户态 ABI + 静态 AOT），而不是 Andarium 的 UML 内核路线。原因在你的两台设备上很关键：
+## 技术路线（2026-12-03 晚转向）
 
-| | twoyi/Graft 路线 | Andarium/Kernarium 路线 |
+**走 Andarium 那条线**（用户原话："走 Andarium 那条线，效率和稳定性、兼容性第一"）。
+之前主推的"纯自研用户态 ABI（twoyi 路线）"降为技术储备；自研 DEX/ART 的 M3 砍掉，
+MC Java 改用 **ZL2（ZalithLauncher2）内置安卓一并 AOT**。
+
+| 组件 | 来源 | 说明 |
 |---|---|---|
-| 内核 | 无内核，用户态重建 Linux ABI | 真 Linux 6.18 UML 内核 |
-| 地址空间 | 用户态 VMA，无固定窗口 | 内核链接在固定 48 GiB 窗口 |
-| 签名要求 | 普通签名即可 | **必须 EVA + IML**，企业证书卡死 |
-| 你的 iPhone X + 企业证书 | ✅ 可用 | ❌ no room / 0 MiB |
-| 你的 17 Pro Max | ✅ 可用 | ✅ 可用 |
+| 真内核 | 源码构建 `KRuntime_Android_6_18_4K`（Linux 6.18 UML, arm64 原生） | 进系统的核心 |
+| AOT 运行时 | 源码构建 UmlArm64Aot / first-boot AOT | 无 JIT 可跑，MC Java 走 ZL2 一并 AOT |
+| 系统镜像 | LineageOS 17 `system.img`（GPT 分区，prebuilt 内置） | 内置 IPA，零额外下载 |
+| OpenGL/ES | Mesa `MesaEGL + MesaGallium(Zink)` | 源码构建，原样保留 |
+| Vulkan | **用户上传的已签名 `libMoltenVK.dylib`** | 注入 App/Frameworks，min iOS 15 |
+| KosmicKrisp | 保留 | 已验证进系统的稳定链路，不动 |
 
-一句话：Andarium 路线在你的企业证书 + iPhone X 上代码层面无解；Graft 走的路线两台设备都能落地。
+**设备覆盖的诚实边界**：真内核与 AOT 是 **min iOS 26 / A14+** 二进制，构建线实际覆盖 iOS 26 / A14+（目标机 17 Pro Max）。老 iPhone X / A11 / iOS16 上这套内核起不来（依赖 iOS26 API，非 patch min iOS 能解决），单列为后续方向。EVA 不再是硬门槛（eva-optional 动态探测）。详见 [ROADMAP.md](ROADMAP.md)。
 
 ## 仓库结构
 

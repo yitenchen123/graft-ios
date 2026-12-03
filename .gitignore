@@ -2,9 +2,18 @@ target/
 **/target/
 build/
 **/build/
+# vendor/kernarium 的 build/ 是源码脚本目录（build-aosp.sh / build-kernel.sh），
+# 不是构建产物——必须取消忽略，否则 CI checkout 后缺构建脚本。
+!vendor/kernarium/**/build/
+!vendor/kernarium/**/build/**
 *.xcodeproj/xcuserdata/
 *.xcworkspace/
 .DS_Store
 *.ipa
 Payload/
 dist/
+# Kernarium 运行时构建产物（点开头），不应入库
+vendor/kernarium/.build/
+
+__pycache__/
+*.pyc

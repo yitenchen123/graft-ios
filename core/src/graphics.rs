@@ -101,10 +101,11 @@ impl GraphicsChainInfo {
         self.requested != self.effective
     }
 
-    /// GLES front-end is the same on every device (Mesa Virgl + Zink → Vulkan);
-    /// only the Vulkan tail differs by backend.
+    /// 图形链路（E1，用户 12-03 定稿）：OpenGL/ES 用 Andarium 的 Mesa
+    /// （MesaEGL + MesaGallium/Zink），Vulkan 用用户签名的 libMoltenVK.dylib。
+    /// MesaGallium 的 Vulkan 依赖已 patch 成 libMoltenVK，KosmicKrisp 不在链路里。
     pub fn gles_chain(&self) -> &'static str {
-        "OpenGL 4.6 / GLES 3.2 → Mesa Virgl + Zink → Vulkan"
+        "OpenGL 4.6 / GLES 3.2 → MesaEGL + MesaGallium(Zink) → libMoltenVK → Metal"
     }
 
     pub fn vulkan_chain_label(&self) -> &'static str {

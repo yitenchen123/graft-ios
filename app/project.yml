@@ -32,12 +32,16 @@ targets:
     # CI replaces this placeholder with a real AOSP EROFS when available.
     resources:
       - path: Graft/Resources/system.erofs
-      # M4 graphics: the REAL MoltenVK.framework must physically ship inside
-      # the IPA (user requirement R11), not just be referenced in backend
-      # selection logic. It is a 4.7 MB arm64 Mach-O dylib, min iOS 15, so it
-      # covers A11/iOS16. KosmicKrisp is NOT used (needs Metal 4/A14+).
-      # tools/fetch-moltenvk.sh stages it; the framework is also committed so
-      # the build works offline. Xcode copies it into Frameworks/ and signs it.
+      # E1 图形栈（用户 12-03 定稿）：用 Andarium 的 Mesa 做 OpenGL/GLES，
+      # Vulkan 用用户上传 zip 里已签名的 libMoltenVK.dylib。
+      # 这三个二进制都经 tools/patch_graphics.py 改过：
+      #   - MesaEGL / MesaGallium: min iOS 26 -> 16
+      #   - MesaGallium: 依赖 KosmicKrisp -> libMoltenVK.dylib
+      # KosmicKrisp 已从链路移除（需 Metal4，覆盖不了老设备）。
+      # 全部物理打进 IPA 的 Frameworks/ 与 PlugIns 之外目录，装机时逐个重签。
+      - path: Graft/Frameworks/MesaEGL.framework
+      - path: Graft/Frameworks/MesaGallium.framework
+      - path: Graft/Frameworks/libMoltenVK.dylib
       - path: Graft/Frameworks/MoltenVK.framework
     # Graft/Core/libgraft_core.a (downloaded by CI) is linked explicitly via
     # OTHER_LDFLAGS with an absolute path in the workflow, because XcodeGen
@@ -45,8 +49,8 @@ targets:
     settings:
       base:
         INFOPLIST_FILE: Graft/Info.plist
-        # Link the embedded framework + runtime lookup. Without the runpath,
-        # dyld cannot find MoltenVK.framework at launch even though it ships.
+        # MesaEGL/Gallium 通过 @rpath 互相引用并找 libMoltenVK.dylib，
+        # 必须把 @executable_path/Frameworks 加进 runpath 才能从 bundle 加载。
         LD_RUNPATH_SEARCH_PATHS: ["$(inherited)", "@executable_path/Frameworks"]
         LIBRARY_SEARCH_PATHS: ["$(inherited)", "$(SRCROOT)/Graft/Frameworks"]
         FRAMEWORK_SEARCH_PATHS: ["$(inherited)", "$(SRCROOT)/Graft/Frameworks"]

@@ -72,19 +72,27 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      # M4 graphics (R10/R11): embed the REAL MoltenVK dylib. MoltenVK-only —
-      # works from A11/iOS16 (Metal 2) up; no KosmicKrisp (needs Metal 4).
-      - name: Fetch MoltenVK iOS dylib
-        working-directory: app
-        run: ../tools/fetch-moltenvk.sh v1.4.2
-
-      - name: Verify MoltenVK dylib staged
+      # E1 图形栈（already committed, no network fetch）：用 Andarium 的 Mesa
+      # 做 OpenGL/GLES + 用户签名 libMoltenVK.dylib 做 Vulkan。校验 patch 结果，
+      # 确保 min iOS 已降到 16、MesaGallium 不再依赖 KosmicKrisp。
+      - name: Verify patched graphics stack
         working-directory: app
         run: |
           set -euo pipefail
-          test -f Graft/Frameworks/MoltenVK.framework/MoltenVK
-          file Graft/Frameworks/MoltenVK.framework/MoltenVK | grep -q 'Mach-O'
-          echo "MoltenVK.framework staged OK"
+          PY=../tools/patch_graphics.py
+          FW=Graft/Frameworks
+          for f in "$FW/MesaEGL.framework/MesaEGL" \
+                   "$FW/MesaGallium.framework/MesaGallium" \
+                   "$FW/libMoltenVK.dylib" \
+                   "$FW/MoltenVK.framework/MoltenVK"; do
+            test -f "$f"
+            file "$f" | grep -q 'Mach-O.*arm64'
+          done
+          python3 "$PY" --print "$FW/MesaEGL.framework/MesaEGL" | grep -q 'min iOS : 16.0.0'
+          python3 "$PY" --print "$FW/MesaGallium.framework/MesaGallium" | grep -q 'min iOS : 16.0.0'
+          python3 "$PY" --print "$FW/MesaGallium.framework/MesaGallium" | grep -q '@rpath/libMoltenVK.dylib'
+          ! python3 "$PY" --print "$FW/MesaGallium.framework/MesaGallium" | grep -q 'KosmicKrisp'
+          echo "图形栈校验 OK：Mesa min iOS 16 + MoltenVK 依赖 + 无 KosmicKrisp"
 
       - name: Generate Xcode project
         working-directory: app
@@ -150,14 +158,21 @@ jobs:
           cp -R build/Build/Products/Release-iphoneos/Graft.app Payload/
           zip -qry ipa/Graft.ipa Payload
 
-      # R11 verify: the dylib must physically be inside the shipped IPA, not
-      # merely referenced in backend-selection logic. Fail the build if not.
-      - name: Verify MoltenVK embedded in IPA
+      # E1 verify: 图形栈必须物理打进 IPA。Mesa EGL/Gallium + 用户签名
+      # libMoltenVK.dylib 缺一不可；KosmicKrisp 不得出现。
+      - name: Verify graphics stack embedded in IPA
         working-directory: app
         run: |
           set -euo pipefail
-          unzip -l ipa/Graft.ipa | grep -q 'Frameworks/MoltenVK.framework/MoltenVK'
-          echo "R11 OK: MoltenVK.framework is embedded in Graft.ipa"
+          LIST=$(unzip -l ipa/Graft.ipa)
+          for p in 'MesaEGL.framework/MesaEGL' \
+                   'MesaGallium.framework/MesaGallium' \
+                   'libMoltenVK.dylib' \
+                   'MoltenVK.framework/MoltenVK'; do
+            echo "$LIST" | grep -q "$p" || { echo "MISSING in IPA: $p" >&2; exit 1; }
+          done
+          ! echo "$LIST" | grep -q 'KosmicKrisp.framework' || { echo "KosmicKrisp.framework must not ship" >&2; exit 1; }
+          echo "E1 OK: Mesa EGL/Gallium + libMoltenVK.dylib 已进 IPA，无 KosmicKrisp.framework"
 
       # NOTE: CI deliberately produces an UNSIGNED IPA. Code signing happens
       # at install time with the enterprise certificate on the target device,
