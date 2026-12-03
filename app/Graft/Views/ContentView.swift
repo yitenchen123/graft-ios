@@ -79,27 +79,14 @@ struct ContentView: View {
     private var graphicsCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             Label("图形渲染后端", systemImage: "rectangle.on.rectangle.angled")
-            Text("OpenGL/ES 固定走 Mesa Virgl + Zink（同 Andarium）；Vulkan 驱动可选：")
+            Text("OpenGL/ES 走 Mesa Virgl + Zink；Vulkan 固定用 MoltenVK（Metal 2，兼容 A11/iOS 16 起）")
                 .font(.caption).foregroundStyle(.secondary)
-            Picker("Vulkan 驱动", selection: Binding(
-                get: { engine.vulkanBackend },
-                set: { engine.setVulkanBackend($0) }
-            )) {
-                ForEach(VulkanBackend.allCases) { backend in
-                    Text(backend.rawValue).tag(backend)
-                }
-            }
-            .pickerStyle(.segmented)
             Text(engine.vulkanBackend.summary)
                 .font(.caption2).foregroundStyle(.secondary)
             Text(engine.graphicsChain)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            if engine.gpuClass == .legacy && engine.vulkanBackend == .kosmicKrisp {
-                Label("本机无 Metal 4，KosmicKrisp 已回退 MoltenVK", systemImage: "exclamationmark.triangle")
-                    .font(.caption2).foregroundStyle(.orange)
-            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding()

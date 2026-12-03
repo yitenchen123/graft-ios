@@ -29,6 +29,7 @@ pub mod interp;
 pub mod jit;
 pub mod loader;
 pub mod mem;
+pub mod package;
 pub mod symbols;
 pub mod xmem;
 

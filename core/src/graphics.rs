@@ -1,21 +1,18 @@
-//! M4 graphics: device capability → Vulkan/GLES backend negotiation.
+//! M4 graphics: the Graft Vulkan→Metal chain.
 //!
-//! Guest Android emits Vulkan / GLES; iOS only understands Metal. Both backends
-//! here lower to Metal — the choice is *which driver* does the translation:
+//! User decision (12-03, locked in docs/PROCESS.md): **Graft uses MoltenVK only.**
+//! Guest Android emits Vulkan / GLES; iOS only understands Metal. MoltenVK maps
+//! Vulkan to Metal 2/3, which covers BOTH target devices — iPhone X (A11 /
+//! iOS 16.7) and 17 Pro Max (A19 / iOS 26.3). Zink layers GLES 3.2 on top.
 //!
-//! - KosmicKrisp: Mesa Vulkan 1.4 on Metal 4 (A14+ / iOS 26+). This is what
-//!   upstream Kernarium/Andarium embeds as a framework linked directly into the
-//!   process (no Vulkan loader discovery). It is NOT blocked on iOS — the hard
-//!   requirement is Metal 4, which iOS 26+ devices have. The iOS Simulator and
-//!   A11-A13 devices lack Metal 4, so they cannot use it.
-//! - MoltenVK: Vulkan portable subset on Metal 2/3 (A11+ / iOS 16+). Khronos
-//!   recommends it for iOS generally; it is the fallback on pre-Metal-4 devices.
+//! KosmicKrisp is deliberately NOT used: it requires Metal 4 (A14+ / iOS 26+),
+//! cannot serve the A11 target, and is deeply bound to 117 Mesa patches plus a
+//! checked-in SPIR-V device library. The enum variant is kept only so existing
+//! FFI integer codes stay stable; negotiation always selects MoltenVK.
 //!
-//! Both conditions — an A14+ GPU *and* iOS 26+ — must hold for KosmicKrisp;
-//! `resolve_with_os` models that. This is pure data/logic (no platform crates), so it
-//! cross-compiles to `aarch64-apple-ios` and is fully host-testable. Swift reads
-//! the same decision through the FFI in `ffi.rs`, keeping one source of truth
-//! for the device→backend mapping that the M4 graphics stack depends on.
+//! This is pure data/logic (no platform crates), so it cross-compiles to
+//! `aarch64-apple-ios` and is fully host-testable. Swift reads the same decision
+//! through the FFI in `ffi.rs`.
 
 /// The Vulkan driver that lowers guest Vulkan commands to Metal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,44 +122,36 @@ pub fn metal4_available(device: DeviceGPUClass, ios_major: u32) -> bool {
     device.supports_kosmic_krisp() && ios_major >= METAL4_MIN_IOS
 }
 
-/// Negotiate with the OS version taken into account. Prefer KosmicKrisp only
-/// when Metal 4 is really available; otherwise fall back to MoltenVK (Metal 2/3).
+/// Resolve the effective backend. Graft is MoltenVK-only by user decision:
+/// regardless of the requested variant, hardware class or OS version, the
+/// effective chain always uses MoltenVK. `requested` and `device` are kept in
+/// the result so the UI can still show what the user picked and why it was
+/// normalised to the single supported driver.
 pub fn resolve_with_os(
     requested: VulkanBackend,
     device: DeviceGPUClass,
-    ios_major: u32,
+    _ios_major: u32,
 ) -> GraphicsChainInfo {
-    let effective = if requested.requires_metal4() && !metal4_available(device, ios_major) {
-        VulkanBackend::MoltenVK
-    } else {
-        requested
-    };
     GraphicsChainInfo {
         device,
         requested,
-        effective,
+        effective: VulkanBackend::MoltenVK,
     }
 }
 
-/// Resolve with no OS knowledge (assume a current OS). Kept for callers that
-/// only have the model identifier; Swift should prefer `resolve_with_os`.
+/// Resolve with no OS knowledge. Swift should prefer `resolve_with_os`.
 pub fn resolve(requested: VulkanBackend, device: DeviceGPUClass) -> GraphicsChainInfo {
     resolve_with_os(requested, device, METAL4_MIN_IOS)
 }
 
-/// First-run default backend for a device class (assumes current OS).
-pub fn default_backend(device: DeviceGPUClass) -> VulkanBackend {
-    default_backend_with_os(device, METAL4_MIN_IOS)
+/// First-run default backend. Always MoltenVK (the only supported driver).
+pub fn default_backend(_device: DeviceGPUClass) -> VulkanBackend {
+    VulkanBackend::MoltenVK
 }
 
-/// Default backend given both hardware and OS. On iPhone X (A11) or an A14
-/// device stuck on iOS 16-25, this is MoltenVK — the Metal-2 fallback path.
-pub fn default_backend_with_os(device: DeviceGPUClass, ios_major: u32) -> VulkanBackend {
-    if metal4_available(device, ios_major) {
-        VulkanBackend::KosmicKrisp
-    } else {
-        VulkanBackend::MoltenVK
-    }
+/// Default backend with OS version. Always MoltenVK.
+pub fn default_backend_with_os(_device: DeviceGPUClass, _ios_major: u32) -> VulkanBackend {
+    VulkanBackend::MoltenVK
 }
 
 #[cfg(test)]
@@ -184,72 +173,52 @@ mod tests {
     }
 
     #[test]
-    fn negotiates_backend_by_device() {
-        // Metal 4 device honours either request.
-        let c = resolve(VulkanBackend::KosmicKrisp, DeviceGPUClass::Metal4);
-        assert_eq!(c.effective, VulkanBackend::KosmicKrisp);
-        assert!(!c.was_downgraded());
+    fn graft_is_moltenvk_only_on_every_device() {
+        // The single supported driver is MoltenVK, on both target devices.
+        for dev in [DeviceGPUClass::Metal4, DeviceGPUClass::Legacy, DeviceGPUClass::Unknown] {
+            for req in [VulkanBackend::MoltenVK, VulkanBackend::KosmicKrisp] {
+                let c = resolve_with_os(req, dev, 26);
+                assert_eq!(c.effective, VulkanBackend::MoltenVK, "dev={:?} req={:?}", dev, req);
+                assert_eq!(resolve_with_os(req, dev, 16).effective, VulkanBackend::MoltenVK);
+            }
+            assert_eq!(default_backend(dev), VulkanBackend::MoltenVK);
+            assert_eq!(default_backend_with_os(dev, 16), VulkanBackend::MoltenVK);
+            assert_eq!(default_backend_with_os(dev, 26), VulkanBackend::MoltenVK);
+        }
+    }
 
-        // Legacy device requesting KosmicKrisp is downgraded to MoltenVK.
-        let c = resolve(VulkanBackend::KosmicKrisp, DeviceGPUClass::Legacy);
+    #[test]
+    fn requesting_kosmic_krisp_is_always_normalised() {
+        // A user picking KosmicKrisp is normalised to MoltenVK and flagged.
+        let c = resolve(VulkanBackend::KosmicKrisp, DeviceGPUClass::Metal4);
+        assert_eq!(c.requested, VulkanBackend::KosmicKrisp);
         assert_eq!(c.effective, VulkanBackend::MoltenVK);
         assert!(c.was_downgraded());
-
-        // MoltenVK works everywhere, never downgraded.
+        // MoltenVK request passes through unchanged.
         let c = resolve(VulkanBackend::MoltenVK, DeviceGPUClass::Legacy);
-        assert_eq!(c.effective, VulkanBackend::MoltenVK);
         assert!(!c.was_downgraded());
     }
 
     #[test]
     fn defaults_and_labels() {
-        assert_eq!(default_backend(DeviceGPUClass::Metal4), VulkanBackend::KosmicKrisp);
-        assert_eq!(default_backend(DeviceGPUClass::Legacy), VulkanBackend::MoltenVK);
-        assert_eq!(default_backend(DeviceGPUClass::Unknown), VulkanBackend::MoltenVK);
         assert_eq!(VulkanBackend::KosmicKrisp.label(), "KosmicKrisp");
         assert!(VulkanBackend::KosmicKrisp.requires_metal4());
         assert!(!VulkanBackend::MoltenVK.requires_metal4());
+        assert_eq!(VulkanBackend::MoltenVK.label(), "MoltenVK");
+        // Device classification still reports capability (informational).
         assert!(DeviceGPUClass::Metal4.supports_kosmic_krisp());
         assert!(!DeviceGPUClass::Legacy.supports_kosmic_krisp());
-    }
-
-    #[test]
-    fn metal4_needs_both_hardware_and_ios26() {
-        // A14 hardware + iOS 26 -> KosmicKrisp OK.
+        // Metal 4 capability is factual, but never changes the chosen driver.
         assert!(metal4_available(DeviceGPUClass::Metal4, 26));
-        // Same A14 hardware but older OS: no Metal 4 runtime -> MoltenVK fallback.
         assert!(!metal4_available(DeviceGPUClass::Metal4, 25));
-        assert!(!metal4_available(DeviceGPUClass::Metal4, 16));
-        // A11 never has Metal 4 regardless of OS.
         assert!(!metal4_available(DeviceGPUClass::Legacy, 26));
-        assert!(!metal4_available(DeviceGPUClass::Unknown, 26));
-
-        // 17 Pro Max on iOS 26.3: KosmicKrisp.
-        let c = resolve_with_os(VulkanBackend::KosmicKrisp, DeviceGPUClass::Metal4, 26);
-        assert_eq!(c.effective, VulkanBackend::KosmicKrisp);
-        assert!(!c.was_downgraded());
-
-        // iPhone X / A11 on iOS 16.7: silently downgraded to MoltenVK.
-        let c = resolve_with_os(VulkanBackend::KosmicKrisp, DeviceGPUClass::Legacy, 16);
-        assert_eq!(c.effective, VulkanBackend::MoltenVK);
-        assert!(c.was_downgraded());
-
-        // A14 but iOS 16 (old device, pre iOS 26): also MoltenVK.
-        let c = resolve_with_os(VulkanBackend::KosmicKrisp, DeviceGPUClass::Metal4, 16);
-        assert_eq!(c.effective, VulkanBackend::MoltenVK);
-        assert!(c.was_downgraded());
-
-        // Default follows the same rule.
-        assert_eq!(default_backend_with_os(DeviceGPUClass::Metal4, 26), VulkanBackend::KosmicKrisp);
-        assert_eq!(default_backend_with_os(DeviceGPUClass::Metal4, 25), VulkanBackend::MoltenVK);
-        assert_eq!(default_backend_with_os(DeviceGPUClass::Legacy, 16), VulkanBackend::MoltenVK);
     }
 
     #[test]
     fn gles_chain_is_device_independent() {
-        let a = resolve(VulkanBackend::KosmicKrisp, DeviceGPUClass::Metal4);
+        let a = resolve(VulkanBackend::MoltenVK, DeviceGPUClass::Metal4);
         let b = resolve(VulkanBackend::MoltenVK, DeviceGPUClass::Legacy);
         assert_eq!(a.gles_chain(), b.gles_chain()); // Zink front-end is common
-        assert_ne!(a.vulkan_chain_label(), b.vulkan_chain_label()); // tail differs
+        assert_eq!(a.vulkan_chain_label(), b.vulkan_chain_label()); // both MoltenVK
     }
 }

@@ -428,16 +428,21 @@ mod tests {
     use std::ffi::CStr;
 
     #[test]
-    fn graphics_ffi_respects_ios_version() {
+    fn graphics_ffi_is_moltenvk_only() {
         // codes: device 2 = Metal4, 1 = Legacy; backend 0 = MoltenVK, 1 = KosmicKrisp
+        // Metal 4 capability is still reported factually...
         assert_eq!(graft_graphics_metal4_available(2, 26), 1);
         assert_eq!(graft_graphics_metal4_available(2, 25), 0);
         assert_eq!(graft_graphics_metal4_available(1, 26), 0); // A11 never
-        // A14 hardware on iOS 16 -> requested KosmicKrisp downgraded to MoltenVK.
-        assert_eq!(graft_graphics_resolve_with_os(1, 2, 16), 0);
-        // A14 hardware on iOS 26 -> KosmicKrisp stays.
-        assert_eq!(graft_graphics_resolve_with_os(1, 2, 26), 1);
-        assert_eq!(graft_graphics_default_backend_with_os(1, 16), 0);
+        // ...but the effective driver is ALWAYS MoltenVK (0) on every device/OS.
+        for dev in [0, 1, 2] {
+            for req in [0, 1] {
+                assert_eq!(graft_graphics_resolve_with_os(req, dev, 16), 0);
+                assert_eq!(graft_graphics_resolve_with_os(req, dev, 26), 0);
+            }
+            assert_eq!(graft_graphics_default_backend_with_os(dev, 16), 0);
+            assert_eq!(graft_graphics_default_backend_with_os(dev, 26), 0);
+        }
     }
 
     #[test]
@@ -540,12 +545,12 @@ mod tests {
         assert_eq!(unsafe { graft_graphics_classify(iphone_x.as_ptr()) }, 1); // Legacy
         assert_eq!(unsafe { graft_graphics_classify(iphone17.as_ptr()) }, 2); // Metal4
 
-        // Requesting KosmicKrisp (1) downgrades to MoltenVK (0) on legacy (1).
-        assert_eq!(graft_graphics_resolve(1, 1), 0);
-        // On Metal4 (2) it is honoured.
-        assert_eq!(graft_graphics_resolve(1, 2), 1);
+        // MoltenVK-only: effective driver is always MoltenVK (0), both devices.
+        assert_eq!(graft_graphics_resolve(1, 1), 0); // requested KosmicKrisp -> normalised
+        assert_eq!(graft_graphics_resolve(1, 2), 0); // even on Metal4 -> MoltenVK
+        assert_eq!(graft_graphics_resolve(0, 2), 0);
         // Defaults.
         assert_eq!(graft_graphics_default_backend(1), 0);
-        assert_eq!(graft_graphics_default_backend(2), 1);
+        assert_eq!(graft_graphics_default_backend(2), 0);
     }
 }

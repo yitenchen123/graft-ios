@@ -6,25 +6,27 @@ import Darwin
 
 /// The Vulkan driver that lowers guest Vulkan commands to Metal.
 ///
-/// IMPORTANT: both choices end in Metal — the guest never speaks Metal
-/// directly (Android emits Vulkan/GLES, iOS only understands Metal). The
-/// switch selects *which driver* performs the translation, not whether Metal
-/// is used at all.
+/// Graft is MoltenVK-only (user decision, docs/PROCESS.md). MoltenVK maps
+/// Vulkan to Metal 2/3 and covers BOTH target devices — iPhone X (A11 / iOS
+/// 16.7) and 17 Pro Max (A19 / iOS 26.3). KosmicKrisp is NOT used: it needs
+/// Metal 4 (A14+/iOS 26+), cannot serve the A11 target, and is deeply bound
+/// to Mesa patches. The `.kosmicKrisp` case is kept only so an old persisted
+/// preference can be read and normalised to `.moltenVK`; it is never effective.
 enum VulkanBackend: String, CaseIterable, Identifiable {
-    case kosmicKrisp = "KosmicKrisp"
+    case kosmicKrisp = "KosmicKrisp" // legacy value, normalised away
     case moltenVK = "MoltenVK"
 
     var id: String { rawValue }
 
-    /// KosmicKrisp is the Mesa Vulkan driver built on Metal 4 (A14+ and iOS 26+).
+    /// KosmicKrisp needs Metal 4; Graft never selects it.
     var requiresMetal4: Bool { self == .kosmicKrisp }
 
     var summary: String {
         switch self {
         case .kosmicKrisp:
-            return "完整 Vulkan 1.4 · SPIR-V→NIR→MSL · 需 Metal 4（A14+ / iOS 26+）"
+            return "已停用（需 Metal 4，Graft 只用 MoltenVK）"
         case .moltenVK:
-            return "Vulkan 可移植子集 · SPIRV-Cross→MSL · A11 起可用"
+            return "Vulkan 可移植子集 · SPIRV-Cross→MSL · Metal 2 起 · A11/iOS 16 可用"
         }
     }
 }
@@ -134,12 +136,11 @@ enum GraphicsResolver {
         return major >= 13 ? .metal4 : .legacy
     }
 
-    /// Resolve a user request against real device capability. An A11–A13
-    /// device that requests KosmicKrisp silently falls back to MoltenVK.
+    /// Resolve the effective backend. Graft is MoltenVK-only, so the effective
+    /// driver is always MoltenVK regardless of request or device. The requested
+    /// value is kept in the result so the UI can show it was normalised.
     static func resolve(requested: VulkanBackend, device: DeviceGPUClass) -> GraphicsChain {
-        let effective: VulkanBackend = (requested.requiresMetal4 && !device.supportsKosmicKrisp)
-            ? .moltenVK
-            : requested
+        let effective: VulkanBackend = .moltenVK
         let gles = "\(GLESBackend.versions) → \(GLESBackend.name) → \(effective.rawValue) → Metal"
         let vk = "Vulkan → \(effective.rawValue) → Metal"
         return GraphicsChain(
@@ -151,13 +152,14 @@ enum GraphicsResolver {
         )
     }
 
-    /// Restore the persisted choice, defaulting by device class on first run.
+    /// Restore the persisted choice. KosmicKrisp (or any stale value) is
+    /// normalised to MoltenVK — the only supported driver.
     static func restoredPreference(device: DeviceGPUClass) -> VulkanBackend {
         if let saved = UserDefaults.standard.string(forKey: defaultsKey),
-           let backend = VulkanBackend(rawValue: saved) {
+           let backend = VulkanBackend(rawValue: saved), backend == .moltenVK {
             return backend
         }
-        return device.supportsKosmicKrisp ? .kosmicKrisp : .moltenVK
+        return .moltenVK
     }
 
     static func persist(_ backend: VulkanBackend) {
