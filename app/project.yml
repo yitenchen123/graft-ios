@@ -32,13 +32,17 @@ targets:
     # CI replaces this placeholder with a real AOSP EROFS when available.
     resources:
       - path: Graft/Resources/system.erofs
-      # E1 图形栈（用户 12-03 定稿）：用 Andarium 的 Mesa 做 OpenGL/GLES，
-      # Vulkan 用用户上传 zip 里已签名的 libMoltenVK.dylib。
+      # 真实 ELF 测试固件（由 core/tests/fixtures/make_fixtures.py 生成）。
+      # 「执行实验室」页用它们驱动自研 core 的解释器 / 块引擎 / 覆盖率分析，
+      # 让 UI 上每一个数字都来自真实执行，而不是写死的展示值。
+      - path: Graft/Resources/Fixtures
+      # 图形栈（锁定决策）：OpenGL/GLES 走 Mesa Virgl + Zink，
+      # Vulkan 只用 MoltenVK（Metal 2 起，覆盖 A11 / iOS 16）。
       # 这三个二进制都经 tools/patch_graphics.py 改过：
       #   - MesaEGL / MesaGallium: min iOS 26 -> 16
       #   - MesaGallium: 依赖 KosmicKrisp -> libMoltenVK.dylib
       # KosmicKrisp 已从链路移除（需 Metal4，覆盖不了老设备）。
-      # 全部物理打进 IPA 的 Frameworks/ 与 PlugIns 之外目录，装机时逐个重签。
+      # GraphicsLibraryProbe 在设备上 dlopen 校验它们确实可加载。
       - path: Graft/Frameworks/MesaEGL.framework
       - path: Graft/Frameworks/MesaGallium.framework
       - path: Graft/Frameworks/libMoltenVK.dylib

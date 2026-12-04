@@ -5,17 +5,13 @@ import Combine
 /// iOS 16 compatible: `ObservableObject` + `@Published`, not `@Observable`.
 final class RuntimeEngine: ObservableObject {
 
-    enum Phase: String {
-        case idle = "未启动"
-        case booting = "启动客体系统"
-        case running = "运行中"
-        case failed = "失败"
-    }
-
-    @Published var phase: Phase = .idle
     @Published var log: [String] = []
     @Published var modeLabel = "—"
     @Published var aotBlocks: UInt64 = 0
+    /// Version string reported by the linked Rust core.
+    @Published private(set) var coreVersion = "unknown"
+    /// `hw.machine` identifier, e.g. "iPhone10,3".
+    @Published private(set) var deviceModel = "unknown"
 
     // --- Graphics backend switch -------------------------------------------
     @Published var gpuClass: DeviceGPUClass = .unknown
@@ -25,16 +21,21 @@ final class RuntimeEngine: ObservableObject {
     let jit = JITManager()
     let aot = AOTManager()
 
-    /// Opaque native engine handle. Kept as `Int` to avoid Sendable issues.
-    private var engineHandle: UnsafeMutableRawPointer?
+    /// Guards against the repeated `prepare()` calls made by `onAppear` and by
+    /// the boot pipeline, so the log does not stack duplicate banners.
+    private var prepared = false
 
     func prepare() {
+        guard !prepared else { return }
+        prepared = true
         jit.probe()
         aot.loadManifest()
         gpuClass = GraphicsResolver.detectDeviceClass()
         vulkanBackend = GraphicsResolver.restoredPreference(device: gpuClass)
+        deviceModel = GraphicsResolver.hardwareModel()
+        coreVersion = GraftFFI.version()
         refreshGraphicsChain()
-        appendLog("Graft core v\(GraftFFI.version())")
+        appendLog("Graft core v\(coreVersion) · \(deviceModel)")
         appendLog(jit.detail)
         appendLog("AOT 单元 \(aot.translatedCount) 个，共 \(aot.totalBlocks) 块")
         appendLog("图形后端：\(graphicsChain)")
@@ -56,54 +57,9 @@ final class RuntimeEngine: ObservableObject {
         graphicsChain = chain.description
     }
 
-    /// Start the guest Android system. On stock iOS this is AOT-only; on a
-    /// jailbroken or JIT-granted host it negotiates AOT+JIT automatically.
-    func start() {
-        phase = .booting
-        appendLog("启动 Graft 客体运行时…")
-
-        let handle = GraftFFI.makeEngine(aotUnits: Int32(aot.translatedCount),
-                                         jitAvailable: jit.available)
-        engineHandle = handle
-
-        let mode = GraftFFI.negotiate(handle, jitAvailable: jit.available)
-        modeLabel = mode.label
-        aotBlocks = GraftFFI.aotBlocks(handle)
-        appendLog("执行模式：\(mode.label)（AOT \(aotBlocks) 块）")
-
-        // Boot the guest with the negotiated AOT/JIT capability bits.
-        let caps = GraftFFI.capabilities(handle)
-        DispatchQueue.global(qos: .userInitiated).async {
-            GuestBoot.boot(capabilities: caps) { [weak self] result in
-                DispatchQueue.main.async {
-                    switch result {
-                    case .success(let message):
-                        self?.phase = .running
-                        self?.appendLog(message)
-                    case .failure(let error):
-                        self?.phase = .failed
-                        self?.appendLog("启动失败：\(error.localizedDescription)")
-                    }
-                }
-            }
-        }
-    }
-
-    func stop() {
-        if let handle = engineHandle {
-            GraftFFI.freeEngine(handle)
-            engineHandle = nil
-        }
-        phase = .idle
-        appendLog("运行时已停止")
-    }
-
     func appendLog(_ line: String) {
         log.append(line)
         if log.count > 400 { log.removeFirst(log.count - 400) }
     }
 
-    deinit {
-        if let handle = engineHandle { GraftFFI.freeEngine(handle) }
-    }
 }

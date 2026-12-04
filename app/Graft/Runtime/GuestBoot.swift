@@ -1,105 +1,54 @@
 import Foundation
 
-/// Boots the Android guest userland.
+/// Locates the Android guest system image.
 ///
-/// Boot sequence:
-///   1. Locate `system.erofs` **bundled inside the IPA** (Bundle.main) — no
-///      extra download, no separate image fetch. Documents may optionally
-///      hold a replacement image, but is never required.
-///   2. Validate its EROFS superblock through the Rust core FFI.
-///   3. Report the negotiated AOT/JIT capability bits.
-///   4. Plan the read-only system + writable overlay mount.
+/// The Android 17 (LineageOS 24) rootfs is packaged into the app at build
+/// time, so a shipped IPA is self-contained: the image is on the device the
+/// moment install finishes, with no extra download.
 ///
-/// The Android 17 rootfs is packaged into the app at build time (see
-/// `.github/workflows/build.yml`), so a shipped IPA is self-contained: the
-/// guest system image is already on the device the moment install finishes.
-/// A skeleton build without the image still exposes the native runtime
-/// (interpreter/AOT/JIT) but skips Android init.
+/// Validation and boot sequencing live in `BootCoordinator` — this type only
+/// answers "where is the image", so a missing or placeholder image can never
+/// be mistaken for a successful boot.
 enum GuestBoot {
 
-    enum BootError: LocalizedError {
-        case invalidImage(String)
-
-        var errorDescription: String? {
-            switch self {
-            case .invalidImage(let path): return "Android 客体镜像无效或无法读取：\(path)"
-            }
-        }
+    /// Where the guest image was found, for the boot pipeline to report.
+    enum ImageLocation {
+        case found(URL, origin: String)
+        case missing
     }
 
-    struct BootReport {
-        let imagePath: String
-        let capabilityBits: Int32
-        let mountPlan: String
-        let summary: String
-
-        var hasAOT: Bool { capabilityBits & 0b001 != 0 }
-        var hasJIT: Bool { capabilityBits & 0b010 != 0 }
-        var hasInterpreter: Bool { capabilityBits & 0b100 != 0 }
-    }
-
-    /// Image lookup order (self-contained IPA first):
-    ///   1. `system.erofs` bundled in the app (shipped inside the IPA) —
-    ///      always present in a release build, no download needed.
-    ///   2. `system.erofs` in Documents (optional user replacement).
+    /// Resolve the guest image without validating it.
     ///
-    /// - Parameters:
-    ///   - capabilities: bitmask from `GraftFFI.capabilities(engine)`.
-    ///   - documentsURL: app Documents directory (injectable for tests).
-    static func boot(
-        capabilities: Int32 = 0,
-        documentsURL: URL? = nil
-    ) -> Result<BootReport, Error> {
+    /// Order: the image bundled in the IPA first, then an optional user
+    /// replacement in Documents (handy for testing a newer build without
+    /// reinstalling the app).
+    static func locateImage(documentsURL: URL? = nil) -> ImageLocation {
         let fm = FileManager.default
 
-        // 1. Preferred: image baked into the IPA at build time.
-        let bundled = Bundle.main.url(forResource: "system", withExtension: "erofs")
-        // 2. Optional: user-supplied replacement in Documents.
+        if let bundled = Bundle.main.url(forResource: "system", withExtension: "erofs"),
+           fm.fileExists(atPath: bundled.path) {
+            return .found(bundled, origin: "IPA 内置")
+        }
+
         let docs = documentsURL ?? fm.urls(for: .documentDirectory, in: .userDomainMask).first
-        let documentImage = docs?.appendingPathComponent("system.erofs")
-
-        let rootfs: URL? = {
-            if let bundled, fm.fileExists(atPath: bundled.path) { return bundled }
-            if let documentImage, fm.fileExists(atPath: documentImage.path) { return documentImage }
-            return nil
-        }()
-
-        guard let rootfs else {
-            // No image shipped in this build (skeleton): runtime is ready but
-            // Android init cannot start. Release builds bundle the image.
-            let report = BootReport(
-                imagePath: "(none)",
-                capabilityBits: capabilities,
-                mountPlan: "客体运行时就绪（IPA 未内置 system.erofs，跳过 Android init）",
-                summary: "原生运行时就绪 · AOT=\(capabilities & 1 != 0) JIT=\(capabilities & 2 != 0) 解释器=\(capabilities & 4 != 0)"
-            )
-            return .success(report)
+        if let docs {
+            let candidate = docs.appendingPathComponent("system.erofs")
+            if fm.fileExists(atPath: candidate.path) {
+                return .found(candidate, origin: "Documents 替换")
+            }
         }
 
-        let valid = GraftFFI.validateImage(at: rootfs.path)
-        guard valid == 1 else {
-            return .failure(BootError.invalidImage(rootfs.path))
-        }
-
-        let source = rootfs == bundled ? "IPA 内置" : "Documents 替换"
-        let plan = "system.erofs(ro, \(source)) + overlay(/data) -> /system;/vendor;/apex"
-        let report = BootReport(
-            imagePath: rootfs.path,
-            capabilityBits: capabilities,
-            mountPlan: plan,
-            summary: "Android 17 镜像已随 IPA 加载并校验 · AOT=\(capabilities & 1 != 0) JIT=\(capabilities & 2 != 0) 解释器=\(capabilities & 4 != 0)"
-        )
-        return .success(report)
+        return .missing
     }
 
-    /// Async bridge kept for the existing call site in RuntimeEngine.
-    static func boot(
-        capabilities: Int32 = 0,
-        completion: @escaping (Result<String, Error>) -> Void
-    ) {
-        switch boot(capabilities: capabilities) {
-        case .success(let report): completion(.success(report.summary))
-        case .failure(let error): completion(.failure(error))
-        }
+    /// EROFS images smaller than this cannot hold an Android userland; they
+    /// are CI placeholders that pass superblock validation only.
+    static let realImageThreshold: Int64 = 4 * 1024 * 1024
+
+    /// True when the file at `url` is large enough to be a real Android image.
+    static func isRealImage(at url: URL) -> Bool {
+        let size = (try? FileManager.default
+            .attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
+        return size > realImageThreshold
     }
 }

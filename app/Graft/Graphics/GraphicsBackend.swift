@@ -38,6 +38,15 @@ enum DeviceGPUClass: String {
     case unknown = "未知芯片"
 
     var supportsKosmicKrisp: Bool { self == .metal4 }
+
+    /// Compact chip label for the hero row.
+    var shortLabel: String {
+        switch self {
+        case .metal4: return "Metal 4"
+        case .legacy: return "Metal 2/3"
+        case .unknown: return "GPU 未知"
+        }
+    }
 }
 
 /// OpenGL / OpenGL ES front-end. Mirrors Andarium's Mesa stack exactly:
@@ -70,6 +79,20 @@ struct GraphicsChain {
 /// observation (avoids the nested-ObservableObject refresh pitfall).
 enum GraphicsResolver {
     private static let defaultsKey = "graft.vulkan.backend"
+
+    /// Raw `hw.machine` identifier, e.g. "iPhone10,3" (iPhone X / A11).
+    static func hardwareModel() -> String {
+        #if canImport(Darwin)
+        var size = 0
+        sysctlbyname("hw.machine", nil, &size, nil, 0)
+        guard size > 0 else { return "unknown" }
+        var buffer = [CChar](repeating: 0, count: size)
+        sysctlbyname("hw.machine", &buffer, &size, nil, 0)
+        return String(cString: buffer)
+        #else
+        return "unknown"
+        #endif
+    }
 
     /// Read `hw.machine` (e.g. "iPhone10,3" = iPhone X / A11,
     /// "iPad13,1" = iPad Air 4 / A14, "Mac15,3" = Apple silicon).
