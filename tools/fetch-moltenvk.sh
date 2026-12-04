@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# 校验 E1 图形栈二进制已就位（不再联网下载）。
+# 校验图形栈二进制已就位（不再联网下载）。
 #
-# 12-03 用户决定：OpenGL/ES 用 Andarium 的 Mesa，Vulkan 用用户上传 zip 里的
-# 已签名 libMoltenVK.dylib。这些二进制已经 patch 并固化在 app/Graft/Frameworks/，
-# 由 tools/patch_graphics.py 完成 min iOS 26->16 与 KosmicKrisp->MoltenVK 改写。
-# CI 无需（也不应）再从上游拉取未 patch 的版本覆盖它们。
+# 图形链路：GL/GLES → Zink → MoltenVK → Metal；Vulkan → MoltenVK → Metal。
+# 这些二进制已经 patch 并固化在 app/Graft/Frameworks/，由 tools/patch_graphics.py
+# 完成 min iOS 26->16 与 Vulkan 依赖改写。CI 无需（也不应）再拉取未 patch 的版本覆盖它们。
 #
 # 用法：./tools/fetch-moltenvk.sh   （无参数；幂等，仅校验）
 set -euo pipefail

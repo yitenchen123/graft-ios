@@ -99,26 +99,32 @@ Android 代码按 bionic 编译，绝不能静默回落到 Darwin 同名导出�
 
 `system.erofs` 只读镜像 + overlay 挂载 `/system`/`/vendor`/`/apex`。EROFS 零解压是秒级启动的关键。
 
-## 6. 与 twoyi / Andarium 的对应关系
+## 6. 与 twoyi / Husk 的对应关系
 
-| Graft 模块 | twoyi 对应 | Andarium 对应 |
+| Graft 模块 | twoyi 对应 | Husk 对应 |
 |---|---|---|
-| `aot/` | AOT 2852 单元 + musttail 块链接 | AOT（开发中） |
-| `xmem` + 解释器 | blocks/step 引擎 + 软件 TLB | 线程化解释器 |
-| `abi/binder|futex` | neo 运行时 vbinder/futex PI | UML 内核原生 |
-| `MetalDisplay` | display.metal + MoltenVK | KosmicKrisp + Zink |
-| 无（用户态 VMA） | 48-bit VMA | 固定 48 GiB 内核窗口（需 EVA） |
+| `aot/` | AOT 2852 单元 + musttail 块链接 | — |
+| `xmem` + 解释器 | blocks/step 引擎 + 软件 TLB | 转换层 + JIT |
+| `abi/binder\|futex` | neo 运行时 vbinder/futex PI | — |
+| `MetalDisplay` | display.metal + MoltenVK | MoltenVK in the clean build |
+| 无（用户态 VMA） | 48-bit VMA | — |
 
-## 7. 已知限制（M2.6 完成后）
+> 2026-12-04 方向纠偏：曾尝试走上游 Andarium（UML 真内核 + Metal 4 图形栈）那条线，
+> 但它只覆盖 iOS 26 / A14+，且客体用户态是线程解释器，与"覆盖 A11 / iOS 16、接近原生"冲突，已下线。
+> `vendor/kernarium/` 仅作参考源码，不参与产品构建。
+
+## 7. 已知限制（当前）
 
 - **执行链路已通**：AArch64 解释器 (`interp.rs`) + ELF 加载器 (`loader.rs`) 能跑真实静态 ELF 并经 `graft_run_elf()` 返回 stdout，验收固件 `hello.elf` 输出 `hello\n`。
 - **块解释器已通**（`blocks.rs`）：guest 代码预解码成基本块 + 256 槽 L1 缓存，纯数据、零可执行内存，免 JIT 设备可用；`graft_run_elf_block()` 回传命中统计。与单步解释器共用 `exec_one` 内核，语义零漂移。
 - **方向修正**：iOS 是 ARM64，客体代码与宿主同指令集，不需要逐指令二进制翻译。原"binaryen DBT"方案已废弃；解释器/块解释器是正确性地基，AOT 仅作为性能叠加（构建期把代码编入签名 `__TEXT`）。
 - 解释器当前覆盖 M1/M2 指令子集（含 ADD/SUB 寄存器），浮点/SIMD/原子/更多 syscall 待后续补齐。
 - **JIT 地基已接入**（`jit.rs`）：ARM64 同构直通 + Henge 式 `movz w0,#42` 自检（aarch64 host 上 RW→RX split 后真实调用，返回 42 才算可用）。三设备授权路径建模完成（越狱 / 调试器 bless / iOS 27 自配对），Swift `JITManager` 以自检为准。但仍只是地基：完整 DBT（访存 inline TLB、块链、PAC 降级、系统寄存器改写）未做，JIT 目前只覆盖纯计算直通块，ctrl-flow/访存/SVC 仍回退解释器。stock iOS 未授权时不会走执行路径。
-- 动态段已解析（DT_NEEDED/DT_STRTAB/DT_RELA），但**重定位实际应用**与符号绑定待 M2。
-- 客体 rootfs（system.erofs）**随 IPA 内置**：`GuestBoot` 优先从 `Bundle.main` 读取，Documents 仅作可选替换。CI 默认内置 `tools/image/make_placeholder.py` 生成的合法占位 EROFS（16 KB，过全部校验）——安装即 ready、零额外下载。真实镜像可直接注入：Andarium/Kernarium release 提供现成 LineageOS 24（Android 17）镜像（完整 ~1.1 GB、AOT 版 ~132 MB），覆盖 `app/Graft/Resources/system.erofs` 或经 `image_artifact` 注入即可，零代码改动。Andarium 自身 1.2 GB IPA 已证明该尺寸在侧载下可行。
+- 动态段已解析（DT_NEEDED/DT_STRTAB/DT_RELA），但**重定位实际应用**与符号绑定待 M2 —— 这是真实 Android 库（`libc.so` / `libart.so`）还跑不起来的直接原因。
+- **客体 init / zygote 编排未实现**：App 的启动序列在"启动 init / zygote"阶段停下并如实报错，桌面进不去。
+- 客体 rootfs（`system.erofs`）随 IPA 内置：内置的是 CI 生成的合法占位 EROFS（16 KB，过全部校验）；真实 LineageOS 24 镜像通过「设置 → 系统镜像 → 导入替换镜像」接入，或由 `tools/image/build-rootfs.sh` 构建后注入。
 - Binder/futex 目前是数据结构与分派框架，具体 syscall 实现待补。
-- 未做 DEX 验证与 binary XML 解码。
+- 图形链路（Zink + MoltenVK）与呈现表面已就位，但**客体帧缓冲尚未接入**；触控事件已转换为 Android `MotionEvent` 语义，尚未送进客体输入队列。
+- 未做 DEX 验证与 binary XML 解码（`package.rs` 只做清单属性与 DEX/so 清点）。
 
 详见 [ROADMAP.md](ROADMAP.md)。

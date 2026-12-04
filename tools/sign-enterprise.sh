@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Re-sign the unsigned Graft IPA (built by .github/workflows/build-graft-ios.yml)
+# Re-sign the unsigned Graft IPA (built by .github/workflows/build.yml)
 # with an enterprise / ad-hoc distribution certificate so it can be installed.
 #
 # CI deliberately does NOT sign — signing happens here, on your machine, right

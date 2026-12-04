@@ -1,6 +1,9 @@
-# 决定性发现：EVA 可选，无 EVA 实测可启动 Android
+# 内存与 EVA：上游实测结论（参考）
 
 > 调研日期：2026-12-02。来源：上游 `imxieyi/Kernarium` 12-01 提交、fork `yitenchen123/Kernarium` 源码、11-27 用户真机实测。
+>
+> **定位（2026-12-04）**：Graft 走自研线，不使用上游内核；本文保留是因为它的结论对自研线同样成立——
+> 企业证书签不了 `extended-virtual-addressing` / `increased-memory-limit`，所以客体内存预算必须按**无 EVA** 设计。
 
 ## 1. 推翻旧结论
 

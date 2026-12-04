@@ -40,11 +40,10 @@ enum DeviceGPUClass: String {
     var supportsKosmicKrisp: Bool { self == .metal4 }
 }
 
-/// OpenGL / OpenGL ES front-end. Mirrors Andarium's Mesa stack exactly:
-/// guest Mesa Virgl + Zink turns GL into Vulkan on every device; only the
-/// Vulkan tail (KosmicKrisp vs MoltenVK) is device-dependent.
+/// OpenGL / OpenGL ES front-end. GL and GLES both go through Mesa's Zink,
+/// which turns them into Vulkan; the Vulkan tail is MoltenVK on every device.
 enum GLESBackend {
-    static let name = "Mesa Virgl + Zink"
+    static let name = "Zink"
     static let versions = "OpenGL 4.6 / GLES 3.2"
 }
 
@@ -58,6 +57,12 @@ struct GraphicsChain {
 
     /// True when the requested backend was not available on this device.
     var wasDowngraded: Bool { requested != effective }
+
+    /// One-line form for the console and the log.
+    var shortDescription: String {
+        "GL/GLES → \(GLESBackend.name) → \(effective.rawValue) → Metal · "
+            + "Vulkan → \(effective.rawValue) → Metal"
+    }
 
     var description: String {
         let note = wasDowngraded ? " · 已按设备能力回退" : ""
@@ -73,25 +78,23 @@ enum GraphicsResolver {
 
     /// Read `hw.machine` (e.g. "iPhone10,3" = iPhone X / A11,
     /// "iPad13,1" = iPad Air 4 / A14, "Mac15,3" = Apple silicon).
-    static func detectDeviceClass(modelOverride: String? = nil) -> DeviceGPUClass {
-        let model: String?
+    static func hardwareModel() -> String {
         #if canImport(Darwin)
-        if let override = modelOverride {
-            model = override
-        } else {
-            var size = 0
-            sysctlbyname("hw.machine", nil, &size, nil, 0)
-            var buffer = [CChar](repeating: 0, count: max(size, 1))
-            sysctlbyname("hw.machine", &buffer, &size, nil, 0)
-            model = String(cString: buffer)
-        }
+        var size = 0
+        sysctlbyname("hw.machine", nil, &size, nil, 0)
+        var buffer = [CChar](repeating: 0, count: max(size, 1))
+        sysctlbyname("hw.machine", &buffer, &size, nil, 0)
+        return String(cString: buffer)
         #else
-        model = modelOverride
+        return "unknown"
         #endif
-        guard let model else { return .unknown }
+    }
+
+    static func detectDeviceClass(modelOverride: String? = nil) -> DeviceGPUClass {
+        let model = modelOverride ?? hardwareModel()
         let hardware = classify(model)
-        // Metal 4 is a iOS 26+ API. An A14 device still on iOS 16–25 has the
-        // silicon but not the Metal 4 runtime, so KosmicKrisp cannot load.
+        // Metal 4 is an iOS 26+ API. An A14 device still on iOS 16–25 has the
+        // silicon but not the Metal 4 runtime, so it is classified as legacy.
         if hardware == .metal4 && systemMajorVersion() < 26 {
             return .legacy
         }

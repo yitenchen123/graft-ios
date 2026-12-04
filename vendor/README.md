@@ -1,4 +1,8 @@
-# Graft Android 17 系统构建管线（LineageOS 24 producer）
+# vendor/kernarium —— 参考源码（不参与产品构建）
+
+> **2026-12-04 方向纠偏**：Graft 走自研运行时路线，不使用上游 Kernarium/Andarium 的内核、应用或 IPA。
+> 本目录仅作为**参考源码**保留（其图形/内存/内核做法可查阅），**不在 Graft 的构建、CI 或产品里**。
+> 下面的内容是上游构建管线的原始说明，保留以便查阅。
 
 > `vendor/kernarium/` 是 Graft 的 **Android 17（LineageOS 24）系统镜像来源**。
 > 2026-12-03 从 Kernarium 上游整套引入（775 文件），品牌已改为 Graft。

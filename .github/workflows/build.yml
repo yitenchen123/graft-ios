@@ -176,8 +176,8 @@ jobs:
 
       # NOTE: CI deliberately produces an UNSIGNED IPA. Code signing happens
       # at install time with the enterprise certificate on the target device,
-      # not during the build. See tools/resign-android17.sh and
-      # tools/sign-enterprise.sh. The channel input only labels the artifact.
+      # not during the build. See tools/sign-enterprise.sh. The channel input
+      # only labels the artifact.
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4

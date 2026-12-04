@@ -187,6 +187,47 @@ enum GraftFFI {
     static func validateImage(at path: String) -> Int32 {
         path.withCString { graft_validate_image_file($0) }
     }
+
+    // MARK: - APK
+
+    /// Host-side APK inspection, produced by the Rust core's ZIP central
+    /// directory walk. Identity fields are empty for a real APK whose manifest
+    /// is DEFLATE-compressed; the inventory (manifest, DEX, arm64 libraries) is
+    /// always present. `error` is non-nil when the file is not an APK.
+    struct APKReport: Decodable {
+        let package: String
+        let versionName: String
+        let versionCode: Int
+        let minSdk: Int
+        let hasManifest: Bool
+        let dexCount: Int
+        let entryCount: Int
+        let arm64Libs: [String]
+        let nativeLibs: [String]
+        let error: String?
+
+        enum CodingKeys: String, CodingKey {
+            case package
+            case versionName = "version_name"
+            case versionCode = "version_code"
+            case minSdk = "min_sdk"
+            case hasManifest = "has_manifest"
+            case dexCount = "dex_count"
+            case entryCount = "entry_count"
+            case arm64Libs = "arm64_libs"
+            case nativeLibs = "native_libs"
+            case error
+        }
+
+        var hasArm64Native: Bool { !arm64Libs.isEmpty }
+    }
+
+    static func inspectAPK(at path: String) -> APKReport? {
+        guard let p = graft_apk_inspect_file(path) else { return nil }
+        defer { graft_string_free(p) }
+        let data = Data(String(cString: p).utf8)
+        return try? JSONDecoder().decode(APKReport.self, from: data)
+    }
 }
 
 // MARK: - C function declarations
@@ -255,3 +296,6 @@ private func graft_jit_coverage(
     _ maxWords: Int,
     _ coverage: UnsafeMutablePointer<UInt32>?
 ) -> Int32
+
+@_silgen_name("graft_apk_inspect_file")
+private func graft_apk_inspect_file(_ path: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
