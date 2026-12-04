@@ -287,10 +287,14 @@ private final class CoreMotionDevice: MotionDevice, @unchecked Sendable {
         let assessment = CompassSource.assess(
             magnetometer: manager.isMagnetometerAvailable, deviceMotion: manager.isDeviceMotionAvailable,
             northFrame: { CMMotionManager.availableAttitudeReferenceFrames().contains(.xMagneticNorthZVertical) },
-            authorization: {
-                if #available(iOS 27.2, *) { return CMMotionManager.authorizationStatus }
-                return nil
-            })
+            // Graft: `CMMotionManager.authorizationStatus` is declared in the
+            // iOS 27.2 SDK; the xcode-27 toolchain we build with ships an
+            // earlier 27.x SDK where the member does not exist at all, so even
+            // an `#available(iOS 27.2, *)` guard fails to compile ("no member").
+            // The value is purely diagnostic — it only reports whether this iOS
+            // states a motion permission — so report "not stated" (nil) and keep
+            // the rest of the compass assessment untouched.
+            authorization: { nil })
         #if !APP_STORE
         // Once, so that a tester's log says whether this iOS states a motion
         // permission and what it was.
