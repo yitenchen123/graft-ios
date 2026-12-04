@@ -13,10 +13,11 @@ final class RuntimeEngine: ObservableObject {
     /// `hw.machine` identifier, e.g. "iPhone10,3".
     @Published private(set) var deviceModel = "unknown"
 
-    // --- Graphics backend switch -------------------------------------------
-    @Published var gpuClass: DeviceGPUClass = .unknown
-    @Published var vulkanBackend: VulkanBackend = .moltenVK
-    @Published var graphicsChain = ""
+    // --- Graphics ------------------------------------------------------------
+    @Published private(set) var gpuClass: DeviceGPUClass = .unknown
+    /// The single Vulkan driver Graft ships. Not user-selectable.
+    @Published private(set) var vulkanBackend: VulkanBackend = .moltenVK
+    @Published private(set) var graphicsChain = ""
 
     let jit = JITManager()
     let aot = AOTManager()
@@ -31,7 +32,6 @@ final class RuntimeEngine: ObservableObject {
         jit.probe()
         aot.loadManifest()
         gpuClass = GraphicsResolver.detectDeviceClass()
-        vulkanBackend = GraphicsResolver.restoredPreference(device: gpuClass)
         deviceModel = GraphicsResolver.hardwareModel()
         coreVersion = GraftFFI.version()
         refreshGraphicsChain()
@@ -41,19 +41,9 @@ final class RuntimeEngine: ObservableObject {
         appendLog("图形后端：\(graphicsChain)")
     }
 
-    /// User flipped the Vulkan backend switch. Persist + re-negotiate against
-    /// the real device class (A11–A13 never get KosmicKrisp/Metal 4).
-    func setVulkanBackend(_ backend: VulkanBackend) {
-        vulkanBackend = backend
-        GraphicsResolver.persist(backend)
-        refreshGraphicsChain()
-        appendLog("切换 Vulkan 后端：\(graphicsChain)")
-    }
-
     private func refreshGraphicsChain() {
-        let chain = GraphicsResolver.resolve(requested: vulkanBackend, device: gpuClass)
-        // Reflect the *effective* backend so the UI never lies about what runs.
-        vulkanBackend = chain.effective
+        let chain = GraphicsResolver.resolve(device: gpuClass)
+        vulkanBackend = chain.vulkan
         graphicsChain = chain.description
     }
 

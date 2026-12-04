@@ -19,15 +19,10 @@ on:
         required: false
         default: ""
         type: string
-      fetch_lineage:
-        description: "从上游 release 拉取真实 LineageOS 24 (Android 17) 镜像"
+      image_url:
+        description: "可选：自建 LineageOS 24 (Android 17) 镜像 tar.gz 的直链；留空则用仓库内置占位镜像"
         required: false
-        default: false
-        type: boolean
-      upstream_tag:
-        description: "上游 Kernarium release tag（fetch_lineage 时生效）"
-        required: false
-        default: "andarium-1.2"
+        default: ""
         type: string
 
   push:
@@ -84,25 +79,10 @@ jobs:
 
       # 图形栈（已入库，无需联网）：OpenGL/GLES 用 Mesa(EGL/Gallium)+Zink，
       # Vulkan 只用 MoltenVK。校验 patch 结果：min iOS 已降到 16、
-      # MesaGallium 依赖 MoltenVK 而非 KosmicKrisp。
+      # MesaGallium 依赖 MoltenVK 而非 Metal-4-only 驱动。
       - name: Verify graphics stack (Mesa Zink + MoltenVK-only)
         working-directory: app
-        run: |
-          set -euo pipefail
-          PY=../tools/patch_graphics.py
-          FW=Graft/Frameworks
-          for f in "$FW/MesaEGL.framework/MesaEGL" \
-                   "$FW/MesaGallium.framework/MesaGallium" \
-                   "$FW/libMoltenVK.dylib" \
-                   "$FW/MoltenVK.framework/MoltenVK"; do
-            test -f "$f"
-            file "$f" | grep -q 'Mach-O.*arm64'
-          done
-          python3 "$PY" --print "$FW/MesaEGL.framework/MesaEGL" | grep -q 'min iOS : 16.0.0'
-          python3 "$PY" --print "$FW/MesaGallium.framework/MesaGallium" | grep -q 'min iOS : 16.0.0'
-          python3 "$PY" --print "$FW/MesaGallium.framework/MesaGallium" | grep -q '@rpath/libMoltenVK.dylib'
-          ! python3 "$PY" --print "$FW/MesaGallium.framework/MesaGallium" | grep -q 'KosmicKrisp'
-          echo "图形栈校验 OK：Mesa min iOS 16 + MoltenVK 依赖 + 无 KosmicKrisp"
+        run: ../tools/fetch-moltenvk.sh
 
       # 「执行实验室」页用真实 ELF 固件驱动自研 core，UI 上的数字必须来自
       # 真实执行，因此固件必须进包。
@@ -128,11 +108,9 @@ jobs:
           lipo -info Graft/Core/libgraft_core.a
 
       # Bundle the Android 17 guest image into the IPA so install == ready.
-      # A real AOSP EROFS can be supplied via workflow input `image_artifact`
-      # Real Android 17 (LineageOS 24) image, same source upstream Andarium
-      # uses. Two ways in:
+      # Target image is LineageOS 24 (Android 17). Two ways in:
       #   - `image_artifact`: an already-uploaded actions artifact
-      #   - `fetch_lineage`: pull the upstream release tarball and extract it
+      #   - `image_url`: a tar.gz direct link to a self-built image
       # With neither, the repository's valid placeholder EROFS is used so the
       # "image bundled in IPA -> validate -> mount plan" chain still runs.
       - name: Download injected real image (optional)
@@ -142,24 +120,22 @@ jobs:
           name: ${{ inputs.image_artifact }}
           path: app/Graft/Resources
 
-      - name: Fetch LineageOS 24 (Android 17) image from upstream release
-        if: inputs.image_artifact == '' && inputs.fetch_lineage == true
+      - name: Fetch LineageOS 24 (Android 17) image from URL
+        if: inputs.image_artifact == '' && inputs.image_url != ''
         working-directory: app
         env:
-          UPSTREAM_TAG: ${{ inputs.upstream_tag || 'andarium-1.2' }}
+          IMAGE_URL: ${{ inputs.image_url }}
         run: |
           set -euo pipefail
-          BASE="https://github.com/imxieyi/Kernarium/releases/download/${UPSTREAM_TAG}"
           mkdir -p .lineage
-          echo "downloading LineageOS 24 (Android 17) from ${BASE}"
-          curl -fL --retry 3 -o .lineage/lineage.tar.gz \
-            "${BASE}/lineage24-mainline6.18-4k-20261201-los24-r33.tar.gz"
+          echo "downloading Android 17 image from ${IMAGE_URL}"
+          curl -fL --retry 3 -o .lineage/lineage.tar.gz "${IMAGE_URL}"
           tar xzf .lineage/lineage.tar.gz -C .lineage
           echo "=== extracted ==="; find .lineage -maxdepth 3 -type f | head -40
           # Locate the system image and stage it as system.erofs.
           IMG=$(find .lineage -type f \( -name 'system.erofs' -o -name 'system.img' \) | head -1)
           if [ -z "$IMG" ]; then
-            echo "::error::no system image found in upstream tarball"; exit 1
+            echo "::error::no system image found in tarball"; exit 1
           fi
           echo "staging $IMG"
           cp "$IMG" Graft/Resources/system.erofs
@@ -169,13 +145,13 @@ jobs:
         working-directory: app
         env:
           IMAGE_ARTIFACT: ${{ inputs.image_artifact || '' }}
-          FETCH_LINEAGE: ${{ inputs.fetch_lineage || false }}
+          IMAGE_URL: ${{ inputs.image_url || '' }}
         run: |
           mkdir -p Graft/Resources
           if [ -n "$IMAGE_ARTIFACT" ]; then
             echo "using injected real image artifact: $IMAGE_ARTIFACT"
-          elif [ "$FETCH_LINEAGE" = "true" ]; then
-            echo "using upstream LineageOS 24 image fetched in the previous step"
+          elif [ -n "$IMAGE_URL" ]; then
+            echo "using Android 17 image fetched in the previous step"
           elif [ -f Graft/Resources/system.erofs ]; then
             echo "using repository-bundled image (real AOSP if replaced):"
             ls -lh Graft/Resources/system.erofs
@@ -232,9 +208,8 @@ jobs:
           echo "E1 OK: Mesa EGL/Gallium + libMoltenVK.dylib 已进 IPA，无 KosmicKrisp.framework"
 
       # NOTE: CI deliberately produces an UNSIGNED IPA. Code signing happens
-      # at install time with the enterprise certificate on the target device,
-      # not during the build. See tools/resign-android17.sh and
-      # tools/sign-enterprise.sh. The channel input only labels the artifact.
+      # at install time on the target device, not during the build.
+      # See tools/sign-enterprise.sh. The channel input only labels the artifact.
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4

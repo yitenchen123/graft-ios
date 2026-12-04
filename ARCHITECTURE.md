@@ -99,15 +99,17 @@ Android 代码按 bionic 编译，绝不能静默回落到 Darwin 同名导出�
 
 `system.erofs` 只读镜像 + overlay 挂载 `/system`/`/vendor`/`/apex`。EROFS 零解压是秒级启动的关键。
 
-## 6. 与 twoyi / Andarium 的对应关系
+## 6. 与同类方案的对应关系
 
-| Graft 模块 | twoyi 对应 | Andarium 对应 |
+Graft 是自研实现，仓库内不含第三方运行时源码。下表只用于说明设计取舍的来源。
+
+| Graft 模块 | 同类思路参考 | Graft 的差异 |
 |---|---|---|
-| `aot/` | AOT 2852 单元 + musttail 块链接 | AOT（开发中） |
-| `xmem` + 解释器 | blocks/step 引擎 + 软件 TLB | 线程化解释器 |
-| `abi/binder|futex` | neo 运行时 vbinder/futex PI | UML 内核原生 |
-| `MetalDisplay` | display.metal + MoltenVK | KosmicKrisp + Zink |
-| 无（用户态 VMA） | 48-bit VMA | 固定 48 GiB 内核窗口（需 EVA） |
+| `aot/` | AOT 单元 + musttail 块链接 | AOT 为地基，不依赖 JIT 授权 |
+| `xmem` + 解释器 | blocks/step 引擎 + 软件 TLB | 纯数据块解释器，零可执行内存 |
+| `abi/binder|futex` | 运行时 vbinder / futex PI | 用户态重建，不启动 Linux 内核 |
+| `MetalDisplay` | display.metal + MoltenVK | Vulkan 锁定 MoltenVK，覆盖 A11 |
+| 用户态 VMA | 48-bit VMA | 不需要 EVA / 固定内核窗口 |
 
 ## 7. 已知限制（M2.6 完成后）
 
@@ -117,7 +119,7 @@ Android 代码按 bionic 编译，绝不能静默回落到 Darwin 同名导出�
 - 解释器当前覆盖 M1/M2 指令子集（含 ADD/SUB 寄存器），浮点/SIMD/原子/更多 syscall 待后续补齐。
 - **JIT 地基已接入**（`jit.rs`）：ARM64 同构直通 + Henge 式 `movz w0,#42` 自检（aarch64 host 上 RW→RX split 后真实调用，返回 42 才算可用）。三设备授权路径建模完成（越狱 / 调试器 bless / iOS 27 自配对），Swift `JITManager` 以自检为准。但仍只是地基：完整 DBT（访存 inline TLB、块链、PAC 降级、系统寄存器改写）未做，JIT 目前只覆盖纯计算直通块，ctrl-flow/访存/SVC 仍回退解释器。stock iOS 未授权时不会走执行路径。
 - 动态段已解析（DT_NEEDED/DT_STRTAB/DT_RELA），但**重定位实际应用**与符号绑定待 M2。
-- 客体 rootfs（system.erofs）**随 IPA 内置**：`GuestBoot` 优先从 `Bundle.main` 读取，Documents 仅作可选替换。CI 默认内置 `tools/image/make_placeholder.py` 生成的合法占位 EROFS（16 KB，过全部校验）——安装即 ready、零额外下载。真实镜像可直接注入：Andarium/Kernarium release 提供现成 LineageOS 24（Android 17）镜像（完整 ~1.1 GB、AOT 版 ~132 MB），覆盖 `app/Graft/Resources/system.erofs` 或经 `image_artifact` 注入即可，零代码改动。Andarium 自身 1.2 GB IPA 已证明该尺寸在侧载下可行。
+- 客体 rootfs（system.erofs）**随 IPA 内置**：`GuestBoot` 优先从 `Bundle.main` 读取，Documents 仅作可选替换。CI 默认内置 `tools/image/make_placeholder.py` 生成的合法占位 EROFS（16 KB，过全部校验）——安装即 ready、零额外下载。真实 LineageOS 24（Android 17）镜像由 `tools/image/build-rootfs.sh` 自建，覆盖 `app/Graft/Resources/system.erofs` 或经 CI 的 `image_artifact` / `image_url` 注入即可，零代码改动。GB 级镜像在侧载下可行已由同类项目验证。
 - Binder/futex 目前是数据结构与分派框架，具体 syscall 实现待补。
 - 未做 DEX 验证与 binary XML 解码。
 

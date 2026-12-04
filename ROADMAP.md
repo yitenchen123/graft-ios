@@ -3,9 +3,9 @@
 > 本文件是自研线的推进锚点。原则见 [ARCHITECTURE.md](ARCHITECTURE.md) §0「全速契约」：
 > 不模拟硬件、不做虚拟化、用户态重建 Linux ABI、AOT 为地基、核心无平台依赖。
 >
-> **方向锁定（2026-12-04，用户明确纠正）**：走**我们自研的那条线**（`core/` Rust + `app/` Swift），
-> 不是改造 Andarium。`vendor/kernarium/` 只是技术参考与 Mesa 图形栈来源。
-> 系统镜像用 **LineageOS 24（Android 17）**——与上游 Andarium 同一个镜像。
+> **方向锁定（2026-12-05，用户明确纠正）**：走**我们自研的那条线**（`core/` Rust + `app/` Swift）。
+> 仓库内**不含任何第三方运行时源码**——不改造上游项目，不换皮交付。
+> 系统镜像目标是 **LineageOS 24（Android 17）**，由自建管线产出。
 
 ---
 
@@ -17,18 +17,17 @@
 | 内核 | **不启动 Linux 内核**。用户态重建 Linux ABI（syscall / bionic / Binder / property / futex） |
 | 执行 | AOT 为地基；JIT 仅作热点叠加；未覆盖代码落解释器 / 块解释器 |
 | OpenGL / GLES | **Mesa Virgl + Zink**（真实二进制，min iOS 16.0） |
-| Vulkan | **只用 MoltenVK**（真实 dylib，min iOS 15.0，Metal 2 起）。KosmicKrisp 不使用 |
-| 系统镜像 | **LineageOS 24（Android 17）**，上游 release 拉取后内置 IPA |
+| Vulkan | **只用 MoltenVK**（真实 dylib，min iOS 15.0，Metal 2 起），覆盖 A11 及以上 |
+| 系统镜像 | **LineageOS 24（Android 17）**，自建后经 CI 注入并内置 IPA |
 | 部署目标 | **iOS 16.0**，覆盖 **A11（iPhone X）及以上全部设备** |
 | EVA | 不依赖。entitlements 无 `extended-virtual-addressing` / `increased-memory-limit` |
 | CI | GitHub 托管 `xcode-27` runner，产 **unsigned IPA**（签名在装机时完成） |
 
 ### 已明确否定的做法
 
-- ❌ 改造上游 Andarium 的 IPA / bundle id 换皮
-- ❌ 改 Andarium 源码（部署目标、图形栈、内核）来交付
-- ❌ 用 KosmicKrisp（需 Metal 4，覆盖不了 A11）
-- ❌ patch Mesa 的 min iOS / 删上游内核依赖
+- ❌ 引入或改造任何第三方运行时源码（IPA 换皮、bundle id 改名都不行）
+- ❌ 依赖第三方项目的镜像仓库作为唯一来源
+- ❌ 用需要 Metal 4 的 Vulkan 驱动（覆盖不了 A11）
 - ❌ 把"能编译 / 镜像校验通过"说成"真机进桌面"
 
 ---
@@ -54,7 +53,7 @@
 ### M3 — 图形栈与 App 宿主 ✅
 - [x] Mesa `MesaEGL` + `MesaGallium`(Zink) 真实二进制随包，min iOS 16.0
 - [x] MoltenVK 真实 dylib 随包，min iOS 15.0；MesaGallium 依赖已改指向它
-- [x] KosmicKrisp 从链路移除
+- [x] Vulkan 链路锁定 MoltenVK-only（不引入需 Metal 4 的驱动）
 - [x] 图形协商（`graphics.rs`）：全设备 MoltenVK-only
 - [x] App 端真实 `dlopen()` 校验（`GraphicsLibraryProbe`），显示 min iOS 与加载结果
 - [x] 全新 SwiftUI 前端（iOS 16 部署目标，无 iOS 17/26 API）
@@ -113,7 +112,7 @@
 |---|---|
 | Rust core | `cd core && cargo test`（75 + 3 全过） |
 | iOS 交叉编译 | `cargo build --release --target aarch64-apple-ios` |
-| 图形库 | App「图形」页 `dlopen()` 实测 + Mach-O min iOS 读取；CI 校验进包且无 KosmicKrisp |
+| 图形库 | App「图形」页 `dlopen()` 实测 + Mach-O min iOS 读取；CI 校验进包且 Vulkan 只走 MoltenVK |
 | 执行链 | App「实验室」页跑 `hello.elf` / `syscalls.elf`，看 stdout / 块命中 / 覆盖率 |
 | 启动链 | App「启动」页 5 阶段流水线，每阶段实测并如实标注失败原因 |
 | IPA | CI 产 unsigned IPA，解包校验 Frameworks + system.erofs |
@@ -123,10 +122,10 @@
 
 ## 五、红线（反复纠正过，别再犯）
 
-- **不要改 Andarium**。走自研线：`core/` + `app/`。
+- **只用自研线**：`core/` + `app/`。仓库里不放第三方运行时源码。
 - 不要把"能组装 / 能编译 / 镜像校验通过"当成"真机进桌面"。
 - 不要在 UI 上显示未经验证的能力。占位镜像、缺失编排层必须如实标注。
-- 图形只用 MoltenVK，不用 KosmicKrisp；OpenGL/GLES 走 Mesa Zink。
+- 图形只用 MoltenVK；OpenGL/GLES 走 Mesa Zink。
 - 真实库必须物理进包并可 `dlopen()`，不能只有决策逻辑空壳。
 - CI 不签名；签名在装机时用开发者账号完成。
 - 不要停：按本文推进，能到哪到哪并如实说明。

@@ -1,8 +1,0 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<!-- Graft: EVA/IML removed — Andarium 1.2 eva-optional detects the
-	     host memory ceiling at runtime and boots without these entitlements. -->
-</dict>
-</plist>

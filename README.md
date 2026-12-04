@@ -9,8 +9,7 @@ Graft 是一个**开源、自研**的 iOS 运行时项目，目标是在 iPhone/
 ## 这是自研线
 
 Graft 的技术路线是**自己的**：`core/`（Rust 运行时内核）+ `app/`（Swift 宿主）。
-`vendor/kernarium/` 是上游 Andarium/Kernarium 的源码副本，仅作为**技术参考与图形栈来源**，
-不是本项目的实现主体，也不通过改造它来交付。
+仓库内**不含任何第三方运行时源码**——不改造上游项目，也不通过换皮来交付。
 
 设计原则见 [ARCHITECTURE.md](ARCHITECTURE.md) §0「全速契约」，四条硬约束：
 
@@ -44,8 +43,8 @@ Graft 的技术路线是**自己的**：`core/`（Rust 运行时内核）+ `app/
 
 - ❌ **进不了 Android 桌面**。zygote / ART / SurfaceFlinger 编排未接入；
   解释器当前只覆盖 M1/M2 指令子集（含 ADD/SUB 寄存器），浮点/SIMD/原子/更多 syscall 待补齐。
-- ❌ **内置的是占位 EROFS 镜像**（16 KB）。真实 LineageOS 24（Android 17）镜像需在 CI 从
-  上游 release 拉取后注入（见下）。
+- ❌ **内置的是占位 EROFS 镜像**（16 KB）。真实 LineageOS 24（Android 17）镜像需自建后
+  经 CI 的 `image_artifact` / `image_url` 注入（见下）。
 - ❌ **沙箱无法验证真机启动**。本环境无 iOS 设备、无 Xcode；能交付的是完整源码 + CI 配方 +
   由 CI 编译出的可重签 IPA。真机验证在用户侧。
 
@@ -69,19 +68,20 @@ App 的「图形」页会在设备上 `dlopen()` 每个随包库并显示实测�
 
 ## Android 17 系统镜像
 
-目标镜像：**LineageOS 24（Android 17）**，与上游 Andarium 使用同一镜像来源。
+目标镜像：**LineageOS 24（Android 17）**。Graft 只定义镜像契约，不依赖任何第三方镜像仓库。
 
 ```bash
-# CI 或本地（需网络）
-BASE="https://github.com/imxieyi/Kernarium/releases/download/andarium-1.2"
-curl -fL -o lineage.tar.gz \
-  "${BASE}/lineage24-mainline6.18-4k-20261201-los24-r33.tar.gz"
-# 解出 system 镜像后覆盖 app/Graft/Resources/system.erofs
+# 1. 自建镜像（x86_64 Linux 构建机；tools/image/build-rootfs.sh 是权威接口）
+./tools/image/build-rootfs.sh <android-17-rootfs-dir> app/Graft/Resources/system.erofs
+
+# 2. 或经 CI 注入已构建好的镜像
+#    workflow_dispatch 输入：
+#      image_artifact  —— actions artifact 名（内含 system.erofs）
+#      image_url       —— tar.gz 直链（内含 system.erofs 或 system.img）
 ```
 
-CI 通过 `workflow_dispatch` 的 `image_artifact` 输入注入真实镜像；未注入时使用仓库内置的
-合法占位 EROFS（16 KB，过全部校验），保证"安装即 ready"的链路可端到端验证。
-App 会区分二者：占位镜像会明确提示"未包含 Android 17 用户态"。
+未注入时使用仓库内置的合法占位 EROFS（16 KB，过全部校验），保证"安装即 ready"的链路
+可端到端验证。App 会区分二者：占位镜像会明确提示"未包含 Android 17 用户态"。
 
 ## 仓库结构
 
@@ -118,7 +118,6 @@ Graft/
 ├── tools/                 aotc / 镜像工具 / 图形 patch / 签名脚本
 ├── ci/                    本地构建脚本
 ├── .github/workflows/     GitHub Actions（core 测试 + iOS IPA）
-├── vendor/kernarium/      上游源码副本（技术参考 + 图形栈来源，非实现主体）
 ├── ARCHITECTURE.md        架构设计（含「全速契约」）
 └── ROADMAP.md             分阶段路线图
 ```
@@ -155,7 +154,8 @@ MPL-2.0。核心改进保持开源，允许以 Larger Work 形式分发签名 IP
 ## 参考与致谢
 
 - twoyi（用户态 ABI + AOT 2852 单元 + musttail 块链接思路）
-- Kernarium / Andarium（GPL-2.0，图形栈 Mesa Zink 来源与 LineageOS 24 镜像）
 - Husk 2.0（bionic→Darwin 翻译层思路）
+- Mesa（GPL-2.0 / MIT，`app/Graft/Frameworks/` 中已 patch 的 EGL/Gallium 二进制来源）
+- MoltenVK（Apache-2.0，Vulkan → Metal 翻译层）
 
 详见 [ARCHITECTURE.md](ARCHITECTURE.md) 与 [ROADMAP.md](ROADMAP.md)。

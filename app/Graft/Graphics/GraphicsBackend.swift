@@ -6,28 +6,18 @@ import Darwin
 
 /// The Vulkan driver that lowers guest Vulkan commands to Metal.
 ///
-/// Graft is MoltenVK-only (user decision, docs/PROCESS.md). MoltenVK maps
-/// Vulkan to Metal 2/3 and covers BOTH target devices — iPhone X (A11 / iOS
-/// 16.7) and 17 Pro Max (A19 / iOS 26.3). KosmicKrisp is NOT used: it needs
-/// Metal 4 (A14+/iOS 26+), cannot serve the A11 target, and is deeply bound
-/// to Mesa patches. The `.kosmicKrisp` case is kept only so an old persisted
-/// preference can be read and normalised to `.moltenVK`; it is never effective.
+/// Graft is MoltenVK-only (locked decision, docs/ROADMAP.md). MoltenVK maps
+/// Vulkan to Metal 2/3 and therefore covers the whole target range — iPhone X
+/// (A11 / iOS 16) through 17 Pro Max (A19 / iOS 26). Drivers requiring Metal 4
+/// are deliberately not used: Metal 4 starts at A14 / iOS 26, so they cannot
+/// serve the A11 target.
 enum VulkanBackend: String, CaseIterable, Identifiable {
-    case kosmicKrisp = "KosmicKrisp" // legacy value, normalised away
     case moltenVK = "MoltenVK"
 
     var id: String { rawValue }
 
-    /// KosmicKrisp needs Metal 4; Graft never selects it.
-    var requiresMetal4: Bool { self == .kosmicKrisp }
-
     var summary: String {
-        switch self {
-        case .kosmicKrisp:
-            return "已停用（需 Metal 4，Graft 只用 MoltenVK）"
-        case .moltenVK:
-            return "Vulkan 可移植子集 · SPIRV-Cross→MSL · Metal 2 起 · A11/iOS 16 可用"
-        }
+        "Vulkan 可移植子集 · SPIRV-Cross→MSL · Metal 2 起 · A11/iOS 16 可用"
     }
 }
 
@@ -36,8 +26,6 @@ enum DeviceGPUClass: String {
     case metal4 = "Metal 4 (A14+ / M 系列)"
     case legacy = "Metal 3 及以下 (A11–A13 / 旧 iPad)"
     case unknown = "未知芯片"
-
-    var supportsKosmicKrisp: Bool { self == .metal4 }
 
     /// Compact chip label for the hero row.
     var shortLabel: String {
@@ -49,28 +37,27 @@ enum DeviceGPUClass: String {
     }
 }
 
-/// OpenGL / OpenGL ES front-end. Mirrors Andarium's Mesa stack exactly:
-/// guest Mesa Virgl + Zink turns GL into Vulkan on every device; only the
-/// Vulkan tail (KosmicKrisp vs MoltenVK) is device-dependent.
+/// OpenGL / OpenGL ES front-end. Mesa Virgl + Zink turns GL into Vulkan on
+/// every device; only the Vulkan tail is device-dependent, and Graft pins it
+/// to MoltenVK so A11 / iOS 16 stays covered.
 enum GLESBackend {
     static let name = "Mesa Virgl + Zink"
     static let versions = "OpenGL 4.6 / GLES 3.2"
 }
 
-/// Resolved graphics configuration for the current device + user choice.
+/// Resolved graphics configuration for the current device.
+///
+/// There is exactly one Vulkan driver (MoltenVK), so this carries no
+/// negotiation state — only the measured device class plus the two chains,
+/// rendered for display.
 struct GraphicsChain {
     let deviceClass: DeviceGPUClass
-    let requested: VulkanBackend
-    let effective: VulkanBackend
+    let vulkan: VulkanBackend
     let glesChain: String
     let vulkanChain: String
 
-    /// True when the requested backend was not available on this device.
-    var wasDowngraded: Bool { requested != effective }
-
     var description: String {
-        let note = wasDowngraded ? " · 已按设备能力回退" : ""
-        return "GPU \(deviceClass.rawValue) · 后端 \(effective.rawValue)\(note)\n\(glesChain)\n\(vulkanChain)"
+        "GPU \(deviceClass.rawValue) · 后端 \(vulkan.rawValue)\n\(glesChain)\n\(vulkanChain)"
     }
 }
 
@@ -78,8 +65,6 @@ struct GraphicsChain {
 /// ObservableObject so nesting inside RuntimeEngine cannot break SwiftUI
 /// observation (avoids the nested-ObservableObject refresh pitfall).
 enum GraphicsResolver {
-    private static let defaultsKey = "graft.vulkan.backend"
-
     /// Raw `hw.machine` identifier, e.g. "iPhone10,3" (iPhone X / A11).
     static func hardwareModel() -> String {
         #if canImport(Darwin)
@@ -113,8 +98,8 @@ enum GraphicsResolver {
         #endif
         guard let model else { return .unknown }
         let hardware = classify(model)
-        // Metal 4 is a iOS 26+ API. An A14 device still on iOS 16–25 has the
-        // silicon but not the Metal 4 runtime, so KosmicKrisp cannot load.
+        // Metal 4 is an iOS 26+ API. An A14 device still on iOS 16–25 has the
+        // silicon but not the Metal 4 runtime.
         if hardware == .metal4 && systemMajorVersion() < 26 {
             return .legacy
         }
@@ -159,33 +144,15 @@ enum GraphicsResolver {
         return major >= 13 ? .metal4 : .legacy
     }
 
-    /// Resolve the effective backend. Graft is MoltenVK-only, so the effective
-    /// driver is always MoltenVK regardless of request or device. The requested
-    /// value is kept in the result so the UI can show it was normalised.
-    static func resolve(requested: VulkanBackend, device: DeviceGPUClass) -> GraphicsChain {
-        let effective: VulkanBackend = .moltenVK
-        let gles = "\(GLESBackend.versions) → \(GLESBackend.name) → \(effective.rawValue) → Metal"
-        let vk = "Vulkan → \(effective.rawValue) → Metal"
+    /// Build the chain for this device. Graft is MoltenVK-only, so the driver
+    /// never varies; the device class is carried through for display only.
+    static func resolve(device: DeviceGPUClass) -> GraphicsChain {
+        let vulkan: VulkanBackend = .moltenVK
         return GraphicsChain(
             deviceClass: device,
-            requested: requested,
-            effective: effective,
-            glesChain: gles,
-            vulkanChain: vk
+            vulkan: vulkan,
+            glesChain: "\(GLESBackend.versions) → \(GLESBackend.name) → \(vulkan.rawValue) → Metal",
+            vulkanChain: "Vulkan → \(vulkan.rawValue) → Metal"
         )
-    }
-
-    /// Restore the persisted choice. KosmicKrisp (or any stale value) is
-    /// normalised to MoltenVK — the only supported driver.
-    static func restoredPreference(device: DeviceGPUClass) -> VulkanBackend {
-        if let saved = UserDefaults.standard.string(forKey: defaultsKey),
-           let backend = VulkanBackend(rawValue: saved), backend == .moltenVK {
-            return backend
-        }
-        return .moltenVK
-    }
-
-    static func persist(_ backend: VulkanBackend) {
-        UserDefaults.standard.set(backend.rawValue, forKey: defaultsKey)
     }
 }

@@ -2,10 +2,10 @@ import SwiftUI
 
 /// Graphics screen: verifies the shipped Mesa / MoltenVK binaries really load.
 ///
-/// Graft's graphics rule (locked by the user):
+/// Graft's graphics rule (locked):
 /// - OpenGL / OpenGL ES → Mesa Virgl + **Zink** → Vulkan
-/// - Vulkan → **MoltenVK only** (Metal 2+, works on A11 / iOS 16)
-/// - KosmicKrisp is never used (needs Metal 4 / A14+ / iOS 26)
+/// - Vulkan → **MoltenVK only** (Metal 2+, covers A11 / iOS 16 and up)
+/// - Drivers requiring Metal 4 are never used (A14+ / iOS 26 only)
 ///
 /// This screen does not describe the chain — it dlopen()s each library and
 /// shows the measured result plus the Mach-O minimum iOS version.
@@ -172,14 +172,14 @@ struct GraphicsView: View {
                 KeyValueRow(key: "OpenGL / GLES",
                             value: "Mesa Virgl + Zink")
                 Divider()
-                KeyValueRow(key: "KosmicKrisp",
-                            value: "已停用（需 Metal 4）",
+                KeyValueRow(key: "Metal 4 驱动",
+                            value: "不引入（需 A14+ / iOS 26）",
                             valueKind: .idle)
                 Divider()
                 KeyValueRow(key: "本机 GPU", value: engine.gpuClass.rawValue)
             }
 
-            Text("MoltenVK 是唯一 Vulkan 后端：Metal 2 起可用，覆盖 iPhone X (A11) 到最新机型。KosmicKrisp 需要 Metal 4（A14+ / iOS 26），无法服务老设备，且与 Mesa 深度绑定。")
+            Text("MoltenVK 是唯一 Vulkan 后端：Metal 2 起可用，覆盖 iPhone X (A11) 到最新机型。需要 Metal 4 的驱动（A14+ / iOS 26）无法服务老设备，因此不引入。")
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

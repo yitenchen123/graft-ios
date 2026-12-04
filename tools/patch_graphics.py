@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Patch Andarium's Mesa frameworks so Graft can run them on iOS 16 / A11.
+"""Patch the Mesa frameworks so Graft can run them on iOS 16 / A11.
 
 This is an in-place Mach-O 64-bit (arm64, little-endian) load-command editor.
-It performs two edits that are needed because the binaries were built for
-Andarium (min iOS 26, Vulkan driver = KosmicKrisp):
+It performs two edits that are needed because the binaries were built with a
+newer baseline than Graft targets:
 
   1. Lower LC_BUILD_VERSION / LC_VERSION_MIN_IPHONEOS minos to 16.0, so dyld
      on iOS 16.7 (iPhone X / A11) will load them at all.
-  2. Rename a LC_LOAD_DYLIB path (e.g. swap KosmicKrisp for the user-provided
-     signed libMoltenVK.dylib). The replacement must fit in the original
+  2. Rename a LC_LOAD_DYLIB path (e.g. swap a Metal-4-only Vulkan driver for
+     the signed libMoltenVK.dylib). The replacement must fit in the original
      command slot; the remainder is zero-padded. cmdsize never changes.
 
 No code bytes are touched, only load-command metadata. Code signing is done

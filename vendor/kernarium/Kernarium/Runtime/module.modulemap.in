@@ -1,5 +1,0 @@
-framework module @KERNARIUM_RUNTIME_FRAMEWORK_NAME@ {
-    umbrella header "KernariumRuntime.h"
-    export *
-    module * { export * }
-}

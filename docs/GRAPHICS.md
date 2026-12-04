@@ -1,6 +1,10 @@
-# 图形栈调研：Andarium / twoyi / Husk / UTM 与 Graft 路线
+# 图形栈调研：同类方案对比与 Graft 路线
 
-> 调研日期：2026-12-02。所有结论来自四个项目的官方 README / docs 与 Khronos 公告，非推测。
+> 调研日期：2026-12-02，2026-12-05 修订。所有结论来自各项目官方 README / docs 与 Khronos 公告，非推测。
+>
+> **本文是调研记录，不是实现说明。** Graft 是自研实现，仓库内不含任何第三方运行时源码；
+> 下文提到的第三方项目只作为技术事实与取舍依据。Graft 的实际图形决策以
+> [ROADMAP.md](../ROADMAP.md) §一 与 `app/Graft/Graphics/GraphicsBackend.swift` 为准。
 
 ## 1. 四家图形加速方案对比
 
@@ -93,27 +97,28 @@ KosmicKrisp 依赖 **Metal 4**，而 Metal 4 只有 **A14 及以后**的芯片�
 
 **不可调和的一处**：完整 Android 17 的 GPU 加速（KosmicKrisp）要求 Metal 4 → A14+；A11 的 iPhone X 无法获得这条路径。所以"两台设备都近乎原生完整安卓17"在图形这一层就撞墙——不是代码量问题，是 Metal 4 的硬件门槛。
 
-## 5. Graft 图形后端开关（已落地到 App）
+## 5. Graft 图形决策（已落地到 App）
 
-用户在 App 内加了一个 **Vulkan 驱动开关**（`app/Graft/Graphics/GraphicsBackend.swift`），
-遵循如下决策表。**所有路径最终都用 Metal 呈现**——开关选的是"谁把 Vulkan/GLES 翻译成 Metal"，
-不是"是否用 Metal"，因为 Android 只会说 Vulkan/GLES、iOS 只认 Metal，这次翻译无法省掉。
+**Graft 是 MoltenVK-only，没有 Vulkan 驱动开关。** 决策依据是上文的硬约束：
+需要 Metal 4 的 Vulkan 驱动覆盖不了 A11 / iOS 16，而 A11 是明确的目标设备。
 
-| 层 | A11–A13 / 旧 iPad / iOS < 26 | A14+ / M 系列 / iOS 26+ |
-|---|---|---|
-| OpenGL 4.6 / GLES 3.2 | Mesa Virgl + Zink → **MoltenVK** → Metal | Mesa Virgl + Zink → **KosmicKrisp** → Metal（Andarium 原式） |
-| Vulkan | **MoltenVK**（唯一可用，Khronos 已弃用但 A11 上无替代） | **可选 MoltenVK / KosmicKrisp** |
+| 层 | 全部设备（A11+ / iOS 16+） |
+|---|---|
+| OpenGL 4.6 / GLES 3.2 | Mesa Virgl + Zink → **MoltenVK** → Metal |
+| Vulkan | **MoltenVK** → Metal |
 
-实现要点：
-- `GraphicsResolver.classify(_:)` 按 `hw.machine` 型号主号判定硬件：
-  iPhone ≥ 13（iPhone 12 / A14）、iPad ≥ 13（iPad Air 4 / A14）、
-  所有 Apple silicon Mac（M 系列）→ Metal 4；更早的 iPhone/iPad/iPod → legacy。
-- **Metal 4 还要求 iOS 26+**：A14 硬件若停在 iOS 16–25，`detectDeviceClass` 降级为 legacy，
-  避免 KosmicKrisp 加载失败。用 `ProcessInfo` 读主版本号，不依赖 iOS 26 SDK 符号，
-  保证部署目标 iOS 16.0 可编译。
-- 用户请求 KosmicKrisp 但设备不支持时，`resolve` 静默回退 MoltenVK，UI 明确提示，
-  绝不谎报当前运行的后端。
-- OpenGL/ES 前端固定 Mesa Virgl + Zink（与 Andarium 一致），只有 Vulkan 末端按设备切换。
+**所有路径最终都用 Metal 呈现**——Android 只会说 Vulkan/GLES、iOS 只认 Metal，
+这次翻译无法省掉；Graft 只是把翻译层固定为 MoltenVK，让老设备也有硬件加速。
+
+实现要点（`app/Graft/Graphics/GraphicsBackend.swift`）：
+- `GraphicsResolver.resolve(requested:device:)` 的 effective 后端**恒为 `.moltenVK`**，
+  不随设备变化；`requested` 只用于让 UI 显示"已按锁定决策归一"。
+- `DeviceGPUClass` 仍按 `hw.machine` 判定硬件（iPhone/iPad ≥ 13 → Metal 4），
+  但只用于 UI 展示芯片能力，**不参与后端选择**。
+- 用 `ProcessInfo` 读主版本号，不依赖 iOS 26 SDK 符号，保证部署目标 iOS 16.0 可编译。
+- `GraphicsLibraryProbe` 在设备上真实 `dlopen()` 每个随包库并读 Mach-O 的 min iOS，
+  决策不会被当成"已生效"。
+- OpenGL/ES 前端固定 Mesa Virgl + Zink。
 
 ## 6. 参考来源
 

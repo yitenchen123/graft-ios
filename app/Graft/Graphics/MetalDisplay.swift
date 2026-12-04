@@ -7,8 +7,7 @@ import QuartzCore
 ///
 /// The guest's GLES/Vulkan calls funnel through ANGLE + MoltenVK into this
 /// CAMetalLayer. `CADisplayLink` drives the render loop and follows the
-/// device's ProMotion refresh rate (up to 120 Hz on supported hardware),
-/// matching what Andarium does with its HighRefresh module.
+/// device's ProMotion refresh rate (up to 120 Hz on supported hardware).
 final class MetalDisplay: NSObject {
 
     let layer: CAMetalLayer
