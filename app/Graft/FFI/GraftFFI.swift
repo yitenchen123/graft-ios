@@ -187,6 +187,101 @@ enum GraftFFI {
     static func validateImage(at path: String) -> Int32 {
         path.withCString { graft_validate_image_file($0) }
     }
+
+    // MARK: - Guest image probe
+
+    /// What the core's EROFS reader found in an image: superblock facts, the
+    /// root directory, and whether the files the boot path needs are there.
+    struct ImageProbe: Decodable {
+        let blockSize: Int
+        let inodes: Int
+        let rootEntries: Int
+        let names: [String]
+        let hasInit: Bool
+        let initLayout: String
+        let initSize: Int
+        let hasLibc: Bool
+        let libcSize: Int
+        let libcLayout: String
+        let error: String?
+
+        enum CodingKeys: String, CodingKey {
+            case blockSize = "block_size"
+            case inodes
+            case rootEntries = "root_entries"
+            case names
+            case hasInit = "has_init"
+            case initLayout = "init_layout"
+            case initSize = "init_size"
+            case hasLibc = "has_libc"
+            case libcSize = "libc_size"
+            case libcLayout = "libc_layout"
+            case error
+        }
+
+        static func failed(_ message: String) -> ImageProbe {
+            ImageProbe(blockSize: 0, inodes: 0, rootEntries: 0, names: [],
+                       hasInit: false, initLayout: "missing", initSize: 0,
+                       hasLibc: false, libcSize: 0, libcLayout: "missing",
+                       error: message)
+        }
+    }
+
+    private struct ProbeError: Decodable {
+        let error: String
+    }
+
+    static func probeImage(at path: String) -> ImageProbe? {
+        guard let p = graft_image_probe_file(path) else { return nil }
+        defer { graft_string_free(p) }
+        let data = Data(String(cString: p).utf8)
+        if let probe = try? JSONDecoder().decode(ImageProbe.self, from: data) { return probe }
+        if let failure = try? JSONDecoder().decode(ProbeError.self, from: data) {
+            return ImageProbe.failed(failure.error)
+        }
+        return nil
+    }
+
+    // MARK: - APK
+
+    /// Host-side APK inspection, produced by the Rust core's ZIP central
+    /// directory walk. Identity fields are empty for a real APK whose manifest
+    /// is DEFLATE-compressed; the inventory (manifest, DEX, arm64 libraries) is
+    /// always present. `error` is non-nil when the file is not an APK.
+    struct APKReport: Decodable {
+        let package: String
+        let versionName: String
+        let versionCode: Int
+        let minSdk: Int
+        let hasManifest: Bool
+        let dexCount: Int
+        let entryCount: Int
+        let arm64Libs: [String]
+        let nativeLibs: [String]
+        let error: String?
+
+        enum CodingKeys: String, CodingKey {
+            case package
+            case versionName = "version_name"
+            case versionCode = "version_code"
+            case minSdk = "min_sdk"
+            case hasManifest = "has_manifest"
+            case dexCount = "dex_count"
+            case entryCount = "entry_count"
+            case arm64Libs = "arm64_libs"
+            case nativeLibs = "native_libs"
+            case error
+        }
+
+        var hasArm64Native: Bool { !arm64Libs.isEmpty }
+    }
+
+    static func inspectAPK(at path: String) -> APKReport? {
+        guard let p = graft_apk_inspect_file(path) else { return nil }
+        defer { graft_string_free(p) }
+        let data = Data(String(cString: p).utf8)
+        return try? JSONDecoder().decode(APKReport.self, from: data)
+    }
 }
 
 // MARK: - C function declarations
@@ -255,3 +350,9 @@ private func graft_jit_coverage(
     _ maxWords: Int,
     _ coverage: UnsafeMutablePointer<UInt32>?
 ) -> Int32
+
+@_silgen_name("graft_apk_inspect_file")
+private func graft_apk_inspect_file(_ path: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("graft_image_probe_file")
+private func graft_image_probe_file(_ path: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?

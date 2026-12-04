@@ -1,92 +1,54 @@
 import Foundation
 
-/// APK / XAPK / APKS / APKM installer.
-///
-/// An APK is a ZIP. This module parses the archive, reads `AndroidManifest.xml`
-/// (binary XML) and `classes*.dex`, verifies the arm64-v8a native libraries,
-/// and stages them into the guest's `/data/app` overlay. Full binary-XML
-/// decoding and DEX verification land in later rounds; the skeleton parses
-/// the ZIP structure and reports what it finds.
-struct APKInfo {
-    let fileName: String
-    let size: Int64
-    let hasArm64Native: Bool
-    let dexCount: Int
-    let nativeLibs: [String]
-}
-
 enum APKInstallError: LocalizedError {
-    case notAPK
-    case corrupt
+    case notAPK(String)
+    case stagingFailed(String)
 
     var errorDescription: String? {
         switch self {
-        case .notAPK: return "不是有效的 APK/ZIP 文件"
-        case .corrupt: return "APK 结构损坏"
+        case .notAPK(let name): return "不是有效的 APK：\(name)"
+        case .stagingFailed(let reason): return "写入客体 /data/app 失败：\(reason)"
         }
     }
 }
 
-final class APKInstaller {
+/// Stages APK / XAPK / APKS / APKM files into the guest's writable `/data/app`
+/// overlay. Inspection is the Rust core's job (`GraftFFI.inspectAPK`); this
+/// only owns the filesystem side.
+enum APKInstaller {
 
-    /// Inspect an APK without installing it.
-    static func inspect(url: URL) throws -> APKInfo {
-        let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
-        guard let archive = try? ZipReader(url: url) else { throw APKInstallError.notAPK }
-        let names = archive.names
-
-        let dex = names.filter { $0.hasSuffix(".dex") && $0.contains("classes") }
-        let libs = names.filter { $0.hasPrefix("lib/arm64-v8a/") && $0.hasSuffix(".so") }
-        guard names.contains("AndroidManifest.xml") else { throw APKInstallError.corrupt }
-
-        return APKInfo(
-            fileName: url.lastPathComponent,
-            size: size,
-            hasArm64Native: !libs.isEmpty,
-            dexCount: dex.count,
-            nativeLibs: libs.map { URL(fileURLWithPath: $0).lastPathComponent }
-        )
+    /// `Documents/guest/data/app` — the guest's `/data/app`.
+    static func stagingDirectory() -> URL {
+        GuestBoot.overlayRoot().appendingPathComponent("data/app", isDirectory: true)
     }
 
-    /// Install into the guest overlay (stub: stages the file, FFI in full build).
-    static func install(url: URL, info: APKInfo) -> Bool {
-        guard info.hasArm64Native else { return false }
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let dest = docs.appendingPathComponent("guest/data/app/\(url.lastPathComponent)")
-        try? FileManager.default.createDirectory(at: dest.deletingLastPathComponent(),
-                                                  withIntermediateDirectories: true)
-        try? FileManager.default.copyItem(at: url, to: dest)
-        // Full build: graft_apk_install(dest.path) → binder PM.installPackage.
-        return FileManager.default.fileExists(atPath: dest.path)
+    static func size(of url: URL) -> Int64 {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
     }
-}
 
-/// Minimal local ZIP central-directory reader, enough to list entries.
-/// Avoids a third-party dependency so the skeleton stays buildable anywhere.
-private struct ZipReader {
-    let names: [String]
-
-    init?(url: URL) {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        var result: [String] = []
-        var i = 0
-        let bytes = [UInt8](data)
-        // Walk local file headers: signature 0x04034b50, name at offset 26.
-        while i + 30 <= bytes.count {
-            let sig = UInt32(bytes[i]) | (UInt32(bytes[i + 1]) << 8) |
-                      (UInt32(bytes[i + 2]) << 16) | (UInt32(bytes[i + 3]) << 24)
-            if sig != 0x04034b50 { break }
-            let nameLen = Int(bytes[i + 26]) | (Int(bytes[i + 27]) << 8)
-            let extraLen = Int(bytes[i + 28]) | (Int(bytes[i + 29]) << 8)
-            let compSize = UInt32(bytes[i + 18]) | (UInt32(bytes[i + 19]) << 8) |
-                           (UInt32(bytes[i + 20]) << 16) | (UInt32(bytes[i + 21]) << 24)
-            let start = i + 30
-            guard start + nameLen <= bytes.count else { break }
-            let nameData = Data(bytes[start..<(start + nameLen)])
-            if let name = String(data: nameData, encoding: .utf8) { result.append(name) }
-            i = start + nameLen + extraLen + Int(compSize)
+    /// Copy an imported package into the overlay and return its staged URL.
+    static func stage(url: URL) throws -> URL {
+        let fm = FileManager.default
+        let directory = stagingDirectory()
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        } catch {
+            throw APKInstallError.stagingFailed(error.localizedDescription)
         }
-        names = result
-        if result.isEmpty { return nil }
+        let destination = directory.appendingPathComponent(url.lastPathComponent)
+        if fm.fileExists(atPath: destination.path) {
+            try? fm.removeItem(at: destination)
+        }
+        do {
+            try fm.copyItem(at: url, to: destination)
+        } catch {
+            throw APKInstallError.stagingFailed(error.localizedDescription)
+        }
+        return destination
+    }
+
+    static func remove(fileName: String) {
+        let url = stagingDirectory().appendingPathComponent(fileName)
+        try? FileManager.default.removeItem(at: url)
     }
 }
