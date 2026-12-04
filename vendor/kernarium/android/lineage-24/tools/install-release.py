@@ -95,7 +95,17 @@ def main() -> None:
         fail("destination root must not be a symlink")
     destination = destination_root / manifest["directory_name"]
     if destination.exists() or destination.is_symlink():
-        fail("accepted release is already installed")
+        # Graft: repeated CI runs restore the same release from cache. An
+        # already-installed copy is not an error when it is the very release
+        # the acceptance descriptor selects: verify it in place and treat a
+        # passing check as a successful idempotent install. A stale or altered
+        # copy still fails, so the safety property is unchanged.
+        try:
+            verify_release(destination, android_root, acceptance_path=acceptance)
+        except BaseException as exc:
+            fail(f"already-installed release failed verification: {exc}")
+        print(f"Android release already installed and verified: {destination}")
+        return
 
     staging_parent = Path(tempfile.mkdtemp(
         prefix=f".{manifest['directory_name']}.", dir=destination_root
