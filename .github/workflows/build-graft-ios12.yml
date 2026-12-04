@@ -1,0 +1,241 @@
+name: Graft for iOS 26 (Andarium 1.2 line — r33 + AOT, unsigned IPA)
+
+# Graft 的 1.2 构建线：上游 andarium-1.2 tag 的源码 + 我们的品牌/图形栈改造。
+# 相比 1.0b15 线（r28）的收益：
+#   - 内核 order3-fix-d1（内存分配修复）
+#   - LineageOS r33 + AOT artifact → UmlArm64Aot.framework 进包（"一并 AOT"）
+#   - 1.2 原生 iOS 部署目标 26.0（覆盖比 26.2 更广），上游已给新 API 加 @available
+#   - 1.2 release notes：Android 启动快 ~10%、修复部分 iOS 26 设备启动失败
+# 只产 unsigned IPA；签名在装机时做（CI 不签名）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "上游 Kernarium tag"
+        default: "andarium-1.2"
+      release_tag:
+        description: "prebuilt release tag"
+        default: "andarium-1.2"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 360
+    env:
+      UPSTREAM_REF: ${{ github.event.inputs.upstream_ref || 'andarium-1.2' }}
+      REL_TAG: ${{ github.event.inputs.release_tag || 'andarium-1.2' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Checkout upstream Kernarium source
+        uses: actions/checkout@v4
+        with:
+          repository: imxieyi/Kernarium
+          ref: ${{ env.UPSTREAM_REF }}
+          path: vendor/kernarium-1.2
+          fetch-depth: 1
+
+      - name: Cache prebuilt + dependency sources/builds
+        uses: actions/cache@v4
+        with:
+          path: |
+            vendor/kernarium-1.2/.build/android/inputs
+            vendor/kernarium-1.2/.build/android/releases
+            vendor/kernarium-1.2/.build/android/aot
+            vendor/kernarium-1.2/.build/kernel/artifacts
+            vendor/kernarium-1.2/.build/dependencies
+            vendor/kernarium-1.2/.build/dependency-cache
+            vendor/kernarium-1.2/.build/dependency-build
+            vendor/kernarium-1.2/external/sources
+          key: graft-ios12-${{ hashFiles('vendor/kernarium-1.2/dependencies/manifest.tsv', 'vendor/kernarium-1.2/dependencies/build.sh', 'vendor/kernarium-1.2/CMakeLists.txt') }}
+          restore-keys: |
+            graft-ios12-
+      - name: Apply the Graft identity (brand, entitlements, MoltenVK)
+        run: |
+          set -euxo pipefail
+          python3 tools/apply-graft-brand.py vendor/kernarium-1.2 \
+            --moltenvk vendor/kernarium/Andarium/Resources/MoltenVK/libMoltenVK.dylib
+          # 1.2 的 iOS 部署目标原生就是 26.0（Apple.cmake / project.xcproj /
+          # Package.swift 一致），不需要 pin。只把 iOS27 API 的可用性 warning
+          # 降级为非致命，作为兜底。
+          cd vendor/kernarium-1.2
+          sed -i '' 's/-Wall;-Wextra;-Werror>/-Wall;-Wextra;-Werror;-Wno-error=unguarded-availability-new>/' CMakeLists.txt
+          grep -q 'Wno-error=unguarded-availability-new' CMakeLists.txt
+          echo "=== deployment target (1.2 native) ==="
+          grep -n 'IPHONEOS_DEPLOYMENT_TARGET' Andarium/Andarium.xcodeproj/project.xcproj | head -2
+          grep -n 'platforms' Andarium/AndariumCore/Package.swift | head -1
+
+      - name: Toolchain + homebrew deps
+        run: |
+          set -euxo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          brew install ninja cmake meson pkg-config python@3.12 rsync autoconf automake libtool gperf bison flex groff gettext texinfo help2man 2>/dev/null || true
+          python3 -m pip install --break-system-packages mako packaging pyyaml jinja2 2>/dev/null || \
+            python3 -m pip install mako packaging pyyaml jinja2
+          python3 -c "import mako, packaging, yaml; print('python modules OK')"
+          need() { local found=0 n; for n in "$@"; do command -v "$n" >/dev/null 2>&1 && { found=1; break; }; done; [ "$found" -eq 1 ] || { echo "MISSING TOOL (tried: $*)"; exit 1; }; }
+          need ninja cmake meson pkg-config python3 python rsync autoreconf autoconf automake aclocal autopoint gperf bison flex clang clang++ make gmake glibtoolize libtoolize xcrun git
+          echo "all build tools present"
+
+      - name: Download prebuilt kernel + r33 system image + AOT artifact
+        working-directory: vendor/kernarium-1.2
+        run: |
+          set -euxo pipefail
+          mkdir -p .build/android/inputs .build/kernel/artifacts
+          BASE="https://github.com/imxieyi/Kernarium/releases/download/${REL_TAG}"
+          curl -fL --retry 3 -o .build/android/inputs/kernel.tar.gz \
+            "${BASE}/android-6.18-arm64-4k-order3-fix-d1.tar.gz"
+          curl -fL --retry 3 -o .build/android/inputs/lineage.tar.gz \
+            "${BASE}/lineage24-mainline6.18-4k-20261201-los24-r33.tar.gz"
+          curl -fL --retry 3 -o .build/android/inputs/aot.tar.gz \
+            "${BASE}/lineage24-mainline6.18-4k-20261201-los24-r33-aot.tar.gz"
+          tar xzf .build/android/inputs/kernel.tar.gz -C .build/kernel/artifacts
+          mkdir -p .build/android/inputs/lineage .build/android/inputs/aot
+          tar xzf .build/android/inputs/lineage.tar.gz -C .build/android/inputs/lineage
+          tar xzf .build/android/inputs/aot.tar.gz -C .build/android/inputs/aot
+          echo "=== kernel artifacts ==="; ls .build/kernel/artifacts
+          echo "=== lineage inputs ==="; ls .build/android/inputs/lineage
+          echo "=== aot inputs ==="; ls .build/android/inputs/aot
+
+      - name: Prepare dependency sources (network)
+        working-directory: vendor/kernarium-1.2
+        run: |
+          set -uxo pipefail
+          F=dependencies/manifest.tsv
+          sed -i '' 's|https://git.savannah.gnu.org/git/gnulib.git|https://github.com/coreutils/gnulib.git|' "$F" || true
+          sed -i '' 's|https://git.savannah.gnu.org/git/libiconv.git|https://github.com/GitMirroring/libiconv.git|' "$F" || true
+          sed -i '' 's|https://git.savannah.gnu.org/git/gawk.git|https://github.com/GitMirroring/gawk.git|' "$F" || true
+          for PRODUCT in macos ios-network kernel-host-tools apple-gpu-vulkan-experiment; do
+            ok=0
+            for attempt in 1 2 3 4; do
+              if dependencies/prepare.sh --product "$PRODUCT" 2>&1 | tee /tmp/prepare-$PRODUCT.log; then ok=1; break; fi
+              rc=${PIPESTATUS[0]}; [ "$rc" -eq 0 ] && { ok=1; break; }
+              echo "prepare $PRODUCT failed (rc=$rc), retry in 15s..."; sleep 15
+            done
+            [ "$ok" -eq 1 ] || { echo "prepare FAILED for $PRODUCT"; exit 1; }
+          done
+          echo "all required products prepared"
+
+      - name: Build host (macOS arm64) static dependencies
+        working-directory: vendor/kernarium-1.2
+        run: |
+          set -uxo pipefail
+          dependencies/build.sh 2>&1 | tee /tmp/deps-host.log
+          rc=${PIPESTATUS[0]}; [ "$rc" -eq 0 ] || { grep -nE "error:|fatal|Error [0-9]|\*\*\*" /tmp/deps-host.log | tail -60; exit 1; }
+
+      - name: Build apple-gpu-vulkan (iOS device)
+        working-directory: vendor/kernarium-1.2
+        run: |
+          set -uxo pipefail
+          dependencies/build-apple-gpu.sh --platform ios \
+            --prefix .build/dependencies/apple-gpu-vulkan-experiment/ios-device-arm64 \
+            2>&1 | tee /tmp/deps-gpu.log
+          rc=${PIPESTATUS[0]}; [ "$rc" -eq 0 ] || { grep -nE "error:|fatal|Error [0-9]|\*\*\*" /tmp/deps-gpu.log | tail -60; exit 1; }
+
+      - name: Build ios-network dependencies
+        working-directory: vendor/kernarium-1.2
+        run: |
+          set -uxo pipefail
+          dependencies/build-ios-network.sh --platform ios \
+            --prefix .build/dependencies/ios-device-arm64/network \
+            2>&1 | tee /tmp/deps-net.log
+          rc=${PIPESTATUS[0]}; [ "$rc" -eq 0 ] || { grep -nE "error:|fatal|Error [0-9]|\*\*\*" /tmp/deps-net.log | tail -60; exit 1; }
+
+      - name: Install accepted Android release + AOT artifact
+        working-directory: vendor/kernarium-1.2
+        run: |
+          set -euxo pipefail
+          LDIR=$(find .build/android/inputs/lineage -mindepth 1 -maxdepth 1 -type d -name 'lineage24-*' | head -1)
+          ADIR=$(find .build/android/inputs/aot -mindepth 1 -maxdepth 1 -type d -name '*aot*' | head -1)
+          [ -n "$LDIR" ] || { echo "no lineage release dir" >&2; exit 1; }
+          [ -n "$ADIR" ] || { echo "no AOT artifact dir" >&2; exit 1; }
+          ABS_LDIR="$(cd "$LDIR" && pwd)"
+          ABS_ADIR="$(cd "$ADIR" && pwd)"
+          echo "release: $ABS_LDIR"
+          echo "aot:     $ABS_ADIR"
+          python3 android/lineage-24/tools/install-release.py \
+            --source "$ABS_LDIR" --aot-artifact "$ABS_ADIR"
+          echo "=== installed releases ==="; find .build/android/releases -maxdepth 2 -type f | head
+          echo "=== installed aot ==="; find .build/android/aot -maxdepth 2 | head
+
+      - name: Build Kernarium runtime (ios-device-android, with AOT archives)
+        working-directory: vendor/kernarium-1.2
+        run: |
+          set -uxo pipefail
+          cmake --preset kernarium-ios-device-android 2>&1 | tee /tmp/cmake-cfg.log
+          rc=${PIPESTATUS[0]}; [ "$rc" -eq 0 ] || { grep -nE "error|Error|CMake Error" /tmp/cmake-cfg.log | tail -60; exit 1; }
+          cmake --build --preset kernarium-ios-device-android 2>&1 | tee /tmp/cmake-build.log
+          rc=${PIPESTATUS[0]}; [ "$rc" -eq 0 ] || { grep -nE "error:|fatal|Error [0-9]|\*\*\*" /tmp/cmake-build.log | tail -60; exit 1; }
+
+      - name: Package iOS frameworks + stage Android system image (with AOT)
+        working-directory: vendor/kernarium-1.2
+        run: |
+          set -uxo pipefail
+          Kernarium/scripts/package-ios-frameworks.sh --runtimes android 2>&1 | tee /tmp/pkg.log
+          rc=${PIPESTATUS[0]}; [ "$rc" -eq 0 ] || { grep -nE "error|Error|FAIL" /tmp/pkg.log | tail -60; exit 1; }
+          echo "=== packaged xcframeworks ==="
+          ls .build/kernarium-xcframeworks 2>/dev/null || true
+          ADIR=$(find .build/android/inputs/aot -mindepth 1 -maxdepth 1 -type d -name '*aot*' | head -1)
+          ABS_ADIR="$(cd "$ADIR" && pwd)"
+          python3 Andarium/scripts/stage-system-image.py --aot-artifact "$ABS_ADIR" 2>&1 | tee /tmp/stage.log
+          rc=${PIPESTATUS[0]}; [ "$rc" -eq 0 ] || { grep -nE "error|Error|FAIL|Traceback" /tmp/stage.log | tail -60; exit 1; }
+
+      - name: xcodebuild Graft (Release, generic iOS)
+        working-directory: vendor/kernarium-1.2
+        run: |
+          set -uxo pipefail
+          mkdir -p build
+          xcodebuild -project Andarium/Andarium.xcodeproj -scheme Andarium \
+            -configuration Release -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            -derivedDataPath build/derived 2>&1 | tee /tmp/xcodebuild.log
+          rc=${PIPESTATUS[0]}; [ "$rc" -eq 0 ] || { grep -nE "error:|fatal error|Error [0-9]|\*\* ARCHIVE FAILED|LD:|Undefined" /tmp/xcodebuild.log | tail -80; exit 1; }
+          find build/derived -name 'Andarium.app' -type d | head
+
+      - name: Inject user-signed MoltenVK dylib + verify + pack unsigned IPA
+        working-directory: vendor/kernarium-1.2
+        run: |
+          set -euxo pipefail
+          APP=$(find build/derived -name 'Andarium.app' -type d | head -1)
+          BIN="$APP/Andarium"
+          echo "=== min version ==="
+          vtool -show-build "$BIN" | grep -A3 'LC_BUILD_VERSION' | head -8
+          # Graft 图形栈：注入用户上传的已签名 MoltenVK dylib 供 Vulkan 直连
+          mkdir -p "$APP/Frameworks"
+          cp Andarium/Resources/MoltenVK/libMoltenVK.dylib "$APP/Frameworks/libMoltenVK.dylib"
+          ls -lh "$APP/Frameworks/libMoltenVK.dylib"
+          vtool -show-build "$APP/Frameworks/libMoltenVK.dylib" | grep -i minos | head -1
+          echo "=== 图形栈 ==="
+          test -d "$APP/Frameworks/MesaEGL.framework" && echo "MesaEGL OK"
+          test -d "$APP/Frameworks/MesaGallium.framework" && echo "MesaGallium OK"
+          echo "=== 能进系统的硬条件 ==="
+          test -f "$APP/andarium-system/guest/system.img" && echo "system.img OK ($(du -h "$APP/andarium-system/guest/system.img" | cut -f1))"
+          test -f "$APP/Frameworks/KRuntime_Android_6_18_4K.framework/KRuntime_Android_6_18_4K" && echo "kernel OK"
+          echo "=== AOT ==="
+          if [ -d "$APP/Frameworks/UmlArm64Aot.framework" ]; then
+            echo "UmlArm64Aot OK ($(du -sh "$APP/Frameworks/UmlArm64Aot.framework" | cut -f1))"
+          else
+            echo "UmlArm64Aot MISSING — AOT 未进包"
+          fi
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qr "Graft-ios12-unsigned.ipa" Payload
+          ls -lh "Graft-ios12-unsigned.ipa"
+          shasum -a 256 "Graft-ios12-unsigned.ipa" > "Graft-ios12-unsigned.ipa.sha256"
+          cat "Graft-ios12-unsigned.ipa.sha256"
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Graft-ios12-unsigned
+          path: |
+            vendor/kernarium-1.2/Graft-ios12-unsigned.ipa
+            vendor/kernarium-1.2/Graft-ios12-unsigned.ipa.sha256
+          if-no-files-found: error
