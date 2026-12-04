@@ -33,12 +33,17 @@ public enum Limits {
     /// `LiveTests` hold these figures to the loader's answers.
     public static let runtimeMemoryRangeMiB = 512...(1 << 20)
     public static let runtimeMemoryStepMiB = 64
-    /// The least memory the application offers Android, the size below which
-    /// Android is not usable. The memory ruler starts here and counts in
-    /// `memoryStepMiB`; its top at a vCPU count comes from `MemoryPolicy`,
-    /// which also takes the bottom down to that top on a device that cannot
-    /// give this much.
-    public static let minimumMemoryMiB = 1536
+    /// The least memory the application offers Android. Graft: lowered from
+    /// 1536 to the runtime's own floor (512 MiB, the bottom of
+    /// `runtimeMemoryRangeMiB`), so a user on a device without the
+    /// extended-virtual-addressing entitlement can lower the guest until its
+    /// native kernel window fits the small contiguous virtual range such a
+    /// process has. This only widens what the picker offers; a new guest's
+    /// default (`defaultMemoryRangeMiB`) is unchanged. The memory ruler starts
+    /// here and counts in `memoryStepMiB`; its top at a vCPU count comes from
+    /// `MemoryPolicy`, which takes the bottom down to that top on a device
+    /// that cannot give even this much.
+    public static let minimumMemoryMiB = 512
     public static let memoryStepMiB = runtimeMemoryStepMiB
     /// The range a new guest's memory is held within, in half gibibytes:
     /// `MemoryPolicy.defaultMemoryMiB` states the figure, from the runtime's

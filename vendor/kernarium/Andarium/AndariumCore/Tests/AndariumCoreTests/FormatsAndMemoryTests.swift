@@ -163,17 +163,18 @@ struct MemoryPolicyTests {
         #expect(host(roomy, processors: 0).processorCount == 1)
     }
 
-    @Test func thePickerRunsFrom1536ToTheBoundOfTheVCPUCountInSteps64() {
-        #expect(Limits.minimumMemoryMiB == 1536)
+    @Test func thePickerRunsFromTheMinimumToTheBoundOfTheVCPUCountInSteps64() {
+        #expect(Limits.minimumMemoryMiB == 512)
         let two = limited.stops(vCPUs: 2)
-        #expect(two.first == 1536 && two.last == 1920)
-        #expect(two.count == (1920 - 1536) / 64 + 1)
+        #expect(two.first == 512 && two.last == 1920)
+        #expect(two.count == (1920 - 512) / 64 + 1)
         #expect(two.allSatisfy(MemoryPolicy.runtimeAccepts))
         #expect(limited.stops(vCPUs: 1).last == 2048)
-        // The bound at four vCPUs is the minimum: one position.
-        #expect(limited.stops(vCPUs: 4) == [1536])
-        #expect(roomy.stops(vCPUs: 8).count == (4096 - 1536) / 64 + 1)
-        #expect(roomy.stops(vCPUs: 8).first == 1536)
+        // The bound at four vCPUs is the top of the picker, which starts at 512.
+        #expect(limited.stops(vCPUs: 4).last == 1536)
+        #expect(limited.stops(vCPUs: 4).first == 512)
+        #expect(roomy.stops(vCPUs: 8).count == (4096 - 512) / 64 + 1)
+        #expect(roomy.stops(vCPUs: 8).first == 512)
         // No position of any picker is below the minimum, whatever the count.
         for policy in [limited, roomy] {
             for count in 1...4 {
@@ -189,14 +190,16 @@ struct MemoryPolicyTests {
     /// bound alone: the picker is not empty and offers no size the host cannot
     /// honour, as the default is never above the bound.
     @Test func aBoundBelowTheMinimumIsTheOnlyPosition() {
-        let small = MemoryPolicy(maximumsMiB: [960, 896])
-        #expect(small.minimumMiB(vCPUs: 1) == 960)
-        #expect(small.stops(vCPUs: 1) == [960])
-        #expect(small.stops(vCPUs: 2) == [896])
-        #expect(small.clamped(512, vCPUs: 1) == 960)
-        #expect(small.clamped(2048, vCPUs: 2) == 896)
-        #expect(limited.minimumMiB(vCPUs: 1) == 1536)
-        #expect(roomy.minimumMiB(vCPUs: 8) == 1536)
+        // Graft: a bound below the runtime floor (512) is clamped to 512,
+        // so such a device still offers one position.
+        let small = MemoryPolicy(maximumsMiB: [384, 320])
+        #expect(small.minimumMiB(vCPUs: 1) == 512)
+        #expect(small.stops(vCPUs: 1) == [512])
+        #expect(small.stops(vCPUs: 2) == [512])
+        #expect(small.clamped(512, vCPUs: 1) == 512)
+        #expect(small.clamped(2048, vCPUs: 2) == 512)
+        #expect(limited.minimumMiB(vCPUs: 1) == 512)
+        #expect(roomy.minimumMiB(vCPUs: 8) == 512)
     }
 
     @Test func theBoundsComeOntoTheRuntimesStepsAndRange() {
@@ -225,7 +228,7 @@ struct MemoryPolicyTests {
         )
         #expect(policy.maximumMiB(vCPUs: 1) == 9152)
         #expect(policy.stops(vCPUs: 2).last == 9152)
-        #expect(policy.stops(vCPUs: 2).count == (9152 - 1536) / 64 + 1)
+        #expect(policy.stops(vCPUs: 2).count == (9152 - Limits.minimumMemoryMiB) / 64 + 1)
         #expect(policy.stops(vCPUs: 2).allSatisfy(MemoryPolicy.runtimeAccepts))
         #expect(policy.defaultMemoryMiB(vCPUs: 1) == 4096)
         #expect(policy.clamped(20_000, vCPUs: 1) == 9152)
@@ -868,10 +871,11 @@ struct MemoryPolicyTests {
         #expect(Guest(cores: 1, memoryMiB: 2048, capacityGiB: 8).memoryWithinBound(on: device).memoryMiB == 2048)
         // Off the steps: the nearest step, then the bound.
         #expect(Guest(cores: 2, memoryMiB: 1700, capacityGiB: 8).memoryWithinBound(on: device).memoryMiB == 1728)
-        // Below the minimum: raised to it.
-        #expect(Guest(cores: 2, memoryMiB: 100, capacityGiB: 8).memoryWithinBound(on: device).memoryMiB == 1536)
-        #expect(Guest(cores: 2, memoryMiB: 1024, capacityGiB: 8).memoryWithinBound(on: device).memoryMiB == 1536)
-        #expect(Guest(cores: 1, memoryMiB: 1472, capacityGiB: 8).memoryWithinBound(on: device).memoryMiB == 1536)
+        // Below the minimum: raised to it (Graft: 512 MiB floor).
+        #expect(Guest(cores: 2, memoryMiB: 100, capacityGiB: 8).memoryWithinBound(on: device).memoryMiB == 512)
+        // A size above the new floor stays, stepped onto the runtime's grid.
+        #expect(Guest(cores: 2, memoryMiB: 1024, capacityGiB: 8).memoryWithinBound(on: device).memoryMiB == 1024)
+        #expect(Guest(cores: 1, memoryMiB: 1472, capacityGiB: 8).memoryWithinBound(on: device).memoryMiB == 1472)
         #expect(Guest(cores: 1, memoryMiB: 1536, capacityGiB: 8).memoryWithinBound(on: device).memoryMiB == 1536)
         // A size is raised only to what the host can honour: a bound below the
         // minimum wins.
@@ -883,9 +887,13 @@ struct MemoryPolicyTests {
     /// the application loads it, on the path the application takes.
     @Test func aStoredGuestBelowTheMinimumIsRaisedWhenLoaded() {
         let device = host(roomy, processors: 4)
+        // Graft: 1024 is now above the 512 MiB floor, so it is kept; a truly
+        // sub-floor size (256) is still raised to 512.
         let stored = Guest(cores: 4, memoryMiB: 1024, capacityGiB: 8)
         let loaded = LaunchOverrides().applied(to: stored, on: device)
-        #expect(loaded.memoryMiB == 1536)
+        #expect(loaded.memoryMiB == 1024)
+        #expect(Guest(cores: 4, memoryMiB: 256, capacityGiB: 8)
+            .memoryWithinBound(on: device).memoryMiB == 512)
         #expect(loaded.cores == 4 && loaded.capacityGiB == 8)
     }
 
