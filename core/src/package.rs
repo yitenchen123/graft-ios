@@ -28,6 +28,8 @@ pub enum ApkError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZipEntry {
     pub name: String,
+    /// Compression method: 0 = stored, 8 = deflate.
+    pub method: u16,
     pub uncompressed_size: u32,
     pub local_header_offset: u32,
 }
@@ -87,6 +89,7 @@ pub fn central_directory(data: &[u8]) -> Result<Vec<ZipEntry>, ApkError> {
         let name_len = u16le(data, off + 28)? as usize;
         let extra_len = u16le(data, off + 30)? as usize;
         let comment_len = u16le(data, off + 32)? as usize;
+        let method = u16le(data, off + 10)?;
         let uncompressed_size = u32le(data, off + 24)?;
         let local_header_offset = u32le(data, off + 42)?;
         let name_start = off + 46;
@@ -95,6 +98,7 @@ pub fn central_directory(data: &[u8]) -> Result<Vec<ZipEntry>, ApkError> {
             .ok_or(ApkError::BadCentralDir)?;
         out.push(ZipEntry {
             name: String::from_utf8_lossy(name_bytes).into_owned(),
+            method,
             uncompressed_size,
             local_header_offset,
         });
@@ -217,6 +221,10 @@ pub fn inspect(data: &[u8]) -> Result<ApkInfo, ApkError> {
         }
     }
     let manifest = manifest.ok_or(ApkError::NoManifest)?;
+    if manifest.method != 0 {
+        // A compressed manifest cannot be read without inflating it.
+        return Err(ApkError::BadManifest);
+    }
     let lo = manifest.local_header_offset as usize;
     if u32le(data, lo)? != 0x0403_4b50 {
         return Err(ApkError::BadManifest);
@@ -238,6 +246,67 @@ pub fn inspect(data: &[u8]) -> Result<ApkInfo, ApkError> {
     })
 }
 
+/// Lenient inspection for real-world APKs.
+///
+/// A shipped APK stores `AndroidManifest.xml` DEFLATE-compressed, so the strict
+/// [`inspect`] cannot decode its identity. This walks the central directory
+/// (which needs no inflation) and always reports the structural inventory —
+/// manifest presence, DEX count, native libraries — while the identity fields
+/// are filled in only when the manifest body happens to be stored.
+pub fn summary(data: &[u8]) -> Result<ApkInfo, ApkError> {
+    let entries = central_directory(data)?;
+    let mut dex_count = 0usize;
+    let mut native_libs = Vec::new();
+    let mut manifest: Option<&ZipEntry> = None;
+    for e in &entries {
+        if e.name == "AndroidManifest.xml" {
+            manifest = Some(e);
+        } else if e.name.starts_with("classes") && e.name.ends_with(".dex") {
+            dex_count += 1;
+        } else if e.name.starts_with("lib/") && e.name.ends_with(".so") {
+            native_libs.push(e.name.clone());
+        }
+    }
+    let manifest = manifest.ok_or(ApkError::NoManifest)?;
+    native_libs.sort();
+
+    let mut info = ApkInfo {
+        package: String::new(),
+        version_name: String::new(),
+        version_code: -1,
+        min_sdk: -1,
+        has_manifest: true,
+        dex_count,
+        native_libs,
+    };
+
+    // Identity is best-effort: a compressed manifest leaves it empty.
+    if manifest.method == 0 {
+        if let Some(identity) = stored_manifest_identity(data, manifest) {
+            info.package = identity.0;
+            info.version_name = identity.1;
+            info.version_code = identity.2;
+            info.min_sdk = identity.3;
+        }
+    }
+    Ok(info)
+}
+
+/// Decode a stored manifest body, if it is one.
+fn stored_manifest_identity(
+    data: &[u8],
+    manifest: &ZipEntry,
+) -> Option<(String, String, i64, i64)> {
+    let lo = manifest.local_header_offset as usize;
+    if u32le(data, lo).ok()? != 0x0403_4b50 {
+        return None;
+    }
+    let name_len = u16le(data, lo + 26).ok()? as usize;
+    let extra_len = u16le(data, lo + 28).ok()? as usize;
+    let body = lo + 30 + name_len + extra_len;
+    scan_axml(data.get(body..)?).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,6 +320,11 @@ mod tests {
 
     /// Build a STORED-only ZIP with the given entry name/body pairs.
     fn make_zip(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        make_zip_method(entries, 0)
+    }
+
+    /// Build a ZIP whose entries declare `method` (bodies are written as-is).
+    fn make_zip_method(entries: &[(&str, Vec<u8>)], method: u16) -> Vec<u8> {
         let mut out = Vec::new();
         let mut central = Vec::new();
         for (name, body) in entries {
@@ -260,7 +334,7 @@ mod tests {
             put32(&mut lh, 0, 0x04034b50);
             put16(&mut lh, 4, 20);  // version needed
             put16(&mut lh, 6, 0);   // flags
-            put16(&mut lh, 8, 0);   // method = stored
+            put16(&mut lh, 8, method);
             put16(&mut lh, 26, name.len() as u16);
             put32(&mut lh, 18, body.len() as u32); // compressed size
             put32(&mut lh, 22, body.len() as u32); // uncompressed size
@@ -274,7 +348,7 @@ mod tests {
             put16(&mut ch, 4, 20);  // version made by
             put16(&mut ch, 6, 20);  // version needed
             put16(&mut ch, 8, 0);   // flags
-            put16(&mut ch, 10, 0);  // method = stored
+            put16(&mut ch, 10, method);
             put32(&mut ch, 20, body.len() as u32); // compressed size
             put32(&mut ch, 24, body.len() as u32); // uncompressed size
             put16(&mut ch, 28, name.len() as u16);
@@ -400,5 +474,53 @@ mod tests {
     fn apk_without_manifest_is_rejected() {
         let zip = make_zip(&[("classes.dex", vec![1])]);
         assert_eq!(inspect(&zip), Err(ApkError::NoManifest));
+        assert_eq!(summary(&zip), Err(ApkError::NoManifest));
+    }
+
+    #[test]
+    fn summary_reads_a_stored_manifest() {
+        let zip = make_zip(&[
+            ("AndroidManifest.xml", make_axml()),
+            ("classes.dex", vec![0x64, 0x65, 0x78]),
+            ("classes2.dex", vec![0x64, 0x65, 0x78]),
+            ("lib/arm64-v8a/libgraft.so", vec![0x7f]),
+            ("lib/armeabi-v7a/libold.so", vec![0x7f]),
+        ]);
+        let info = summary(&zip).unwrap();
+        assert_eq!(info.package, "com.graft.demo");
+        assert_eq!(info.version_code, 7);
+        assert_eq!(info.dex_count, 2);
+        assert_eq!(
+            info.native_libs,
+            vec!["lib/arm64-v8a/libgraft.so", "lib/armeabi-v7a/libold.so"]
+        );
+    }
+
+    #[test]
+    fn summary_survives_a_deflated_manifest() {
+        // A shipped APK compresses the manifest: identity stays empty, but the
+        // structural inventory is still reported from the central directory.
+        let zip = make_zip_method(
+            &[
+                ("AndroidManifest.xml", make_axml()),
+                ("classes.dex", vec![0x64, 0x65, 0x78]),
+                ("lib/arm64-v8a/libgraft.so", vec![0x7f]),
+            ],
+            8,
+        );
+        assert!(inspect(&zip).is_err(), "strict path needs a stored manifest");
+        let info = summary(&zip).unwrap();
+        assert!(info.has_manifest);
+        assert_eq!(info.package, "");
+        assert_eq!(info.version_code, -1);
+        assert_eq!(info.dex_count, 1);
+        assert_eq!(info.native_libs, vec!["lib/arm64-v8a/libgraft.so"]);
+    }
+
+    #[test]
+    fn central_directory_reports_the_method() {
+        let zip = make_zip_method(&[("classes.dex", vec![1])], 8);
+        let entries = central_directory(&zip).unwrap();
+        assert_eq!(entries[0].method, 8);
     }
 }

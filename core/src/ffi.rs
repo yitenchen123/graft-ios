@@ -241,6 +241,86 @@ pub unsafe extern "C" fn graft_validate_image_file(path: *const c_char) -> c_int
     }
 }
 
+/// Inspect an APK file and return one JSON object as a C string the caller
+/// frees with `graft_string_free`.
+///
+/// The structural inventory (manifest presence, DEX count, native libraries)
+/// always comes from the ZIP central directory, so a real APK whose manifest is
+/// DEFLATE-compressed still reports it; `package` / `version_*` / `min_sdk`
+/// are filled in only when the manifest body is stored. On failure the object
+/// carries `{"error":"..."}`.
+#[no_mangle]
+pub unsafe extern "C" fn graft_apk_inspect_file(path: *const c_char) -> *mut c_char {
+    use std::ffi::CStr;
+    let json = if path.is_null() {
+        "{\"error\":\"null path\"}".to_string()
+    } else {
+        match CStr::from_ptr(path).to_str() {
+            Ok(p) => match std::fs::read(p) {
+                Ok(bytes) => apk_summary_json(&bytes),
+                Err(e) => format!("{{\"error\":\"{}\"}}", json_escape(&e.to_string())),
+            },
+            Err(_) => "{\"error\":\"bad path\"}".to_string(),
+        }
+    };
+    CString::new(json).unwrap_or_else(|_| CString::new("{\"error\":\"encode\"}").unwrap()).into_raw()
+}
+
+fn apk_summary_json(bytes: &[u8]) -> String {
+    let entries = match crate::package::central_directory(bytes) {
+        Ok(e) => e,
+        Err(_) => return "{\"error\":\"not a zip archive\"}".to_string(),
+    };
+    let info = match crate::package::summary(bytes) {
+        Ok(i) => i,
+        Err(crate::package::ApkError::NoManifest) => {
+            return "{\"error\":\"no AndroidManifest.xml\"}".to_string()
+        }
+        Err(_) => return "{\"error\":\"unreadable archive\"}".to_string(),
+    };
+    let arm64: Vec<&String> = info
+        .native_libs
+        .iter()
+        .filter(|n| n.starts_with("lib/arm64-v8a/"))
+        .collect();
+    let list = |items: &[&String]| {
+        let body: Vec<String> = items
+            .iter()
+            .map(|s| format!("\"{}\"", json_escape(s)))
+            .collect();
+        format!("[{}]", body.join(","))
+    };
+    format!(
+        "{{\"package\":\"{}\",\"version_name\":\"{}\",\"version_code\":{},\"min_sdk\":{},\
+         \"has_manifest\":{},\"dex_count\":{},\"entry_count\":{},\"arm64_libs\":{},\"native_libs\":{}}}",
+        json_escape(&info.package),
+        json_escape(&info.version_name),
+        info.version_code,
+        info.min_sdk,
+        info.has_manifest,
+        info.dex_count,
+        entries.len(),
+        list(&arm64),
+        list(&info.native_libs.iter().collect::<Vec<_>>()),
+    )
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Real JIT self-check (Henge/Husk style): write `movz w0,#42; ret` into a
 /// freshly allocated RX page and actually call it.
 ///
@@ -552,5 +632,28 @@ mod tests {
         // Defaults.
         assert_eq!(graft_graphics_default_backend(1), 0);
         assert_eq!(graft_graphics_default_backend(2), 0);
+    }
+
+    #[test]
+    fn apk_inspect_reports_failures_as_json() {
+        let take = |p: *mut c_char| {
+            let s = unsafe { CStr::from_ptr(p).to_str().unwrap().to_string() };
+            unsafe { graft_string_free(p) };
+            s
+        };
+        assert!(take(unsafe { graft_apk_inspect_file(std::ptr::null()) }).contains("error"));
+
+        let path = std::env::temp_dir().join("graft-not-an-apk.bin");
+        std::fs::write(&path, b"definitely not a zip archive").unwrap();
+        let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        let json = take(unsafe { graft_apk_inspect_file(c.as_ptr()) });
+        assert!(json.contains("not a zip archive"), "got {json}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn json_escape_keeps_the_payload_valid() {
+        assert_eq!(json_escape("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
+        assert_eq!(json_escape("tab\there"), "tab\\there");
     }
 }
