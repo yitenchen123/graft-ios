@@ -110,8 +110,10 @@ bool ConfiguredAddressLayout::is_native_window(
 bool configure_native_address_window(
 	std::uint64_t start, std::uint64_t end) noexcept
 {
-	if (start > end || start < DARWIN_UML_NATIVE_ADDRESS_START ||
-	    end > DARWIN_UML_GUEST_ADDRESS_LIMIT)
+	/* Graft: on a device without EVA the native window is placed at a low
+	 * address below the old 48 GiB floor, so that bound is not enforced. The
+	 * window must stay inside the guest address space and be well ordered. */
+	if (start > end || end > DARWIN_UML_GUEST_ADDRESS_LIMIT)
 		return false;
 	publish_window(start, end);
 	return true;

@@ -8,7 +8,9 @@
 namespace uml::runtime {
 
 struct NativeKernelLayout final {
-	std::uintptr_t load_bias{};
+	/* Graft: signed because a device without EVA places the window below
+	 * the kernel's 48 GiB link address, giving a negative bias. */
+	std::int64_t load_bias{};
 	std::uintptr_t window_start{};
 	std::uintptr_t window_end{};
 	bool valid{};
@@ -80,7 +82,8 @@ public:
 			return {};
 		const auto start = AddressCeiling - auxiliary - rounded;
 		return {
-			.load_bias = static_cast<std::uintptr_t>(start - link_address),
+			.load_bias = static_cast<std::int64_t>(start) -
+				static_cast<std::int64_t>(link_address),
 			.window_start = static_cast<std::uintptr_t>(start),
 			.window_end = static_cast<std::uintptr_t>(AddressCeiling),
 			.valid = true,
@@ -98,7 +101,8 @@ public:
 		if (length > AddressCeiling - start)
 			return {};
 		return {
-			.load_bias = static_cast<std::uintptr_t>(start - link_address),
+			.load_bias = static_cast<std::int64_t>(start) -
+				static_cast<std::int64_t>(link_address),
 			.window_start = static_cast<std::uintptr_t>(start),
 			.window_end = static_cast<std::uintptr_t>(start + length),
 			.valid = true,

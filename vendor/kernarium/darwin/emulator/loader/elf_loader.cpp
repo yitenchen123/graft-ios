@@ -101,6 +101,19 @@ private:
 	return true;
 }
 
+/* Graft: R_AARCH64_RELATIVE adds a signed bias to a link-time address. Both
+ * values fit easily in int64_t (tens of GiB), so the sum is exact and only its
+ * sign needs checking; a negative bias is what relocates the kernel down. */
+[[nodiscard]] bool checked_add_signed_bias(int64_t bias, int64_t addend,
+	uintptr_t &result) noexcept
+{
+	const int64_t sum = bias + addend;
+	if (sum < 0)
+		return false;
+	result = static_cast<uintptr_t>(sum);
+	return true;
+}
+
 [[nodiscard]] uintptr_t align_down(uintptr_t value,
 	uintptr_t alignment) noexcept
 {
@@ -278,13 +291,24 @@ private:
 	return address;
 }
 
-[[nodiscard]] bool runtime_address(uintptr_t bias, uint64_t value,
+/* Graft: the ET_DYN kernel is linked at 48 GiB but, on a device without the
+ * extended-virtual-addressing entitlement, its window is reserved at a low
+ * address the process can actually map. The load bias is then negative: the
+ * runtime address is the ELF value minus the bias magnitude. Keep the addend
+ * as uint64_t (an ELF vaddr) and branch on the sign so no wraparound occurs. */
+[[nodiscard]] bool runtime_address(int64_t bias, uint64_t value,
 	uintptr_t &address) noexcept
 {
-	return checked_add(bias, value, address);
+	if (bias >= 0)
+		return checked_add(static_cast<uintptr_t>(bias), value, address);
+	const auto magnitude = static_cast<uint64_t>(-(bias + 1)) + 1U;
+	if (magnitude > value)
+		return false;
+	address = static_cast<uintptr_t>(value - magnitude);
+	return true;
 }
 
-[[nodiscard]] int load_dynamic_info(uintptr_t bias,
+[[nodiscard]] int load_dynamic_info(int64_t bias,
 	const uml_elf64_dyn *dynamic, size_t dynamic_count,
 	const std::vector<LoadedSegment> &segments, DynamicInfo &info)
 {
@@ -421,7 +445,7 @@ private:
 	return 0;
 }
 
-[[nodiscard]] int apply_relocations(uintptr_t bias,
+[[nodiscard]] int apply_relocations(int64_t bias,
 	const DynamicInfo &info, const uml_elf64_rela *relocations, size_t count,
 	const std::vector<LoadedSegment> &segments)
 {
@@ -441,7 +465,7 @@ private:
 		uintptr_t value;
 
 		if (type == UML_R_AARCH64_RELATIVE) {
-			if (!checked_add_signed(bias, rela.addend, value)) {
+			if (!checked_add_signed_bias(bias, rela.addend, value)) {
 				fprintf(stderr, "UML ELF: relative relocation overflows\n");
 				return -1;
 			}
@@ -495,7 +519,7 @@ private:
 }
 
 [[nodiscard]] int reject_signed_text_relocations(
-	uintptr_t bias, const uml_elf64_rela *relocations, size_t count,
+	int64_t bias, const uml_elf64_rela *relocations, size_t count,
 	uintptr_t minimum, size_t page_size,
 	const std::vector<unsigned char> &page_protections)
 {
@@ -516,7 +540,7 @@ private:
 }
 
 [[nodiscard]] int run_elf(const void *image, size_t image_size,
-	uintptr_t load_bias, uintptr_t window_start, uintptr_t window_end,
+	int64_t load_bias, uintptr_t window_start, uintptr_t window_end,
 	int argc, char **argv, char **envp)
 {
 	if (image == nullptr || image_size < sizeof(uml_elf64_ehdr) ||
@@ -544,7 +568,8 @@ private:
 	const auto *programs = reinterpret_cast<const uml_elf64_phdr *>(
 		bytes + header->phoff);
 	const size_t page_size = static_cast<size_t>(getpagesize());
-	if ((load_bias & (page_size - 1U)) != 0U) {
+	if ((static_cast<std::uintptr_t>(load_bias) &
+		    static_cast<std::uintptr_t>(page_size - 1U)) != 0U) {
 		fprintf(stderr, "UML ELF: load bias is not host-page aligned\n");
 		return 126;
 	}
@@ -808,7 +833,7 @@ private:
 } // namespace
 
 extern "C" int uml_elf_run(const void *image, size_t image_size,
-	uintptr_t load_bias, uintptr_t window_start, uintptr_t window_end,
+	int64_t load_bias, uintptr_t window_start, uintptr_t window_end,
 	int argc, char **argv, char **envp)
 {
 	try {

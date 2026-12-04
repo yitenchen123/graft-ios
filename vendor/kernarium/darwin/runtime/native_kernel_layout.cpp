@@ -25,8 +25,13 @@ struct ProcessWindow final {
 [[nodiscard]] NativeKernelLayout reserved_layout(std::uintptr_t base,
 	std::size_t length) noexcept
 {
+	/* Graft: the window may be placed below the kernel's link address on a
+	 * device without the extended-virtual-addressing entitlement. The bias
+	 * is then negative, so it is held as a signed value and applied with
+	 * signed arithmetic by the loader. */
 	return {
-		.load_bias = base - DARWIN_UML_NATIVE_LINK_ADDRESS,
+		.load_bias = static_cast<std::int64_t>(base) -
+			static_cast<std::int64_t>(DARWIN_UML_NATIVE_LINK_ADDRESS),
 		.window_start = base,
 		.window_end = base + length,
 		.valid = true,
@@ -186,8 +191,11 @@ NativeKernelLayout reserve_native_kernel_window(
 	if (reserved == MAP_FAILED)
 		return {};
 	const auto base = reinterpret_cast<std::uintptr_t>(reserved);
-	if ((base & (DARWIN_UML_GUEST_PAGE_SIZE - 1U)) != 0U ||
-	    base < DARWIN_UML_NATIVE_LINK_ADDRESS) {
+	/* Graft: accept a window below the kernel's 48 GiB link address. Without
+	 * EVA an app has only a few GiB of usable virtual range, so the anywhere
+	 * placement lands low and the loader relocates the ET_DYN kernel down
+	 * with a negative load bias. Only page alignment is required here. */
+	if ((base & (DARWIN_UML_GUEST_PAGE_SIZE - 1U)) != 0U) {
 		munmap(reserved, reservation);
 		return {};
 	}

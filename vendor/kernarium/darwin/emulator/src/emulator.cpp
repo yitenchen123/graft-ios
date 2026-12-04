@@ -364,7 +364,8 @@ std::atomic<std::uintptr_t> test_native_kernel_window_start{
 	    product.placement == ::uml::runtime::WindowPlacement::exact) {
 		auto &geometry = product.geometry;
 		const auto length = geometry.window_end - geometry.window_start;
-		geometry.load_bias += start - geometry.window_start;
+		geometry.load_bias += static_cast<std::int64_t>(
+			start - geometry.window_start);
 		geometry.window_start = start;
 		geometry.window_end = start + length;
 		const auto layout = ::uml::runtime::reserve_process_native_window(
