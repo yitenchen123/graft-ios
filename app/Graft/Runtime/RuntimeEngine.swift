@@ -30,14 +30,18 @@ final class RuntimeEngine: ObservableObject {
         guard !prepared else { return }
         prepared = true
         jit.probe()
-        aot.loadManifest()
+        let aotStatus = aot.loadManifest()
         gpuClass = GraphicsResolver.detectDeviceClass()
         deviceModel = GraphicsResolver.hardwareModel()
         coreVersion = GraftFFI.version()
         refreshGraphicsChain()
         appendLog("Graft core v\(coreVersion) · \(deviceModel)")
         appendLog(jit.detail)
-        appendLog("AOT 单元 \(aot.translatedCount) 个，共 \(aot.totalBlocks) 块")
+        if aotStatus.present {
+            appendLog("AOT 单元 \(aotStatus.translated) 个，共 \(aotStatus.blocks) 块")
+        } else {
+            appendLog("未内置 aot-manifest：以解释器/块引擎运行，AOT 数字为 0")
+        }
         appendLog("图形后端：\(graphicsChain)")
     }
 

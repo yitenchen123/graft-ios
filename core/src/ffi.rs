@@ -285,7 +285,7 @@ pub unsafe extern "C" fn graft_jit_coverage(
     let mut words = Vec::with_capacity(max.min(4096));
     for i in 0..max.min(4096) {
         let addr = entry.wrapping_add(4 * i as u64);
-        match vm.mem.read_u32(addr) {
+        match vm.mem.fetch_u32(addr) {
             Ok(w) => words.push(w),
             Err(_) => break,
         }

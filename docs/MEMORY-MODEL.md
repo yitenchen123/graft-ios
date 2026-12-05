@@ -38,6 +38,17 @@
   的 AOT 单元，解释器兜底保证正确性。
 - 多核 SMP 尚未实现（见 [ROADMAP.md](../ROADMAP.md) M6）。
 
+## 运行时页存储（M4）
+
+`core/src/mem.rs` 的 `Memory` 是解释器实际使用的地址空间：
+
+- 4 KB 稀疏页，按 guest 虚拟地址索引；与宿主 16 KB 页的错位留给后续映射层。
+- 每页带 `Prot`（READ / WRITE / EXEC），`fetch_u32` 要求 EXEC，数据页不能当代码执行。
+- ELF 段先以 RW 映射、应用 loader 侧修正后再 `protect` 到最终 `p_flags`。
+- `brk` 在映像之后预留 1 MiB 并按页增长；`mmap` 当前只支持匿名私有映射，文件后端明确返回 `ENODEV`，不会拿零页冒充文件内容。
+
+这是“用户态重建 ABI”的一部分，不依赖 EVA / IML，也不启动 Linux 内核。
+
 ## 验证方式
 
 `app/Graft/Graft.entitlements` 里不应出现 `com.apple.developer.kernel.extended-virtual-addressing`

@@ -87,7 +87,7 @@ Android 代码按 bionic 编译，绝不能静默回落到 Darwin 同名导出�
 - **Binder**（`abi/binder.rs`）：用户态虚拟 Binder，替代内核驱动，打通 servicemanager/zygote/surfaceflinger。
 - **Properties**（`guest.rs`）：直接构造 bionic 的 `prop_area`/`prop_bt` Trie 树并只读映射。
 - **Futex**（`abi/futex.rs`）： userspace futex 字表 + 优先级继承，映射到 Darwin pthread condvar。
-- **VMA + 软件 TLB**（`mem.rs`）：48-bit 客体地址空间，消化 4 KB 客体页与 16 KB 宿主页错位。
+- **页级 GuestMemory + VMA/软件 TLB**（`mem.rs`）：运行时已是 4 KB 稀疏页 + per-page `Prot`（RW/RX/NX 真实生效）；48-bit VMA 与 16 KB host 页错位的软件 TLB 模型保留给后续映射层。
 
 ## 4. 图形与输入（App 层）
 
@@ -116,11 +116,12 @@ Graft 是自研实现，仓库内不含第三方运行时源码。下表只用�
 - **执行链路已通**：AArch64 解释器 (`interp.rs`) + ELF 加载器 (`loader.rs`) 能跑真实静态 ELF 并经 `graft_run_elf()` 返回 stdout，验收固件 `hello.elf` 输出 `hello\n`。
 - **块解释器已通**（`blocks.rs`）：guest 代码预解码成基本块 + 256 槽 L1 缓存，纯数据、零可执行内存，免 JIT 设备可用；`graft_run_elf_block()` 回传命中统计。与单步解释器共用 `exec_one` 内核，语义零漂移。
 - **方向修正**：iOS 是 ARM64，客体代码与宿主同指令集，不需要逐指令二进制翻译。原"binaryen DBT"方案已废弃；解释器/块解释器是正确性地基，AOT 仅作为性能叠加（构建期把代码编入签名 `__TEXT`）。
-- 解释器当前覆盖 M1/M2 指令子集（含 ADD/SUB 寄存器），浮点/SIMD/原子/更多 syscall 待后续补齐。
+- 解释器当前覆盖 M1/M2 整数指令子集（含 ADD/SUB 寄存器），浮点/SIMD/原子待后续补齐。
+- 内存 ABI 已从“平面 region”升级为 4 KB 稀疏页存储：per-page `Prot`、真实栈帧、按需增长的 brk 堆，以及 mmap/munmap/mprotect/readv/writev/lseek。文件后端 mmap 仍明确返回 `ENODEV`。
 - **JIT 地基已接入**（`jit.rs`）：ARM64 同构直通 + Henge 式 `movz w0,#42` 自检（aarch64 host 上 RW→RX split 后真实调用，返回 42 才算可用）。三设备授权路径建模完成（越狱 / 调试器 bless / iOS 27 自配对），Swift `JITManager` 以自检为准。但仍只是地基：完整 DBT（访存 inline TLB、块链、PAC 降级、系统寄存器改写）未做，JIT 目前只覆盖纯计算直通块，ctrl-flow/访存/SVC 仍回退解释器。stock iOS 未授权时不会走执行路径。
-- 动态段已解析（DT_NEEDED/DT_STRTAB/DT_RELA），但**重定位实际应用**与符号绑定待 M2。
+- 动态段已解析（DT_NEEDED/DT_STRTAB/DT_SYMTAB/DT_RELA/DT_JMPREL）；`R_AARCH64_RELATIVE` / `ABS64` / `GLOB_DAT` / `JUMP_SLOT` 已在段 seal 前实际写入。未定义符号通过 `SymbolResolver` 注入，默认 `NoSymbols` fail-closed；bionic→Darwin 符号表尚未接入。
 - 客体 rootfs（system.erofs）**随 IPA 内置**：`GuestBoot` 优先从 `Bundle.main` 读取，Documents 仅作可选替换。CI 默认内置 `tools/image/make_placeholder.py` 生成的合法占位 EROFS（16 KB，过全部校验）——安装即 ready、零额外下载。真实 LineageOS 24（Android 17）镜像由 `tools/image/build-rootfs.sh` 自建，覆盖 `app/Graft/Resources/system.erofs` 或经 CI 的 `image_artifact` / `image_url` 注入即可，零代码改动。GB 级镜像在侧载下可行已由同类项目验证。
-- Binder/futex 目前是数据结构与分派框架，具体 syscall 实现待补。
+- Binder/futex 目前是数据结构与分派框架；clone/futex/ioctl/epoll/signal 的具体 syscall 实现待补。
 - 未做 DEX 验证与 binary XML 解码。
 
 详见 [ROADMAP.md](ROADMAP.md)。

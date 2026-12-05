@@ -22,6 +22,7 @@
 //! ```
 
 use crate::interp::{decode, Insn, InterpError, Vm};
+use crate::mem::{align_up, Prot, GUEST_PAGE};
 
 /// A decoded basic block: a run of non-control-flow instructions ending at a
 /// terminator (branch / ret / svc). Pure data, never executable.
@@ -151,7 +152,7 @@ impl BlockEngine {
         let mut cur = pc;
         let mut syscall_boundary = false;
         for _ in 0..self.max_block {
-            let word = self.vm.mem.read_u32(cur)?;
+            let word = self.vm.mem.fetch_u32(cur)?;
             let decoded = decode(word)?;
             let stops = matches!(
                 decoded,
@@ -182,9 +183,19 @@ impl BlockEngine {
         for w in words {
             bytes.extend_from_slice(&w.to_le_bytes());
         }
+        let code_end = base
+            .checked_add(bytes.len() as u64)
+            .ok_or(InterpError::Unsupported("raw block overflow"))?;
+        let stack_base = align_up(code_end, GUEST_PAGE);
         self.vm.mem.map(base, bytes)?;
+        // Give the raw fixture a real RW stack page. Otherwise a block that
+        // touches SP fails because the address was never mapped, which is a
+        // different bug from the one the test is meant to catch.
+        self.vm
+            .mem
+            .map_zeroed(stack_base, GUEST_PAGE, Prot::RW)?;
         self.vm.cpu.pc = base;
-        self.vm.cpu.sp = base + 0x1000;
+        self.vm.cpu.sp = stack_base + GUEST_PAGE;
         self.run(max_steps)
     }
 

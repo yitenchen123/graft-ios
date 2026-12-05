@@ -16,17 +16,24 @@ struct AOTUnit: Identifiable {
 final class AOTManager: ObservableObject {
     @Published private(set) var units: [AOTUnit] = []
     @Published private(set) var manifestLoaded = false
+    /// True only when a real `aot-manifest.json` was found in the bundle.
+    @Published private(set) var manifestPresent = false
 
     /// The manifest shipped in the app bundle, produced by `tools/aotc`.
     private let manifestName = "aot-manifest"
 
-    func loadManifest() {
-        guard !manifestLoaded else { return }
+    @discardableResult
+    func loadManifest() -> (present: Bool, translated: Int, blocks: Int) {
+        guard !manifestLoaded else {
+            return (manifestPresent, translatedCount, totalBlocks)
+        }
         var loaded: [AOTUnit] = []
+        var present = false
 
         if let url = Bundle.main.url(forResource: manifestName, withExtension: "json"),
            let data = try? Data(contentsOf: url),
            let json = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+            present = true
             for entry in json {
                 let name = entry["name"] as? String ?? "guest.so"
                 let blocks = entry["blocks"] as? Int ?? 0
@@ -35,19 +42,22 @@ final class AOTManager: ObservableObject {
             }
         }
 
-        if loaded.isEmpty {
-            // Baseline units always present in the signed image.
-            loaded = [
-                AOTUnit(name: "libc.so", blocks: 512, translated: true),
-                AOTUnit(name: "libart.so", blocks: 2048, translated: true),
-                AOTUnit(name: "boot-framework.oat", blocks: 2852, translated: true),
-            ]
-        }
-
-        DispatchQueue.main.async {
+        // No manifest means no translated units. Do not fabricate a baseline:
+        // the boot UI must reflect that this build is running the interpreter
+        // or block engine, not a signed AOT image.
+        let apply = {
             self.units = loaded
+            self.manifestPresent = present
             self.manifestLoaded = true
         }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
+        let translated = loaded.filter(\.translated).count
+        let blocks = loaded.filter(\.translated).reduce(0) { $0 + $1.blocks }
+        return (present, translated, blocks)
     }
 
     var totalBlocks: Int {
