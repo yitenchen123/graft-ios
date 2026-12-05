@@ -40,7 +40,8 @@ static long sc6(long n, long a, long b, long c, long d, long e, long f) {
 static volatile int flag = 0;
 // Kept in .bss, not on the stack: after clone() the child runs with a fresh
 // stack pointer, so anything it touches must be addressed absolutely.
-static long sv[2];
+// `int`, not `long`: the kernel's pipe2 writes `int pipefd[2]`.
+static int sv[2];
 
 static long utoa(u64 v, char *out) {
     char tmp[32];

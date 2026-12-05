@@ -252,16 +252,9 @@ impl Vm {
             return false;
         };
         let next = self.threads.remove(idx);
-        let (n_tid, n_pc, n_sp) = (next.tid, next.cpu.pc, next.cpu.sp);
         let prev_cpu = std::mem::replace(&mut self.cpu, next.cpu);
         let prev_tid = self.current_tid;
         let prev_state = self.current_state;
-        if std::env::var("GRAFT_TRACE").is_ok() {
-            eprintln!(
-                "  switch: out tid={} pc={:#x} sp={:#x} state={:?} | in tid={} pc={:#x} sp={:#x}",
-                prev_tid, prev_cpu.pc, prev_cpu.sp, prev_state, n_tid, n_pc, n_sp
-            );
-        }
         self.current_tid = next.tid;
         self.current_state = next.state;
         self.tls = self.cpu.tls;
@@ -632,7 +625,18 @@ impl Vm {
                 if imm != 0 {
                     return Err(InterpError::Unsupported("svc with imm != 0"));
                 }
+                // Advance past the `svc` *before* dispatching. A syscall may
+                // terminate this thread and promote another one, and the
+                // trailing pc write must never land on the newly scheduled CPU.
+                self.cpu.pc = pc.wrapping_add(4);
                 self.syscall()?;
+                if self.restart_syscall {
+                    // A blocking syscall asked to be retried once this thread is
+                    // rescheduled: re-execute the `svc` instead of advancing.
+                    self.restart_syscall = false;
+                    self.cpu.pc = pc;
+                }
+                return Ok(());
             }
             Insn::Nop => {}
             Insn::Ret(rn) => {
@@ -949,7 +953,7 @@ impl Vm {
                     next = (pc as i64 + imm) as u64;
                 }
             }
-            Insn::LoadStore { store, size, imm12, rn, rt } => {
+            Insn::LoadStore { store, signed, size, imm12, rn, rt } => {
                 let scale = match size {
                     0 => 1,
                     1 => 2,
@@ -968,13 +972,18 @@ impl Vm {
                     let mut buf = [0u8; 8];
                     buf[..scale as usize].copy_from_slice(&bytes);
                     let val = u64::from_le_bytes(buf);
-                    write_reg(&mut self.cpu, rt as u8, val, scale == 8);
+                    // `signed` covers LDRSB/LDRSH/LDRSW: the loaded value is
+                    // sign-extended to the full 64-bit register.
+                    let val = if signed && scale < 8 {
+                        sign_extend(val & ((1u64 << (scale * 8)) - 1), scale * 8) as u64
+                    } else {
+                        val
+                    };
+                    write_reg(&mut self.cpu, rt as u8, val, scale == 8 || signed);
                 }
             }
         }
         if self.restart_syscall {
-            // A blocking syscall asked to be retried once this thread is
-            // rescheduled: re-execute the `svc` instead of advancing.
             self.restart_syscall = false;
             self.cpu.pc = pc;
         } else {
@@ -1033,10 +1042,7 @@ impl Vm {
         let a4 = self.cpu.x[4];
         let a5 = self.cpu.x[5];
         if std::env::var("GRAFT_TRACE").is_ok() {
-            eprintln!(
-                "[tid {} pc {:#x}] sys {} a0={:#x} a1={:#x} a2={:#x} a3={:#x}",
-                self.current_tid, self.cpu.pc, nr, a0, a1, a2, a3
-            );
+            eprintln!("[tid {} pc {:#x}] sys {} a0={:#x} a1={:#x} a2={:#x}", self.current_tid, self.cpu.pc, nr, a0, a1, a2);
         }
         match nr {
             SYS_WRITE => {
@@ -1095,8 +1101,9 @@ impl Vm {
                 if r < 0 {
                     self.cpu.x[0] = r as u64;
                 } else {
-                    self.mem.write(a0, &r.to_le_bytes())?;
-                    self.mem.write(a0 + 4, &w.to_le_bytes())?;
+                    // The kernel ABI is `int pipefd[2]`: two 32-bit descriptors.
+                    self.mem.write(a0, &(r as i32).to_le_bytes())?;
+                    self.mem.write(a0 + 4, &(w as i32).to_le_bytes())?;
                     self.cpu.x[0] = 0;
                 }
             }
@@ -1106,8 +1113,8 @@ impl Vm {
                 if x < 0 {
                     self.cpu.x[0] = x as u64;
                 } else {
-                    self.mem.write(a3, &x.to_le_bytes())?;
-                    self.mem.write(a3 + 4, &y.to_le_bytes())?;
+                    self.mem.write(a3, &(x as i32).to_le_bytes())?;
+                    self.mem.write(a3 + 4, &(y as i32).to_le_bytes())?;
                     self.cpu.x[0] = 0;
                 }
             }
@@ -1267,10 +1274,11 @@ impl Vm {
                     self.cpu.x[0] = EAGAIN as u64;
                 } else {
                     let mut child = self.cpu.clone();
-                    // The child resumes *after* the `svc`, exactly like the
-                    // parent does; cloning `self.cpu` mid-syscall would
-                    // otherwise leave it re-executing `clone` forever.
-                    child.pc = self.cpu.pc.wrapping_add(4);
+                    // `self.cpu.pc` already points past the `svc` (exec_one
+                    // advances before dispatch), so the child resumes exactly
+                    // where the parent does — re-executing `clone` would make
+                    // it clone itself forever.
+                    child.pc = self.cpu.pc;
                     if a1 != 0 {
                         child.sp = a1;
                     }
