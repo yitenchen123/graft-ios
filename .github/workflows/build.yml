@@ -161,12 +161,12 @@ jobs:
           fi
           test -f Graft/Resources/system.erofs
           MAGIC=$(od -An -tx4 -j 1024 -N4 Graft/Resources/system.erofs | tr -d ' \n')
-          echo "staged image magic=0x$MAGIC (expect e05f2447)"
-          test "$MAGIC" = "e05f2447"
+          echo "staged image magic=0x$MAGIC (expect e0f5e1e2)"
+          test "$MAGIC" = "e0f5e1e2"
           ls -lh Graft/Resources/system.erofs
           SIZE=$(stat -f%z Graft/Resources/system.erofs)
           if [ "$SIZE" -lt 4194304 ]; then
-            echo "::warning::guest image is ${SIZE} bytes — this is the CI placeholder, not a real Android 17 userland. The app will report this honestly at boot."
+            echo "::warning::guest image is ${SIZE} bytes — a minimal EROFS (e.g. the bundled /system/bin/hello probe), not a full Android 17 userland. The app executes what is present and reports the missing service layer honestly at boot."
           else
             echo "real Android 17 image staged (${SIZE} bytes)"
           fi

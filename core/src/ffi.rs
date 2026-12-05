@@ -194,10 +194,10 @@ pub unsafe extern "C" fn graft_validate_image(image: *const u8, len: usize, size
     }
     let bytes = std::slice::from_raw_parts(image, len);
     let start = crate::image::EROFS_SUPER_OFFSET;
-    if bytes.len() < start + 12 {
+    if bytes.len() < start + 13 {
         return 0;
     }
-    match crate::image::validate(&bytes[start..start + 12], size) {
+    match crate::image::validate(&bytes[start..start + 13], size) {
         Ok(_) => 1,
         Err(_) => 0,
     }
@@ -232,13 +232,186 @@ pub unsafe extern "C" fn graft_validate_image_file(path: *const c_char) -> c_int
     let Ok(p) = CStr::from_ptr(path).to_str() else { return -1 };
     let Ok(bytes) = std::fs::read(p) else { return -1 };
     let start = crate::image::EROFS_SUPER_OFFSET;
-    if bytes.len() < start + 12 {
+    if bytes.len() < start + 13 {
         return 0;
     }
-    match crate::image::validate(&bytes[start..start + 12], bytes.len() as u64) {
+    match crate::image::validate(&bytes[start..start + 13], bytes.len() as u64) {
         Ok(_) => 1,
         Err(_) => 0,
     }
+}
+
+// --- Guest image access FFI ------------------------------------------------
+
+/// Escape a Rust string for embedding in a JSON string literal. Control
+/// characters (including NUL) become `\uXXXX` so the result is always a valid
+/// C string and valid JSON.
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn image_error_label(e: &crate::image::ImageError) -> String {
+    use crate::image::ImageError as E;
+    match e {
+        E::TooShort => "镜像太短".into(),
+        E::BadMagic => "EROFS 魔数不符".into(),
+        E::BadBlockSize => "块大小非法".into(),
+        E::TooSmall(n) => format!("镜像太小 ({n} 字节)"),
+        E::OutOfBounds(f) => format!("字段越界: {f}"),
+        E::BadInode(n) => format!("坏 inode: {n}"),
+        E::NotFound => "路径不存在".into(),
+        E::NotDirectory => "不是目录".into(),
+        E::UnsupportedLayout(l) => format!("不支持的数据布局 {l}（压缩/分块）"),
+    }
+}
+
+/// Probe an EROFS image file and report its real contents as JSON.
+///
+/// Returns `*mut c_char` (caller frees with `graft_string_free`). The JSON is
+/// `{ok, size, block_size, root_nid, inodes, entries, has_init, init_size,
+/// has_hello, hello_size}` or `{ok:false, error}`.
+#[no_mangle]
+pub unsafe extern "C" fn graft_image_probe_file(path: *const c_char) -> *mut c_char {
+    use std::ffi::CStr;
+    let report = (|| -> Result<String, String> {
+        if path.is_null() {
+            return Err("null path".into());
+        }
+        let p = CStr::from_ptr(path).to_str().map_err(|_| "路径不是 UTF-8".to_string())?;
+        let data = std::fs::read(p).map_err(|e| format!("读取镜像失败: {e}"))?;
+        let fs = crate::image::Erofs::open(&data).map_err(|e| image_error_label(&e))?;
+        let root = fs.inode(fs.root_nid()).map_err(|e| image_error_label(&e))?;
+        let entries = fs.read_dir(&root).map_err(|e| image_error_label(&e))?;
+        let list = entries
+            .iter()
+            .map(|e| {
+                format!(
+                    "{{\"name\":\"{}\",\"nid\":{},\"type\":{}}}",
+                    json_escape(&e.name),
+                    e.nid,
+                    e.file_type
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let init = fs.lookup("/system/bin/init").ok();
+        let hello = fs.lookup("/system/bin/hello").ok();
+        Ok(format!(
+            "{{\"ok\":true,\"size\":{},\"block_size\":{},\"root_nid\":{},\"inodes\":{},\"entries\":[{}],\"has_init\":{},\"init_size\":{},\"has_hello\":{},\"hello_size\":{}}}",
+            data.len(),
+            fs.block_size(),
+            fs.root_nid(),
+            fs.inode_count(),
+            list,
+            init.is_some(),
+            init.map(|i| i.size).unwrap_or(0),
+            hello.is_some(),
+            hello.map(|i| i.size).unwrap_or(0),
+        ))
+    })()
+    .unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e)));
+    CString::new(report)
+        .unwrap_or_else(|_| CString::new("{\"ok\":false}").unwrap())
+        .into_raw()
+}
+
+/// Guest programs tried in order when booting from an image. A real Android
+/// image starts `init`; the bundled minimal image carries `hello` so the
+/// extract → load → execute chain is exercised on device today.
+const GUEST_PROGRAMS: [&str; 3] = ["/system/bin/init", "/system/bin/hello", "/system/bin/sh"];
+
+/// Boot the guest userland from an EROFS image: read a program out of the
+/// image, load it with the ELF loader and execute it on the interpreter.
+///
+/// Returns a JSON report `{ok, program, entry, steps, exit, output}` (or
+/// `{ok:false, program, error}`). `exit_code`/`err_code` receive the guest exit
+/// status and a negative error code (`-1` bad arg, `-2` read, `-3` open,
+/// `-4` no program, `-5` ELF load, `-6` run). This is the real "image →
+/// userland process" step; Android service orchestration (zygote/ART) is a
+/// separate layer on top.
+#[no_mangle]
+pub unsafe extern "C" fn graft_boot_guest(
+    image_path: *const c_char,
+    max_steps: u64,
+    exit_code: *mut c_int,
+    err_code: *mut c_int,
+) -> *mut c_char {
+    use std::ffi::CStr;
+    let mut program = String::new();
+    let mut entry = 0u64;
+    let result = (|| -> Result<crate::interp::Vm, (c_int, String)> {
+        if image_path.is_null() {
+            return Err((-1, "null path".into()));
+        }
+        let p = CStr::from_ptr(image_path)
+            .to_str()
+            .map_err(|_| (-1, "路径不是 UTF-8".to_string()))?;
+        let data = std::fs::read(p).map_err(|e| (-2, format!("读取镜像失败: {e}")))?;
+        let fs = crate::image::Erofs::open(&data).map_err(|e| (-3, image_error_label(&e)))?;
+        let chosen = GUEST_PROGRAMS
+            .iter()
+            .find(|path| fs.exists(path))
+            .ok_or_else(|| (-4, "镜像内未找到 /system/bin/{init,hello,sh}".to_string()))?;
+        program = (*chosen).to_string();
+        let elf = fs
+            .read_path(chosen)
+            .map_err(|e| (-4, image_error_label(&e)))?;
+        let mut vm = loader::load(&elf).map_err(|e| (-5, format!("ELF 装载失败: {e:?}")))?;
+        entry = vm.cpu.pc;
+        vm.run(max_steps).map_err(|e| (-6, format!("执行失败: {e:?}")))?;
+        Ok(vm)
+    })();
+
+    let json = match result {
+        Ok(vm) => {
+            if !exit_code.is_null() {
+                *exit_code = vm.exited.unwrap_or(0);
+            }
+            if !err_code.is_null() {
+                *err_code = 0;
+            }
+            let mut out = String::from_utf8_lossy(&vm.output).to_string();
+            if out.len() > 4096 {
+                out.truncate(4096);
+            }
+            format!(
+                "{{\"ok\":true,\"program\":\"{}\",\"entry\":{},\"steps\":{},\"exit\":{},\"output\":\"{}\"}}",
+                json_escape(&program),
+                entry,
+                vm.steps,
+                vm.exited.unwrap_or(0),
+                json_escape(&out)
+            )
+        }
+        Err((code, msg)) => {
+            if !exit_code.is_null() {
+                *exit_code = -1;
+            }
+            if !err_code.is_null() {
+                *err_code = code;
+            }
+            format!(
+                "{{\"ok\":false,\"program\":\"{}\",\"error\":\"{}\"}}",
+                json_escape(&program),
+                json_escape(&msg)
+            )
+        }
+    };
+    CString::new(json)
+        .unwrap_or_else(|_| CString::new("{\"ok\":false}").unwrap())
+        .into_raw()
 }
 
 /// Real JIT self-check (Henge/Husk style): write `movz w0,#42; ret` into a
@@ -480,13 +653,43 @@ mod tests {
 
     #[test]
     fn validates_image_through_ffi() {
-        // Whole-image buffer with a classic superblock at offset 1024.
-        let mut buf = vec![0u8; 1024 + 12];
-        let sb = crate::image::EROFS_MAGIC.to_le_bytes();
-        buf[1024..1028].copy_from_slice(&sb);
+        // Whole-image buffer with a superblock at offset 1024: real magic plus
+        // a valid 4096-byte block-size field.
+        let mut buf = vec![0u8; 1024 + 16];
+        buf[1024..1028].copy_from_slice(&crate::image::EROFS_MAGIC.to_le_bytes());
+        buf[1024 + 12] = 12; // blkszbits
         assert_eq!(unsafe { graft_validate_image(buf.as_ptr(), buf.len(), 8 * 1024 * 1024) }, 1);
         let short = [0u8; 4];
         assert_eq!(unsafe { graft_validate_image(short.as_ptr(), 4, 8 * 1024 * 1024) }, 0);
+        // A wrong magic under the real block-size field is rejected.
+        buf[1024..1028].copy_from_slice(&0xE05F_2447u32.to_le_bytes());
+        assert_eq!(unsafe { graft_validate_image(buf.as_ptr(), buf.len(), 8 * 1024 * 1024) }, 0);
+    }
+
+    #[test]
+    fn probes_and_boots_the_real_fixture_image() {
+        let path = CString::new("tests/fixtures/system-test.erofs").unwrap();
+        let probe = unsafe { graft_image_probe_file(path.as_ptr()) };
+        let probe_json = unsafe { CStr::from_ptr(probe).to_str().unwrap().to_string() };
+        unsafe { graft_string_free(probe) };
+        assert!(probe_json.contains("\"ok\":true"), "{probe_json}");
+        assert!(probe_json.contains("\"block_size\":4096"), "{probe_json}");
+        assert!(probe_json.contains("\"has_hello\":true"), "{probe_json}");
+        assert!(probe_json.contains("\"name\":\"system\""), "{probe_json}");
+
+        let mut exit_code: c_int = -99;
+        let mut err_code: c_int = -99;
+        let out = unsafe {
+            graft_boot_guest(path.as_ptr(), 1000, &mut exit_code, &mut err_code)
+        };
+        let json = unsafe { CStr::from_ptr(out).to_str().unwrap().to_string() };
+        unsafe { graft_string_free(out) };
+        assert_eq!(err_code, 0, "{json}");
+        assert_eq!(exit_code, 0, "{json}");
+        assert!(json.contains("\"ok\":true"), "{json}");
+        assert!(json.contains("/system/bin/hello"), "{json}");
+        assert!(json.contains("hello\\n"), "guest output missing: {json}");
+        assert!(json.contains("\"steps\":"), "{json}");
     }
 
     #[test]

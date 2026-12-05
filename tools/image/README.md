@@ -17,10 +17,10 @@ Graft 只定义镜像契约（`core/src/image.rs` 的 EROFS 校验 + 挂载计�
 python3 tools/image/make_placeholder.py app/Graft/Resources/system.erofs
 ```
 
-无外部依赖、确定性输出。生成 offset 1024 处 classic magic `0xE05F2447` 的
+无外部依赖、确定性输出。生成 offset 1024 处真实 EROFS magic `0xE0F5E1E2` 的
 合法最小 EROFS，通过 `core::image::validate()` 与 `graft_validate_image_file()`
-的全部校验。XcodeGen 把它作为 bundle 资源打进 IPA，`GuestBoot.boot()` 从
-`Bundle.main` 读取——**安装完即可用，不需要额外下载镜像**。
+的全部校验。XcodeGen 把它作为 bundle 资源打进 IPA，启动管线从 `Bundle.main`
+读取——**安装完即可用，不需要额外下载镜像**。
 
 > 尺寸说明：真实 Android 17 镜像约 1.1 GB，GitHub Actions artifact 单文件上传较慢
 > 但对侧载 IPA 无硬限制（GB 级内置镜像的 IPA 已有同类项目验证可行）。
@@ -37,11 +37,13 @@ bash tools/image/build-rootfs.sh rootfs system.erofs
 ```
 
 生成的镜像放到 `app/Graft/Resources/system.erofs`（随 IPA 内置）后，
-`GuestBoot.boot()` 从 `Bundle.main` 读取，经 `graft_validate_image_file()`
-校验 EROFS 超级块，再规划 `system.erofs(ro) + overlay(/data)` 挂载。
+启动管线从 `Bundle.main` 读取：`graft_validate_image_file()` 校验超级块，
+`core::image::Erofs` 解析 inode / 目录 / 文件并读出 `/system/bin/init`（或
+`hello`），`graft_boot_guest()` 用 ELF loader 装载后在解释器上真实执行。
 
-> 超级块在文件偏移 1024。经典 erofs 在该处写 magic `0xE05F2447`；
-> mkfs.erofs >= 1.7 写 v2 超级块（checksum + version=3）。两者都支持。
+> 超级块在文件偏移 1024，magic 恒为 `0xE0F5E1E2`（v2 超级块同样如此）。
+> 支持 `FLAT_PLAIN` / `FLAT_INLINE` 数据布局；压缩（1）与分块（4）布局会
+> 明确报 `UnsupportedLayout`，不会误读。
 
 ## 自建 LineageOS 24（Android 17）镜像 —— 目标镜像
 

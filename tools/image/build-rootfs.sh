@@ -29,5 +29,5 @@ mkfs.erofs -zlz4hc -E noinline_data -T 0 --all-root "$OUT" "$SRC"
 MAGIC=$(od -An -tx4 -N4 "$OUT" | tr -d ' \n')
 SIZE=$(wc -c < "$OUT" | tr -d ' ')
 echo "built $OUT"
-echo "  magic=0x$MAGIC (expect e05f2447)"
+echo "  magic=0x$MAGIC (expect e0f5e1e2)"
 echo "  size=$SIZE bytes"

@@ -187,6 +187,78 @@ enum GraftFFI {
     static func validateImage(at path: String) -> Int32 {
         path.withCString { graft_validate_image_file($0) }
     }
+
+    // MARK: - Guest image (EROFS)
+
+    struct ImageEntry: Decodable {
+        let name: String
+        let nid: UInt16
+        let type: UInt8
+    }
+
+    /// Real contents of an EROFS image, read by the Rust core. Fields are
+    /// optional because a failure report only carries `ok`/`error`.
+    struct ImageProbe: Decodable {
+        let ok: Bool
+        let size: UInt64?
+        let blockSize: UInt32?
+        let rootNid: UInt16?
+        let inodes: UInt64?
+        let entries: [ImageEntry]?
+        let hasInit: Bool?
+        let initSize: UInt64?
+        let hasHello: Bool?
+        let helloSize: UInt64?
+        let error: String?
+
+        enum CodingKeys: String, CodingKey {
+            case ok, size, entries, inodes, error
+            case blockSize = "block_size"
+            case rootNid = "root_nid"
+            case hasInit = "has_init"
+            case initSize = "init_size"
+            case hasHello = "has_hello"
+            case helloSize = "hello_size"
+        }
+
+        /// True when the image carries a program the runtime can execute today.
+        var hasBootableProgram: Bool { (hasInit ?? false) || (hasHello ?? false) }
+    }
+
+    /// Result of booting a guest process out of the image. Failure reports
+    /// omit the execution fields, hence the optionals.
+    struct GuestBootReport: Decodable {
+        let ok: Bool
+        let program: String
+        let entry: UInt64?
+        let steps: UInt64?
+        let exit: Int32?
+        let output: String?
+        let error: String?
+    }
+
+    static func probeImage(at path: String) -> ImageProbe? {
+        let p = path.withCString { graft_image_probe_file($0) }
+        guard let p else { return nil }
+        defer { graft_string_free(p) }
+        let json = Data(String(cString: p).utf8)
+        return try? JSONDecoder().decode(ImageProbe.self, from: json)
+    }
+
+    /// Boot a guest process: read a program out of the image, load it with the
+    /// ELF loader and execute it. Returns a report even on failure (with
+    /// `ok == false` and a reason), so the UI never fakes a successful boot.
+    static func bootGuest(imageAt path: String, maxSteps: UInt64 = 5_000_000) -> GuestBootReport? {
+        var exitCode: Int32 = -1
+        var errCode: Int32 = -1
+        let p = path.withCString { str in
+            graft_boot_guest(str, maxSteps, &exitCode, &errCode)
+        }
+        guard let p else { return nil }
+        defer { graft_string_free(p) }
+        let json = Data(String(cString: p).utf8)
+        return try? JSONDecoder().decode(GuestBootReport.self, from: json)
+    }
 }
 
 // MARK: - C function declarations
@@ -238,6 +310,17 @@ private func graft_capabilities(_ engine: UnsafeMutableRawPointer) -> Int32
 
 @_silgen_name("graft_validate_image_file")
 private func graft_validate_image_file(_ path: UnsafePointer<CChar>?) -> Int32
+
+@_silgen_name("graft_image_probe_file")
+private func graft_image_probe_file(_ path: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("graft_boot_guest")
+private func graft_boot_guest(
+    _ path: UnsafePointer<CChar>?,
+    _ maxSteps: UInt64,
+    _ exitCode: UnsafeMutablePointer<Int32>?,
+    _ errCode: UnsafeMutablePointer<Int32>?
+) -> UnsafeMutablePointer<CChar>?
 
 @_silgen_name("graft_jit_selfcheck")
 private func graft_jit_selfcheck(_ result: UnsafeMutablePointer<Int32>?) -> Int32

@@ -464,7 +464,7 @@ mod tests {
     #[test]
     fn maps_stack_and_initial_frame() {
         let elf = include_bytes!("../tests/fixtures/hello.elf");
-        let vm = load(elf).unwrap();
+        let mut vm = load(elf).unwrap();
         let sp = vm.cpu.sp;
         assert_eq!(sp % 16, 0, "SP must be 16-byte aligned");
         assert!(vm.mem.is_range_mapped(sp, 16));

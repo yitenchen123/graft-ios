@@ -6,7 +6,7 @@ Why a placeholder?
     which is large for CI but shippable inside a sideloaded IPA (Andarium
     does exactly this). This script emits a
     tiny image that passes the exact same validation path as a real one
-    (EROFS superblock at byte 1024, classic magic 0xE05F2447), so the whole
+    (EROFS superblock at byte 1024, magic 0xE0F5E1E2), so the whole
     "image bundled in IPA -> validate -> mount plan -> overlay" chain is
     exercised end to end today. Swap in a real AOSP EROFS at the same path
     to boot the full system; no code changes required.
@@ -22,7 +22,7 @@ import argparse
 import struct
 import sys
 
-EROFS_MAGIC = 0xE05F2447
+EROFS_MAGIC = 0xE0F5E1E2
 EROFS_SUPER_OFFSET = 1024
 SUPERBLOCK_BYTES = 128
 DEFAULT_SIZE = 16 * 1024  # > 4096 minimum, small enough to bundle freely
@@ -37,8 +37,11 @@ def build_image(size: int) -> bytes:
 
     image = bytearray(size)  # zero-filled body = deterministic
 
-    # Classic EROFS v1 superblock at byte 1024. core::image::validate() reads
-    # the first 12 bytes here: magic at +0 (>=4), rest zero is accepted.
+    # EROFS superblock at byte 1024. core::image::validate() checks the real
+    # magic (0xE0F5E1E2) and the block-size field at +12. This image has no
+    # inodes, so the runtime can validate it but finds no executable inside;
+    # the boot pipeline reports that honestly. The repository bundles a real
+    # mkfs.erofs image with /system/bin/hello at the same path.
     sb = bytearray(SUPERBLOCK_BYTES)
     struct.pack_into("<I", sb, 0, EROFS_MAGIC)       # s_magic
     struct.pack_into("<I", sb, 4, 0)                 # s_checksum (unused)

@@ -82,7 +82,7 @@ final class ExecutionLab: ObservableObject {
         return [UInt8](data)
     }
 
-    func hasFixtures: Bool {
+    var hasFixtures: Bool {
         Sample.allCases.allSatisfy { fixtureBytes($0) != nil }
     }
 

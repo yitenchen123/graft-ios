@@ -166,7 +166,11 @@ final class BootCoordinator: ObservableObject {
         }
 
         // ---- 3. image ------------------------------------------------------
+        // Validate the superblock *and* read its real contents. An image that
+        // merely passes the magic check but holds no executable is reported,
+        // not treated as bootable.
         set(.image, .running)
+        var bootableImage: URL?
         switch GuestBoot.locateImage() {
         case .found(let url, let origin):
             let valid = GraftFFI.validateImage(at: url.path)
@@ -174,12 +178,17 @@ final class BootCoordinator: ObservableObject {
                 let size = (try? FileManager.default
                     .attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
                 let human = ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
-                // A placeholder passes superblock validation but holds no
-                // Android userland. Report it rather than implying a boot.
-                let real = GuestBoot.isRealImage(at: url)
-                set(.image, .done("\(origin) · \(human)\(real ? "" : " · 占位镜像")"))
-                if !real {
-                    blocker = "内置的是占位 EROFS 镜像（\(human)），未包含 Android 17 用户态"
+                let probe = GraftFFI.probeImage(at: url.path)
+                let entries = probe?.entries?.count ?? 0
+                let hasInit = probe?.hasInit ?? false
+                let hasHello = probe?.hasHello ?? false
+                let program = hasInit ? "/system/bin/init" : (hasHello ? "/system/bin/hello" : "无")
+                set(.image, .done(
+                    "\(origin) · \(human) · \(entries) 个根条目 · 可执行：\(program)"))
+                if probe == nil || !(probe?.hasBootableProgram ?? false) {
+                    blocker = "镜像内没有可执行的 /system/bin 程序"
+                } else {
+                    bootableImage = url
                 }
             } else {
                 set(.image, .failed("EROFS 超级块校验失败"))
@@ -202,20 +211,34 @@ final class BootCoordinator: ObservableObject {
             "AOT \(caps & 0b001 != 0 ? "✓" : "✗") · JIT \(caps & 0b010 != 0 ? "✓" : "✗") · 解释器 \(caps & 0b100 != 0 ? "✓" : "✗")"))
 
         // ---- 5. guest ------------------------------------------------------
+        // The real step: read the program out of system.erofs, load it with the
+        // ELF loader and execute it on the runtime. This is what turns the app
+        // from an "empty shell" into a runtime that actually runs guest code.
         set(.guest, .running)
         if let blocker {
             set(.guest, .skipped(blocker))
             finish(blocker)
             return
         }
-
-        // Reaching here means: real image + real graphics + negotiated engine.
-        // The self-developed core executes guest ELF code today; Android
-        // userland orchestration (zygote / ART / SurfaceFlinger) is the
-        // remaining gap and is reported instead of faked.
-        let gap = "客体 ELF 执行链已通；zygote / ART / SurfaceFlinger 编排尚未接入"
-        set(.guest, .skipped(gap))
-        finish("Android 用户态编排（zygote/ART/SurfaceFlinger）未接入，无法进入桌面")
+        guard let imageURL = bootableImage,
+              let report = GraftFFI.bootGuest(imageAt: imageURL.path) else {
+            set(.guest, .failed("客体启动调用失败"))
+            finish("客体启动调用失败")
+            return
+        }
+        if report.ok {
+            let out = (report.output ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let steps = report.steps ?? 0
+            set(.guest, .done(
+                "已执行 \(report.program) · \(steps) 步 · 输出「\(out)」"))
+            // Guest code genuinely ran, but Android's service layer is not
+            // orchestrated yet. Report that gap instead of implying a desktop.
+            finish("客体进程已从 system.erofs 执行；Android 17 服务编排（zygote/ART/SurfaceFlinger）尚未接入")
+        } else {
+            let reason = report.error ?? "未知错误"
+            set(.guest, .failed("执行失败：\(reason)"))
+            finish("客体执行失败：\(reason)")
+        }
     }
 
     private func finish(_ blocker: String?) {

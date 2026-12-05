@@ -13,6 +13,7 @@
 //! plus the core Linux memory/filesystem syscalls (`mmap`, `munmap`,
 //! `mprotect`, `brk`, `readv`, `writev`, `lseek`).
 
+use crate::abi::syscalls::{EEXIST, EINVAL, ENODEV, ENOMEM};
 use crate::elf::ElfError;
 use crate::mem::{align_down, align_up, MemError, Prot, GUEST_PAGE, HEAP_INITIAL};
 
@@ -101,6 +102,9 @@ pub struct Vm {
     pub heap_limit: u64,
     /// Next address considered by anonymous `mmap`.
     pub mmap_cursor: u64,
+    /// Total instructions executed across every `run()` call. Reported to the
+    /// UI as a measured "the guest really ran" number.
+    pub steps: u64,
 }
 
 impl Default for Vm {
@@ -121,6 +125,7 @@ impl Vm {
             heap_base: 0,
             heap_limit: 0,
             mmap_cursor: MMAP_BASE,
+            steps: 0,
         }
     }
 
@@ -132,6 +137,7 @@ impl Vm {
                 return Err(InterpError::StepLimit);
             }
             steps += 1;
+            self.steps += 1;
             self.step()?;
         }
         Ok(())
@@ -797,7 +803,7 @@ mod tests {
 
         // mprotect to read-only: writes must fail, reads still work.
         assert_eq!(
-            syscall(&mut vm, crate::abi::syscalls::SYS_MPROTECT, [addr, 0x3000, 1]),
+            syscall(&mut vm, crate::abi::syscalls::SYS_MPROTECT, [addr, 0x3000, 1, 0, 0, 0]),
             0
         );
         assert!(vm.mem.write(addr, b"x").is_err());
