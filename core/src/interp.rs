@@ -105,6 +105,10 @@ pub struct Vm {
     /// Total instructions executed across every `run()` call. Reported to the
     /// UI as a measured "the guest really ran" number.
     pub steps: u64,
+    /// xorshift64 state backing `getrandom(2)`.
+    pub rng: u64,
+    /// Path reported by `readlink("/proc/self/exe")`.
+    pub exe_path: String,
 }
 
 impl Default for Vm {
@@ -126,6 +130,8 @@ impl Vm {
             heap_limit: 0,
             mmap_cursor: MMAP_BASE,
             steps: 0,
+            rng: 0x9E37_79B9_7F4A_7C15,
+            exe_path: "/system/bin/init".to_string(),
         }
     }
 
@@ -275,6 +281,45 @@ impl Vm {
         Ok(())
     }
 
+    /// xorshift64: deterministic, non-zero guest randomness for getrandom(2).
+    fn next_random(&mut self) -> u64 {
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x;
+        x
+    }
+
+    fn fill_random(&mut self, n: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n {
+            let word = self.next_random().to_le_bytes();
+            let take = (n - out.len()).min(8);
+            out.extend_from_slice(&word[..take]);
+        }
+        out
+    }
+
+    /// `struct utsname` for arm64: six 65-byte NUL-terminated fields.
+    fn sys_uname(&self) -> [u8; 390] {
+        let mut buf = [0u8; 390];
+        let fields = [
+            "Linux",
+            "graft",
+            "6.1.0-graft",
+            "#1 SMP PREEMPT Graft",
+            "aarch64",
+            "(none)",
+        ];
+        for (i, field) in fields.iter().enumerate() {
+            let start = i * 65;
+            let n = field.len().min(64);
+            buf[start..start + n].copy_from_slice(&field.as_bytes()[..n]);
+        }
+        buf
+    }
+
     /// Linux syscall convention: X8 = number, X0..X5 = args, X0 = return.
     fn syscall(&mut self) -> Result<(), InterpError> {
         use crate::abi::syscalls::*;
@@ -341,6 +386,67 @@ impl Vm {
             SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK | SYS_SET_TID_ADDRESS => {
                 // Accepted as no-ops: single-threaded guest, no signals to deliver.
                 self.cpu.x[0] = 0;
+            }
+            SYS_UNAME => {
+                let uts = self.sys_uname();
+                self.mem.write(a0, &uts)?;
+                self.cpu.x[0] = 0;
+            }
+            SYS_GETRANDOM => {
+                let n = (a1 as usize).min(4096);
+                let bytes = self.fill_random(n);
+                self.mem.write(a0, &bytes)?;
+                self.cpu.x[0] = n as u64;
+            }
+            SYS_PRCTL | SYS_MADVISE | SYS_SET_ROBUST_LIST | SYS_IOCTL => {
+                // Thread naming, VMA naming, robust-list registration and
+                // stdio ioctls are all accepted as no-ops.
+                self.cpu.x[0] = 0;
+            }
+            SYS_SCHED_GETAFFINITY => {
+                // Report a single CPU; the guest is single-threaded today.
+                if a2 != 0 {
+                    self.mem.write(a2, &1u64.to_le_bytes())?;
+                }
+                self.cpu.x[0] = 8;
+            }
+            SYS_CLOCK_GETTIME => {
+                // Synthetic monotonic clock derived from executed steps.
+                let mut ts = [0u8; 16];
+                let sec = 1_700_000_000u64 + self.steps / 1000;
+                let nsec = (self.steps % 1000) * 1_000_000;
+                ts[..8].copy_from_slice(&sec.to_le_bytes());
+                ts[8..].copy_from_slice(&nsec.to_le_bytes());
+                self.mem.write(a1, &ts)?;
+                self.cpu.x[0] = 0;
+            }
+            SYS_GETTIMEOFDAY => {
+                let mut tv = [0u8; 16];
+                let sec = 1_700_000_000u64 + self.steps / 1000;
+                let usec = (self.steps % 1000) * 1000;
+                tv[..8].copy_from_slice(&sec.to_le_bytes());
+                tv[8..].copy_from_slice(&usec.to_le_bytes());
+                self.mem.write(a0, &tv)?;
+                self.cpu.x[0] = 0;
+            }
+            SYS_FACCESSAT => {
+                let path = self.read_cstring(a1)?;
+                self.cpu.x[0] = if self.fs.contains(&path) {
+                    0
+                } else {
+                    ENOENT as u64
+                };
+            }
+            SYS_READLINKAT => {
+                let path = self.read_cstring(a1)?;
+                if path == "/proc/self/exe" {
+                    let target = self.exe_path.clone();
+                    let n = (a3 as usize).min(target.len());
+                    self.mem.write(a2, &target.as_bytes()[..n])?;
+                    self.cpu.x[0] = n as u64;
+                } else {
+                    self.cpu.x[0] = ENOENT as u64;
+                }
             }
             _ => {
                 // Unknown syscalls surface ENOSYS rather than aborting, so a
@@ -892,5 +998,81 @@ mod tests {
         assert_eq!(n, 5);
         assert_eq!(vm.mem.read(0x300100, 2).unwrap(), b"he");
         assert_eq!(vm.mem.read(0x300200, 3).unwrap(), b"llo");
+    }
+
+    // --- startup-critical syscalls bionic issues first -------------------
+
+    #[test]
+    fn uname_reports_a_linux_aarch64_guest() {
+        use crate::abi::syscalls::SYS_UNAME;
+        let mut vm = Vm::new();
+        let buf = 0x300000u64;
+        vm.mem.map_zeroed(buf, 0x1000, Prot::RW).unwrap();
+        assert_eq!(syscall(&mut vm, SYS_UNAME, [buf, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(vm.mem.read(buf, 5).unwrap(), b"Linux");
+        assert_eq!(vm.mem.read(buf + 4 * 65, 7).unwrap(), b"aarch64");
+    }
+
+    #[test]
+    fn getrandom_fills_the_guest_buffer() {
+        use crate::abi::syscalls::SYS_GETRANDOM;
+        let mut vm = Vm::new();
+        let buf = 0x300000u64;
+        vm.mem.map_zeroed(buf, 0x1000, Prot::RW).unwrap();
+        assert_eq!(syscall(&mut vm, SYS_GETRANDOM, [buf, 32, 0, 0, 0, 0]), 32);
+        let data = vm.mem.read(buf, 32).unwrap();
+        assert!(data.iter().any(|&b| b != 0), "random bytes must not be all zero");
+    }
+
+    #[test]
+    fn clock_and_gettimeofday_fill_structs() {
+        use crate::abi::syscalls::{SYS_CLOCK_GETTIME, SYS_GETTIMEOFDAY};
+        let mut vm = Vm::new();
+        let p = 0x300000u64;
+        vm.mem.map_zeroed(p, 0x1000, Prot::RW).unwrap();
+        assert_eq!(syscall(&mut vm, SYS_CLOCK_GETTIME, [1, p, 0, 0, 0, 0]), 0);
+        assert!(vm.mem.read_u64(p).unwrap() >= 1_700_000_000);
+        assert_eq!(syscall(&mut vm, SYS_GETTIMEOFDAY, [p, 0, 0, 0, 0, 0]), 0);
+        assert!(vm.mem.read_u64(p).unwrap() >= 1_700_000_000);
+    }
+
+    #[test]
+    fn faccessat_readlinkat_and_affinity() {
+        use crate::abi::syscalls::{
+            SYS_FACCESSAT, SYS_READLINKAT, SYS_SCHED_GETAFFINITY,
+        };
+        let mut vm = Vm::new();
+        let p = 0x300000u64;
+        vm.mem.map_zeroed(p, 0x1000, Prot::RW).unwrap();
+        vm.fs.add_file("/system/build.prop", b"ro.x=1".to_vec());
+
+        vm.mem.write(p, b"/system/build.prop\0").unwrap();
+        assert_eq!(syscall(&mut vm, SYS_FACCESSAT, [0, p, 0, 0, 0, 0]), 0);
+        vm.mem.write(p, b"/nope\0").unwrap();
+        assert_eq!(
+            syscall(&mut vm, SYS_FACCESSAT, [0, p, 0, 0, 0, 0]),
+            crate::abi::syscalls::ENOENT
+        );
+
+        vm.mem.write(p, b"/proc/self/exe\0").unwrap();
+        let n = syscall(&mut vm, SYS_READLINKAT, [0, p, p + 0x100, 64, 0, 0]);
+        assert_eq!(vm.mem.read(p + 0x100, n as usize).unwrap(), b"/system/bin/init");
+
+        assert_eq!(
+            syscall(&mut vm, SYS_SCHED_GETAFFINITY, [0, 8, p + 0x200, 0, 0, 0]),
+            8
+        );
+        assert_eq!(vm.mem.read_u64(p + 0x200).unwrap(), 1);
+    }
+
+    #[test]
+    fn startup_noops_return_zero() {
+        use crate::abi::syscalls::{
+            SYS_IOCTL, SYS_MADVISE, SYS_PRCTL, SYS_SET_ROBUST_LIST,
+        };
+        let mut vm = Vm::new();
+        for nr in [SYS_PRCTL, SYS_MADVISE, SYS_SET_ROBUST_LIST, SYS_IOCTL] {
+            assert_eq!(syscall(&mut vm, nr, [0; 6]), 0);
+        }
     }
 }

@@ -32,6 +32,17 @@ pub const SYS_CLOCK_GETTIME: u64 = 228;
 pub const SYS_GETRANDOM: u64 = 278;
 pub const SYS_SET_TID_ADDRESS: u64 = 218;
 
+// Startup-critical syscalls bionic/init issue before anything else. Without
+// these a dynamically linked Android process dies during libc initialisation.
+pub const SYS_IOCTL: u64 = 29;
+pub const SYS_SET_ROBUST_LIST: u64 = 99;
+pub const SYS_SCHED_GETAFFINITY: u64 = 123;
+pub const SYS_READLINKAT: u64 = 78;
+pub const SYS_UNAME: u64 = 160;
+pub const SYS_PRCTL: u64 = 167;
+pub const SYS_GETTIMEOFDAY: u64 = 169;
+pub const SYS_MADVISE: u64 = 233;
+
 // Linux errno magnitudes (returned negated to the guest).
 pub const ENOENT: i64 = -2;
 pub const EBADF: i64 = -9;
@@ -86,6 +97,16 @@ impl GuestFs {
     /// Register a guest-visible file with the given content.
     pub fn add_file(&mut self, path: impl Into<String>, data: Vec<u8>) {
         self.files.insert(path.into(), data);
+    }
+
+    /// Whether a path exists in the guest filesystem (for faccessat/stat).
+    pub fn contains(&self, path: &str) -> bool {
+        self.files.contains_key(path)
+    }
+
+    /// Size of a guest file, if present.
+    pub fn file_size(&self, path: &str) -> Option<usize> {
+        self.files.get(path).map(Vec::len)
     }
 
     /// openat(dirfd, path, flags, mode) — path may be absolute or relative.
