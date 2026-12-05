@@ -149,7 +149,9 @@ pub fn native_kind_in(word: u32, mode: AddressMode) -> NativeKind {
         Ok(Insn::LoadStore { .. })
         | Ok(Insn::LoadStorePair { .. })
         | Ok(Insn::LoadStoreReg { .. })
-        | Ok(Insn::LoadStoreUnscaled { .. }) => match mode {
+        | Ok(Insn::LoadStoreUnscaled { .. })
+        | Ok(Insn::SimdLdSt { .. })
+        | Ok(Insn::SimdLdStPair { .. }) => match mode {
             AddressMode::FixedWindow => NativeKind::Verbatim,
             AddressMode::Relocated => NativeKind::Boundary,
         },
@@ -171,21 +173,41 @@ pub fn native_kind_in(word: u32, mode: AddressMode) -> NativeKind {
         // BL writes LR = pc+4; under passthrough that would be a host address,
         // so calls stay a boundary until return-address translation exists.
         Ok(Insn::Branch { link: true, .. }) => NativeKind::Boundary,
-        Ok(Insn::Branch { .. }) | Ok(Insn::BranchCond { .. }) | Ok(Insn::Cb { .. }) => {
-            NativeKind::InternalBranch
-        }
+        Ok(Insn::Branch { .. })
+        | Ok(Insn::BranchCond { .. })
+        | Ok(Insn::Cb { .. })
+        | Ok(Insn::Tbz { .. }) => NativeKind::InternalBranch,
         Ok(Insn::Nop)
         | Ok(Insn::Mov { .. })
         | Ok(Insn::LogicalReg { .. })
         | Ok(Insn::AddSub { .. })
         | Ok(Insn::AddSubReg { .. })
+        | Ok(Insn::AddSubExt { .. })
         | Ok(Insn::Bitfield { .. })
         | Ok(Insn::MulAdd { .. })
         | Ok(Insn::MulLong { .. })
         | Ok(Insn::MulHigh { .. })
         | Ok(Insn::LogicalImm { .. })
         | Ok(Insn::CondSelect { .. })
-        | Ok(Insn::Div { .. }) => NativeKind::Verbatim,
+        | Ok(Insn::Div { .. })
+        | Ok(Insn::SimdToGp { .. })
+        | Ok(Insn::SimdDupGp { .. })
+        | Ok(Insn::SimdThree { .. })
+        | Ok(Insn::SimdCmeqZero { .. })
+        | Ok(Insn::SimdShiftImm { .. })
+        | Ok(Insn::SimdRev { .. })
+        | Ok(Insn::SimdExt { .. })
+        | Ok(Insn::SimdPerm { .. })
+        | Ok(Insn::SimdWidenAdd { .. })
+        | Ok(Insn::SimdAddpScalar { .. })
+        | Ok(Insn::FpBin { .. })
+        | Ok(Insn::FpUnary { .. })
+        | Ok(Insn::FpCmp { .. })
+        | Ok(Insn::FpCvtPrec { .. })
+        | Ok(Insn::FpCvt { .. })
+        | Ok(Insn::FpMovImm { .. })
+        | Ok(Insn::FpMovReg { .. })
+        | Ok(Insn::FpGp { .. }) => NativeKind::Verbatim,
     }
 }
 
@@ -479,7 +501,7 @@ mod tests {
         // adrp x0, #0x1000 (one page) at guest 0x400000 -> 0x401000
         let adrp = 0xB0000000u32; // op=1, imm=1 page, Rd=0
         match decode(adrp).unwrap() {
-            Insn::Adr { adrp: true, imm, .. } => assert_eq!(imm, 1),
+            Insn::Adr { adrp: true, imm, .. } => assert_eq!(imm, 0x1000),
             other => panic!("unexpected: {:?}", other),
         }
         // Host one page higher: guest page 0x400000, host page 0x401000.
