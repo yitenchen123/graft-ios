@@ -135,3 +135,25 @@
 - 真实库必须物理进包并可 `dlopen()`，不能只有决策逻辑空壳。
 - CI 不签名；签名在装机时用开发者账号完成。
 - 不要停：按本文推进，能到哪到哪并如实说明。
+
+---
+
+## 六、Android 17 实镜像启动进展（2026-12-06）
+
+以 LineageOS 24（Android 17）`system.erofs` 为唯一验收对象，当前实测状态：
+
+| 阶段 | 状态 | 证据 |
+|---|---|---|
+| EROFS 解析（压缩 inode / 目录 / 符号链接） | 通过 | 771 个 lib64 条目、76 个 init.rc 可读 |
+| ELF 链接（33 个库，TLS + 版本化符号） | 通过 | `boot_image` 打印全部 base/span |
+| IFUNC 解析（strlen/memcpy 等） | 通过 | `R_AARCH64_IRELATIVE` + `STT_GNU_IFUNC` 调用 |
+| bionic 启动 → scudo 初始化 | 进行中 | init 执行 1.7 万条指令后进入 scudo |
+| init.rc 解析 / zygote / system_server | 未开始 | 依赖上一阶段 |
+
+当前卡点：scudo 以 `mmap(addr=0x2000d0002008, len=0x40100, prot=WRITE,
+flags=MAP_FIXED|MAP_PRIVATE|MAP_ANON)` 申请内存，地址未按页对齐（真实内核同样
+返回 EINVAL）。下一步先确认该地址是 scudo 的布局计算还是解释器某条指令算错，
+再决定是补指令还是补 mmap 语义。
+
+工具：`core/examples/boot_image`（启动探针）、`scan_isa`（镜像指令覆盖率）、
+`check_words`（解码缺口按频次排序）。
