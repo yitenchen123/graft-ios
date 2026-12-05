@@ -273,7 +273,10 @@ fn image_error_label(e: &crate::image::ImageError) -> String {
         E::BadInode(n) => format!("坏 inode: {n}"),
         E::NotFound => "路径不存在".into(),
         E::NotDirectory => "不是目录".into(),
-        E::UnsupportedLayout(l) => format!("不支持的数据布局 {l}（压缩/分块）"),
+        E::UnsupportedLayout(l) => format!("不支持的数据布局 {l}（分块）"),
+        E::UnsupportedFeature(f) => format!("不支持的压缩特性: {f}"),
+        E::Corrupt(f) => format!("压缩元数据损坏: {f}"),
+        E::Decompress(f) => format!("解压失败: {f}"),
     }
 }
 

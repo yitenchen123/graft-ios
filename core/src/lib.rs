@@ -29,6 +29,7 @@ pub mod interp;
 pub mod jit;
 pub mod link;
 pub mod loader;
+pub mod lz4;
 pub mod mem;
 pub mod package;
 pub mod symbols;
