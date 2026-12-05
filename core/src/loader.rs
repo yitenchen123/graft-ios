@@ -58,8 +58,7 @@ pub fn load(bytes: &[u8]) -> Result<Vm, InterpError> {
 pub fn load_with_resolver(
     bytes: &[u8],
     resolver: &dyn SymbolResolver,
-) -> Result<Vm, InterpError> {
-    let image = ElfImage::parse(bytes)?;
+) -> Result<Vm, InterpError> {    let image = ElfImage::parse(bytes)?;
     let mut vm = Vm::new();
     let mut max_end = 0u64;
 
@@ -118,6 +117,34 @@ pub fn load_with_resolver(
 
     setup_initial_stack(&mut vm, image.header.entry)?;
     vm.cpu.pc = image.header.entry;
+    Ok(vm)
+}
+
+/// Load a guest ELF that lives inside an already-mounted filesystem.
+///
+/// This is the path real Android takes: `/system/bin/init` is not a host file,
+/// it is an inode inside the shipped image (usually an LZ4-compressed one).
+pub fn load_from_fs(fs: &crate::vfs::MountTable, path: &str) -> Result<Vm, InterpError> {
+    let bytes = fs
+        .read_at(path, 0, usize::MAX)
+        .ok_or(InterpError::Unsupported(
+            "guest ELF not found in the mounted filesystem",
+        ))?;
+    load(&bytes)
+}
+
+/// Boot a guest straight out of an EROFS image: read `path` from the image,
+/// load it, and mount the same image at `/` so the guest sees its own
+/// filesystem. The image bytes are shared through an `Arc`, never copied.
+pub fn boot_from_erofs(image: std::sync::Arc<[u8]>, path: &str) -> Result<Vm, InterpError> {
+    let mut table = crate::vfs::MountTable::new();
+    table.mount(
+        "/",
+        Box::new(crate::vfs::ErofsSource::new(std::sync::Arc::clone(&image))),
+        true,
+    );
+    let mut vm = load_from_fs(&table, path)?;
+    vm.fs.mount("/", Box::new(crate::vfs::ErofsSource::new(image)), true);
     Ok(vm)
 }
 

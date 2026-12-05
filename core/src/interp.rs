@@ -349,10 +349,10 @@ impl Vm {
                 let val = match opc {
                     0 => !shifted,                       // MOVN
                     2 => shifted,                        // MOVZ
-                    3 => (read_reg(&self.cpu, rd as u8, sf) & !(0xffffu64 << (hw * 16))) | shifted, // MOVK
+                    3 => (read_xzr(&self.cpu, rd as u8, sf) & !(0xffffu64 << (hw * 16))) | shifted, // MOVK
                     _ => return Err(InterpError::InvalidInstruction(insn_word)),
                 };
-                write_reg(&mut self.cpu, rd as u8, val, sf);
+                write_xzr(&mut self.cpu, rd as u8, val, sf);
             }
             Insn::LogicalReg { sf, opc, shift, imm6, rn, rm, rd } => {
                 // In logical instructions, register 31 is XZR (not SP).
@@ -386,7 +386,7 @@ impl Vm {
             Insn::Adr { adrp, rd, imm } => {
                 let base = if adrp { pc & !0xfff } else { pc };
                 let val = (base as i64 + imm) as u64;
-                self.cpu.x[rd as usize] = val;
+                write_xzr(&mut self.cpu, rd as u8, val, true);
             }
             Insn::AddSub { sf, sub, set_flags, imm12, shift, rn, rd } => {
                 let a = read_reg(&self.cpu, rn as u8, sf);
@@ -400,21 +400,21 @@ impl Vm {
                 }
             }
             Insn::AddSubReg { sf, sub, set_flags, shift, rm, imm6, rn, rd } => {
-                let a = read_reg(&self.cpu, rn as u8, sf);
-                let b = apply_shift(read_reg(&self.cpu, rm as u8, sf), shift, imm6, sf);
+                // Shifted-register form: Rn/Rm/Rd are all XZR when encoded 31.
+                let a = read_xzr(&self.cpu, rn as u8, sf);
+                let b = apply_shift(read_xzr(&self.cpu, rm as u8, sf), shift, imm6, sf);
                 let result = if sub { a.wrapping_sub(b) } else { a.wrapping_add(b) };
                 let result = truncate(result, sf);
                 // CMP/CMN are SUBS/ADDS with Rd==31: set flags, discard result.
-                if !(set_flags && rd == 31) {
-                    write_reg(&mut self.cpu, rd as u8, result, sf);
-                }
+                write_xzr(&mut self.cpu, rd as u8, result, sf);
                 if set_flags {
                     set_add_sub_flags(&mut self.cpu, a, b, result, sub, sf);
                 }
             }
             Insn::AddSubExt { sf, sub, set_flags, option, imm3, rm, rn, rd } => {
+                // Extended-register form: Rn/Rd are SP when encoded 31, Rm is XZR.
                 let a = read_reg(&self.cpu, rn as u8, sf);
-                let b = extend_operand(read_reg(&self.cpu, rm as u8, sf), option, sf) << imm3;
+                let b = extend_operand(read_xzr(&self.cpu, rm as u8, sf), option, sf) << imm3;
                 let result = truncate(if sub { a.wrapping_sub(b) } else { a.wrapping_add(b) }, sf);
                 if !(set_flags && rd == 31) {
                     write_reg(&mut self.cpu, rd as u8, result, sf);
@@ -431,15 +431,15 @@ impl Vm {
                     let raw = self.mem.read(addr, scale as usize)?;
                     let mut buf = [0u8; 8];
                     buf[..raw.len()].copy_from_slice(&raw);
-                    write_reg(&mut self.cpu, rt as u8, u64::from_le_bytes(buf), sf);
+                    write_xzr(&mut self.cpu, rt as u8, u64::from_le_bytes(buf), sf);
                     let raw2 = self.mem.read(addr.wrapping_add(scale), scale as usize)?;
                     let mut buf2 = [0u8; 8];
                     buf2[..raw2.len()].copy_from_slice(&raw2);
-                    write_reg(&mut self.cpu, rt2 as u8, u64::from_le_bytes(buf2), sf);
+                    write_xzr(&mut self.cpu, rt2 as u8, u64::from_le_bytes(buf2), sf);
                 } else {
-                    let v1 = read_reg(&self.cpu, rt as u8, sf).to_le_bytes();
+                    let v1 = read_xzr(&self.cpu, rt as u8, sf).to_le_bytes();
                     self.mem.write(addr, &v1[..scale as usize])?;
-                    let v2 = read_reg(&self.cpu, rt2 as u8, sf).to_le_bytes();
+                    let v2 = read_xzr(&self.cpu, rt2 as u8, sf).to_le_bytes();
                     self.mem.write(addr.wrapping_add(scale), &v2[..scale as usize])?;
                 }
                 if pre || post {
@@ -454,7 +454,8 @@ impl Vm {
             Insn::LoadStoreReg { store, size, rn, rt, rm, option, scale } => {
                 let width = 1u64 << size;
                 let base = if rn == 31 { self.cpu.sp } else { self.cpu.x[rn as usize] };
-                let raw_index = self.cpu.x[rm as usize];
+                // The index register is XZR when encoded 31, never SP.
+                let raw_index = read_xzr(&self.cpu, rm as u8, true);
                 let mut index = match option {
                     0b010 => raw_index & 0xffff_ffff,       // UXTW
                     0b110 => (raw_index as u32 as i32) as i64 as u64, // SXTW
@@ -466,50 +467,50 @@ impl Vm {
                 }
                 let addr = base.wrapping_add(index);
                 if store {
-                    let val = read_reg(&self.cpu, rt as u8, size == 3).to_le_bytes();
+                    let val = read_xzr(&self.cpu, rt as u8, size == 3).to_le_bytes();
                     self.mem.write(addr, &val[..width as usize])?;
                 } else {
                     let raw = self.mem.read(addr, width as usize)?;
                     let mut buf = [0u8; 8];
                     buf[..raw.len()].copy_from_slice(&raw);
-                    write_reg(&mut self.cpu, rt as u8, u64::from_le_bytes(buf), size == 3);
+                    write_xzr(&mut self.cpu, rt as u8, u64::from_le_bytes(buf), size == 3);
                 }
             }
             Insn::Bitfield { sf, opc, immr, imms, rn, rd } => {
-                let src = read_reg(&self.cpu, rn as u8, sf);
-                let dst = read_reg(&self.cpu, rd as u8, sf);
+                let src = read_xzr(&self.cpu, rn as u8, sf);
+                let dst = read_xzr(&self.cpu, rd as u8, sf);
                 let val = bitfield_value(sf, opc, immr, imms, src, dst);
-                write_reg(&mut self.cpu, rd as u8, val, sf);
+                write_xzr(&mut self.cpu, rd as u8, val, sf);
             }
             Insn::MulAdd { sf, sub, rm, ra, rn, rd } => {
-                let a = read_reg(&self.cpu, rn as u8, sf);
-                let b = read_reg(&self.cpu, rm as u8, sf);
-                let acc = read_reg(&self.cpu, ra as u8, sf);
+                let a = read_xzr(&self.cpu, rn as u8, sf);
+                let b = read_xzr(&self.cpu, rm as u8, sf);
+                let acc = read_xzr(&self.cpu, ra as u8, sf);
                 let prod = a.wrapping_mul(b);
                 let val = if sub { acc.wrapping_sub(prod) } else { acc.wrapping_add(prod) };
-                write_reg(&mut self.cpu, rd as u8, truncate(val, sf), sf);
+                write_xzr(&mut self.cpu, rd as u8, truncate(val, sf), sf);
             }
             Insn::MulLong { signed, sub, rm, ra, rn, rd } => {
-                let a = read_reg(&self.cpu, rn as u8, false);
-                let b = read_reg(&self.cpu, rm as u8, false);
-                let acc = read_reg(&self.cpu, ra as u8, true);
+                let a = read_xzr(&self.cpu, rn as u8, false);
+                let b = read_xzr(&self.cpu, rm as u8, false);
+                let acc = read_xzr(&self.cpu, ra as u8, true);
                 let prod = if signed {
                     ((a as u32 as i32 as i64).wrapping_mul(b as u32 as i32 as i64)) as u64
                 } else {
                     (a & 0xffff_ffff).wrapping_mul(b & 0xffff_ffff)
                 };
                 let val = if sub { acc.wrapping_sub(prod) } else { acc.wrapping_add(prod) };
-                write_reg(&mut self.cpu, rd as u8, val, true);
+                write_xzr(&mut self.cpu, rd as u8, val, true);
             }
             Insn::MulHigh { signed, rm, rn, rd } => {
-                let a = read_reg(&self.cpu, rn as u8, true);
-                let b = read_reg(&self.cpu, rm as u8, true);
+                let a = read_xzr(&self.cpu, rn as u8, true);
+                let b = read_xzr(&self.cpu, rm as u8, true);
                 let val = if signed {
                     (((a as i64 as i128) * (b as i64 as i128)) >> 64) as u64
                 } else {
                     (((a as u128) * (b as u128)) >> 64) as u64
                 };
-                write_reg(&mut self.cpu, rd as u8, val, true);
+                write_xzr(&mut self.cpu, rd as u8, val, true);
             }
             Insn::LogicalImm { sf, opc, n, immr, imms, rn, rd } => {
                 let a = read_reg(&self.cpu, rn as u8, sf);
@@ -535,7 +536,7 @@ impl Vm {
                 let base = if rn == 31 { self.cpu.sp } else { self.cpu.x[rn as usize] };
                 let addr = if post { base } else { base.wrapping_add(imm as u64) };
                 if store {
-                    let val = read_reg(&self.cpu, rt as u8, size == 3);
+                    let val = read_xzr(&self.cpu, rt as u8, size == 3);
                     self.mem.write(addr, &val.to_le_bytes()[..scale as usize])?;
                 } else {
                     let raw = self.mem.read(addr, scale as usize)?;
@@ -546,7 +547,7 @@ impl Vm {
                         let shift = 64 - (size + 1) * 8;
                         val = (((val << shift) as i64) >> shift) as u64;
                     }
-                    write_reg(&mut self.cpu, rt as u8, val, size == 3);
+                    write_xzr(&mut self.cpu, rt as u8, val, size == 3);
                 }
                 if pre || post {
                     let new_base = base.wrapping_add(imm as u64);
@@ -558,8 +559,8 @@ impl Vm {
                 }
             }
             Insn::CondSelect { sf, op, op2, cond, rm, rn, rd } => {
-                let a = read_reg(&self.cpu, rn as u8, sf);
-                let b = read_reg(&self.cpu, rm as u8, sf);
+                let a = read_xzr(&self.cpu, rn as u8, sf);
+                let b = read_xzr(&self.cpu, rm as u8, sf);
                 let val = if condition(&self.cpu, cond) {
                     a
                 } else {
@@ -570,11 +571,11 @@ impl Vm {
                         _ => b.wrapping_neg(),          // CSNEG
                     }
                 };
-                write_reg(&mut self.cpu, rd as u8, truncate(val, sf), sf);
+                write_xzr(&mut self.cpu, rd as u8, truncate(val, sf), sf);
             }
             Insn::Div { sf, signed, rm, rn, rd } => {
-                let a = read_reg(&self.cpu, rn as u8, sf);
-                let b = read_reg(&self.cpu, rm as u8, sf);
+                let a = read_xzr(&self.cpu, rn as u8, sf);
+                let b = read_xzr(&self.cpu, rm as u8, sf);
                 let val = if b == 0 {
                     0
                 } else if signed {
@@ -588,7 +589,7 @@ impl Vm {
                 } else {
                     a / b
                 };
-                write_reg(&mut self.cpu, rd as u8, truncate(val, sf), sf);
+                write_xzr(&mut self.cpu, rd as u8, truncate(val, sf), sf);
             }
             Insn::BranchReg { link, rn } => {
                 if link {
@@ -602,23 +603,23 @@ impl Vm {
                 let raw = self.mem.read(addr, scale)?;
                 let mut buf = [0u8; 8];
                 buf[..raw.len()].copy_from_slice(&raw);
-                write_reg(&mut self.cpu, rt as u8, u64::from_le_bytes(buf), sf);
+                write_xzr(&mut self.cpu, rt as u8, u64::from_le_bytes(buf), sf);
             }
             Insn::SystemReg { msr, reg, rt } => match (msr, reg) {
                 (true, 0) => {
-                    self.cpu.tls = read_reg(&self.cpu, rt as u8, true);
+                    self.cpu.tls = read_xzr(&self.cpu, rt as u8, true);
                     self.tls = self.cpu.tls;
                 }
                 (false, 0) => {
                     let tls = self.cpu.tls;
-                    write_reg(&mut self.cpu, rt as u8, tls, true)
+                    write_xzr(&mut self.cpu, rt as u8, tls, true)
                 }
                 (false, 1) => {
                     // CNTVCT_EL0: synthetic counter derived from executed steps.
                     let v = 1_700_000_000u64.wrapping_mul(1_000_000).wrapping_add(self.steps);
-                    write_reg(&mut self.cpu, rt as u8, v, true);
+                    write_xzr(&mut self.cpu, rt as u8, v, true);
                 }
-                (false, 2) => write_reg(&mut self.cpu, rt as u8, 1_000_000, true),
+                (false, 2) => write_xzr(&mut self.cpu, rt as u8, 1_000_000, true),
                 _ => {}
             },
             Insn::Svc(imm) => {
@@ -654,7 +655,7 @@ impl Vm {
                 }
             }
             Insn::Cb { nonzero, rt, imm } => {
-                let val = read_reg(&self.cpu, rt as u8, true);
+                let val = read_xzr(&self.cpu, rt as u8, true);
                 if (val != 0) == nonzero {
                     next = (pc as i64 + imm) as u64;
                 }
@@ -716,10 +717,10 @@ impl Vm {
                 } else {
                     raw
                 };
-                write_reg(&mut self.cpu, rd as u8, val, wide);
+                write_xzr(&mut self.cpu, rd as u8, val, wide);
             }
             Insn::SimdDupGp { q, size, rn, rd } => {
-                let val = read_reg(&self.cpu, rn as u8, size == 3);
+                let val = read_xzr(&self.cpu, rn as u8, size == 3);
                 let esize = 8u32 << size;
                 let m = lane_mask(esize) as u128;
                 let lanes = if q { 128 / esize } else { 64 / esize };
@@ -902,7 +903,7 @@ impl Vm {
             }
             Insn::FpCvt { op, sf, double, shift, rn, rd } => {
                 if op <= 1 {
-                    let raw = read_reg(&self.cpu, rn as u8, sf);
+                    let raw = read_xzr(&self.cpu, rn as u8, sf);
                     let scale = 2f64.powi(shift as i32);
                     let value = if op == 0 {
                         (raw as i64) as f64 / scale
@@ -926,7 +927,7 @@ impl Vm {
                     } else {
                         value as u64
                     };
-                    write_reg(&mut self.cpu, rd as u8, int, sf);
+                    write_xzr(&mut self.cpu, rd as u8, int, sf);
                 }
             }
             Insn::FpMovImm { sf, imm8, rd } => {
@@ -941,14 +942,14 @@ impl Vm {
                 if to_gp {
                     let v = self.cpu.q[rn as usize];
                     let val = if sf { v as u64 } else { v as u32 as u64 };
-                    write_reg(&mut self.cpu, rd as u8, val, sf);
+                    write_xzr(&mut self.cpu, rd as u8, val, sf);
                 } else {
-                    let val = read_reg(&self.cpu, rn as u8, sf);
+                    let val = read_xzr(&self.cpu, rn as u8, sf);
                     self.cpu.q[rd as usize] = if sf { val as u128 } else { val as u32 as u128 };
                 }
             }
             Insn::Tbz { nonzero, rt, bit, imm } => {
-                let v = self.cpu.x[rt as usize];
+                let v = read_xzr(&self.cpu, rt as u8, true);
                 if (v >> bit) & 1 == if nonzero { 1 } else { 0 } {
                     next = (pc as i64 + imm) as u64;
                 }
@@ -964,7 +965,7 @@ impl Vm {
                 let base = if rn == 31 { self.cpu.sp } else { self.cpu.x[rn as usize] };
                 let addr = base.wrapping_add((imm12 as u64) * scale);
                 if store {
-                    let val = read_reg(&self.cpu, rt as u8, scale == 8);
+                    let val = read_xzr(&self.cpu, rt as u8, scale == 8);
                     let bytes = val.to_le_bytes();
                     self.mem.write(addr, &bytes[..scale as usize])?;
                 } else {
@@ -979,7 +980,7 @@ impl Vm {
                     } else {
                         val
                     };
-                    write_reg(&mut self.cpu, rt as u8, val, scale == 8 || signed);
+                    write_xzr(&mut self.cpu, rt as u8, val, scale == 8 || signed);
                 }
             }
         }
@@ -2623,6 +2624,29 @@ fn write_reg(cpu: &mut Cpu, reg: u8, val: u64, sf: bool) {
     cpu.x[reg as usize] = if sf { val } else { val & 0xffff_ffff };
 }
 
+/// Read a general-purpose register in an encoding where 31 means **XZR**.
+///
+/// AArch64 only treats register 31 as SP in a handful of forms (add/sub
+/// immediate, load/store base, extended-register add/sub). Everywhere else —
+/// shifted-register data processing, multiply, bitfield, conditional select,
+/// load/store data and index registers — encoding 31 is the zero register, so
+/// `NEG Xd, Xm` (`SUB Xd, XZR, Xm`) and `MOV Xd, XZR` must read 0, not SP.
+fn read_xzr(cpu: &Cpu, reg: u8, sf: bool) -> u64 {
+    if reg == 31 {
+        return 0;
+    }
+    read_reg(cpu, reg, sf)
+}
+
+/// Write a general-purpose register in an encoding where 31 means **XZR**:
+/// the write is discarded instead of landing on SP.
+fn write_xzr(cpu: &mut Cpu, reg: u8, val: u64, sf: bool) {
+    if reg == 31 {
+        return;
+    }
+    write_reg(cpu, reg, val, sf)
+}
+
 fn condition(cpu: &Cpu, cond: u32) -> bool {
     // ARM encodes each pair as `<base>` and `<base> + 1` (the inverse), e.g.
     // EQ=0x0 / NE=0x1, GE=0xA / LT=0xB. The low bit selects the inverse.
@@ -2699,6 +2723,43 @@ mod tests {
         assert_eq!(vm.cpu.x[0] as i64, -1);
         // The load must not have written anything back over the source word.
         assert_eq!(vm.mem.read_u32(0x2000).unwrap(), 0xffff_ffff);
+    }
+
+    #[test]
+    fn register_31_is_xzr_except_where_the_architecture_says_sp() {
+        // Real compilers emit `neg`/`mov Xd, XZR`/`str XZR` constantly, so
+        // encoding 31 must read as zero — not as SP — in every form except the
+        // ones the architecture defines as SP-based (add/sub immediate,
+        // load/store base, extended-register add/sub).
+        let mut vm = Vm::new();
+        vm.mem
+            .map(
+                0x1000,
+                vec![
+                    0xe2, 0x03, 0x0b, 0xcb, // neg x2, x11      (sub x2, xzr, x11)
+                    0xe3, 0x03, 0x1f, 0xaa, // mov x3, xzr      (orr x3, xzr, xzr)
+                    0x3f, 0x00, 0x00, 0xf9, // str xzr, [x1]
+                    0x24, 0x00, 0x40, 0xf9, // ldr x4, [x1]
+                    0xe5, 0x03, 0x00, 0x91, // mov x5, sp       (add x5, sp, #0)
+                ],
+            )
+            .unwrap();
+        vm.mem.map(0x2000, vec![0xaa; 8]).unwrap();
+        vm.cpu.sp = 0x1234_5678;
+        vm.cpu.x[11] = 5;
+        vm.cpu.x[1] = 0x2000;
+        vm.cpu.pc = 0x1000;
+
+        for _ in 0..5 {
+            vm.step().unwrap();
+        }
+
+        assert_eq!(vm.cpu.x[2] as i64, -5, "neg must subtract from XZR, not SP");
+        assert_eq!(vm.cpu.x[3], 0, "orr with XZR sources must yield 0");
+        assert_eq!(vm.mem.read_u64(0x2000).unwrap(), 0, "str XZR must store 0");
+        assert_eq!(vm.cpu.x[4], 0, "ldr must observe the stored zero");
+        assert_eq!(vm.cpu.x[5], 0x1234_5678, "add-immediate still reads SP");
+        assert_eq!(vm.cpu.sp, 0x1234_5678, "SP must not be clobbered");
     }
 
     // --- M4: memory syscalls ------------------------------------------------

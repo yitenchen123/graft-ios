@@ -23,6 +23,7 @@ rm -rf .lz4tree
 mkdir -p .lz4tree/bin .lz4tree/lib .lz4tree/etc
 
 cp hello.elf .lz4tree/bin/hello
+cp hello_big.elf .lz4tree/bin/hello_big
 cp dyn.so .lz4tree/lib/libc.so
 printf 'graft\n' > .lz4tree/etc/small.txt
 
@@ -76,4 +77,4 @@ PY
     system-lz4-full.erofs .lz4tree
 
 rm -rf .lz4tree
-ls -l system-lz4.erofs
+ls -l system-lz4.erofs system-lz4-bigpcl.erofs system-lz4-full.erofs
