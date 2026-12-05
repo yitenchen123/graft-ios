@@ -32,6 +32,7 @@ pub mod loader;
 pub mod mem;
 pub mod package;
 pub mod symbols;
+pub mod vfs;
 pub mod xmem;
 
 /// Semantic version of the runtime core, surfaced to Swift via FFI.

@@ -359,21 +359,32 @@ pub unsafe extern "C" fn graft_boot_guest(
             .to_str()
             .map_err(|_| (-1, "路径不是 UTF-8".to_string()))?;
         let data = std::fs::read(p).map_err(|e| (-2, format!("读取镜像失败: {e}")))?;
-        let fs = crate::image::Erofs::open(&data).map_err(|e| (-3, image_error_label(&e)))?;
-        let chosen = GUEST_PROGRAMS
-            .iter()
-            .find(|path| fs.exists(path))
-            .ok_or_else(|| (-4, "镜像内未找到 /system/bin/{init,hello,sh}".to_string()))?;
-        program = (*chosen).to_string();
-        let elf = fs
-            .read_path(chosen)
-            .map_err(|e| (-4, image_error_label(&e)))?;
+        let elf = {
+            let fs = crate::image::Erofs::open(&data).map_err(|e| (-3, image_error_label(&e)))?;
+            let chosen = GUEST_PROGRAMS
+                .iter()
+                .find(|path| fs.exists(path))
+                .ok_or_else(|| (-4, "镜像内未找到 /system/bin/{init,hello,sh}".to_string()))?;
+            program = (*chosen).to_string();
+            fs.read_path(chosen)
+                .map_err(|e| (-4, image_error_label(&e)))?
+        };
         // Link the DT_NEEDED graph against libraries read from the same image,
         // so a real dynamically linked Android init is not rejected as
         // "unresolved symbol".
-        let provider = crate::link::ErofsProvider(&fs);
-        let mut linked = crate::link::link(&elf, &provider)
-            .map_err(|e| (-5, format!("链接/装载失败: {e:?}")))?;
+        let mut linked = {
+            let fs = crate::image::Erofs::open(&data).map_err(|e| (-3, image_error_label(&e)))?;
+            let provider = crate::link::ErofsProvider(&fs);
+            crate::link::link(&elf, &provider)
+                .map_err(|e| (-5, format!("链接/装载失败: {e:?}")))?
+        };
+        // Mount the image as the guest root so openat()/stat()/getdents64() see
+        // real Android paths instead of a hard-coded fd table.
+        linked
+            .vm
+            .fs
+            .mount("/", Box::new(crate::vfs::ErofsSource::from_vec(data)), true);
+        linked.vm.exe_path = program.clone();
         entry = linked.vm.cpu.pc;
         linked
             .vm

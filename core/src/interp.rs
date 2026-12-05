@@ -877,10 +877,179 @@ impl Vm {
             SYS_OPENAT => {
                 // openat(dirfd, pathname, flags, mode) — decode NUL-terminated path.
                 let path = self.read_cstring(a1)?;
-                self.cpu.x[0] = self.fs.open(&path) as u64;
+                self.cpu.x[0] = self.fs.open_at(a0 as i64, &path, a2) as u64;
             }
             SYS_CLOSE => {
                 self.cpu.x[0] = self.fs.close(a0) as u64;
+            }
+            SYS_DUP | SYS_DUP3 => {
+                self.cpu.x[0] = self.fs.dup(a0) as u64;
+            }
+            SYS_FCNTL => {
+                // F_GETFL/F_SETFL are accepted as no-ops; descriptors are always
+                // in the state the guest expects.
+                self.cpu.x[0] = 0;
+            }
+            SYS_PIPE2 => {
+                let (r, w) = self.fs.pipe2();
+                if r < 0 {
+                    self.cpu.x[0] = r as u64;
+                } else {
+                    self.mem.write(a0, &r.to_le_bytes())?;
+                    self.mem.write(a0 + 4, &w.to_le_bytes())?;
+                    self.cpu.x[0] = 0;
+                }
+            }
+            SYS_SOCKETPAIR => {
+                // socketpair(domain, type, protocol, sv[2])
+                let (x, y) = self.fs.socketpair();
+                if x < 0 {
+                    self.cpu.x[0] = x as u64;
+                } else {
+                    self.mem.write(a3, &x.to_le_bytes())?;
+                    self.mem.write(a3 + 4, &y.to_le_bytes())?;
+                    self.cpu.x[0] = 0;
+                }
+            }
+            SYS_EVENTFD2 => {
+                self.cpu.x[0] = self.fs.eventfd2() as u64;
+            }
+            SYS_EPOLL_CREATE1 => {
+                self.cpu.x[0] = self.fs.epoll_create1() as u64;
+            }
+            SYS_EPOLL_CTL => {
+                // epoll_ctl(epfd, op, fd, event) — event is a packed 12-byte
+                // struct: u32 events at +0, u64 data at +4.
+                let events = if a3 != 0 { self.mem.read_u32(a3)? } else { 0 };
+                let data = if a3 != 0 { self.mem.read_u64(a3 + 4)? } else { 0 };
+                self.cpu.x[0] = self.fs.epoll_ctl(a0, a1, a2, events, data) as u64;
+            }
+            SYS_EPOLL_PWAIT => {
+                // epoll_pwait(epfd, events, maxevents, timeout, sigmask)
+                let max = (a2 as usize).min(1024);
+                match self.fs.epoll_ready(a0, max) {
+                    Ok(ready) => {
+                        let mut buf = Vec::with_capacity(ready.len() * 12);
+                        for (events, data) in &ready {
+                            buf.extend_from_slice(&events.to_le_bytes());
+                            buf.extend_from_slice(&data.to_le_bytes());
+                        }
+                        if !buf.is_empty() {
+                            self.mem.write(a1, &buf)?;
+                        }
+                        self.cpu.x[0] = ready.len() as u64;
+                    }
+                    Err(e) => self.cpu.x[0] = e as u64,
+                }
+            }
+            SYS_PREAD64 => {
+                match self.fs.pread(a0, a2 as usize, Some(a3)) {
+                    Ok(data) => {
+                        if !data.is_empty() {
+                            self.mem.write(a1, &data)?;
+                        }
+                        self.cpu.x[0] = data.len() as u64;
+                    }
+                    Err(e) => self.cpu.x[0] = e as u64,
+                }
+            }
+            SYS_PWRITE64 => {
+                let data = self.mem.read(a1, a2 as usize)?;
+                self.cpu.x[0] = self.fs.pwrite(a0, &data, a3) as u64;
+            }
+            SYS_FSTAT => {
+                match self.fs.fstat(a0) {
+                    Ok(st) => {
+                        self.mem.write(a1, &st.encode())?;
+                        self.cpu.x[0] = 0;
+                    }
+                    Err(e) => self.cpu.x[0] = e as u64,
+                }
+            }
+            SYS_NEWFSTATAT => {
+                // newfstatat(dirfd, path, statbuf, flags)
+                let path = self.read_cstring(a1)?;
+                match self.fs.stat_path(&path) {
+                    Ok(st) => {
+                        self.mem.write(a2, &st.encode())?;
+                        self.cpu.x[0] = 0;
+                    }
+                    Err(e) => self.cpu.x[0] = e as u64,
+                }
+            }
+            SYS_STATFS => {
+                // statfs(path, buf): report a fixed 4 KiB-block tmpfs so the
+                // guest's "is there space" checks succeed.
+                let mut buf = [0u8; 120];
+                buf[0..8].copy_from_slice(&0x0102_1994u64.to_le_bytes()); // f_type
+                buf[8..16].copy_from_slice(&4096u64.to_le_bytes()); // f_bsize
+                buf[16..24].copy_from_slice(&(1u64 << 20).to_le_bytes()); // f_blocks
+                buf[24..32].copy_from_slice(&(1u64 << 19).to_le_bytes()); // f_bfree
+                buf[32..40].copy_from_slice(&(1u64 << 19).to_le_bytes()); // f_bavail
+                buf[40..48].copy_from_slice(&(1u64 << 20).to_le_bytes()); // f_files
+                buf[48..56].copy_from_slice(&(1u64 << 19).to_le_bytes()); // f_ffree
+                buf[56..64].copy_from_slice(&255u64.to_le_bytes()); // f_namelen
+                self.mem.write(a1, &buf)?;
+                self.cpu.x[0] = 0;
+            }
+            SYS_GETDENTS64 => {
+                match self.fs.getdents64(a0, a2 as usize) {
+                    Ok(buf) => {
+                        if !buf.is_empty() {
+                            self.mem.write(a1, &buf)?;
+                        }
+                        self.cpu.x[0] = buf.len() as u64;
+                    }
+                    Err(e) => self.cpu.x[0] = e as u64,
+                }
+            }
+            SYS_SENDTO => {
+                // sendto(fd, buf, len, flags, addr, addrlen) — address ignored.
+                let data = self.mem.read(a1, a2 as usize)?;
+                self.cpu.x[0] = self.fs.write(a0, &data, &mut self.output) as u64;
+            }
+            SYS_RECVFROM => {
+                // recvfrom(fd, buf, len, flags, addr, addrlen)
+                match self.fs.read(a0, a2 as usize) {
+                    Ok(data) => {
+                        if !data.is_empty() {
+                            self.mem.write(a1, &data)?;
+                        }
+                        self.cpu.x[0] = data.len() as u64;
+                    }
+                    Err(e) => self.cpu.x[0] = e as u64,
+                }
+            }
+            SYS_FUTEX => {
+                // futex(uaddr, op, val, ...). The guest is single-threaded, so
+                // there is nobody to wake us: WAIT returns 0 when the word
+                // still matches (treated as an immediate wake) and EAGAIN
+                // otherwise, which keeps a lone thread from deadlocking while
+                // still failing fast on a lost wakeup.
+                const FUTEX_WAIT: u64 = 0;
+                const FUTEX_WAKE: u64 = 1;
+                const FUTEX_WAIT_BITSET: u64 = 9;
+                const FUTEX_WAKE_BITSET: u64 = 10;
+                let op = a1 & 0x7f;
+                let ret = match op {
+                    FUTEX_WAIT | FUTEX_WAIT_BITSET => {
+                        let current = self.mem.read_u32(a0)?;
+                        if current as u64 != a2 {
+                            EAGAIN
+                        } else {
+                            0
+                        }
+                    }
+                    FUTEX_WAKE | FUTEX_WAKE_BITSET => 0,
+                    _ => ENOSYS,
+                };
+                self.cpu.x[0] = ret as u64;
+            }
+            SYS_CLONE => {
+                // Real threads need a shared guest address space, which this
+                // single-Vm model does not have yet. Fail loudly instead of
+                // pretending a thread started.
+                self.cpu.x[0] = ENOSYS as u64;
             }
             SYS_EXIT | SYS_EXIT_GROUP => {
                 self.exited = Some(a0 as i32);
@@ -956,13 +1125,18 @@ impl Vm {
             }
             SYS_READLINKAT => {
                 let path = self.read_cstring(a1)?;
-                if path == "/proc/self/exe" {
-                    let target = self.exe_path.clone();
-                    let n = (a3 as usize).min(target.len());
-                    self.mem.write(a2, &target.as_bytes()[..n])?;
-                    self.cpu.x[0] = n as u64;
+                let target = if path == "/proc/self/exe" {
+                    Some(self.exe_path.clone())
                 } else {
-                    self.cpu.x[0] = ENOENT as u64;
+                    self.fs.readlink(&path)
+                };
+                match target {
+                    Some(target) => {
+                        let n = (a3 as usize).min(target.len());
+                        self.mem.write(a2, &target.as_bytes()[..n])?;
+                        self.cpu.x[0] = n as u64;
+                    }
+                    None => self.cpu.x[0] = ENOENT as u64,
                 }
             }
             _ => {
