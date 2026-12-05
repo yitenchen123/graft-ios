@@ -157,7 +157,7 @@ impl BlockEngine {
             let stops = matches!(
                 decoded,
                 Insn::Svc(_) | Insn::Ret(_) | Insn::Branch { .. }
-                    | Insn::BranchCond { .. } | Insn::Cb { .. }
+                    | Insn::BranchCond { .. } | Insn::Cb { .. } | Insn::BranchReg { .. }
             );
             if matches!(decoded, Insn::Svc(_)) {
                 syscall_boundary = true;

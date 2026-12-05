@@ -54,14 +54,22 @@ pub fn classify(word: u32) -> Option<PassthroughStop> {
         Insn::Ret(_) | Insn::Branch { .. } | Insn::BranchCond { .. } | Insn::Cb { .. } => {
             Some(PassthroughStop::Branch)
         }
-        Insn::LoadStore { .. } => Some(PassthroughStop::Memory),
+        Insn::LoadStore { .. }
+        | Insn::LoadStorePair { .. }
+        | Insn::LoadStoreReg { .. }
+        | Insn::LoadStoreUnscaled { .. } => Some(PassthroughStop::Memory),
+        Insn::BranchReg { .. } => Some(PassthroughStop::Branch),
+        Insn::LoadLiteral { .. } | Insn::SystemReg { .. } => Some(PassthroughStop::Unknown),
         // ADR/ADRP are PC-relative: copying them verbatim to a different host
         // PC yields a wrong guest address. The old code classified them as
         // native — a false passthrough. Treat them as a boundary here; the
         // PC-aware compiler in `codegen` re-encodes them when safe.
         Insn::Adr { .. } => Some(PassthroughStop::Unknown),
         Insn::Nop | Insn::Mov { .. } | Insn::LogicalReg { .. }
-        | Insn::AddSub { .. } | Insn::AddSubReg { .. } => None,
+        | Insn::AddSub { .. } | Insn::AddSubReg { .. }
+        | Insn::Bitfield { .. } | Insn::MulAdd { .. }
+        | Insn::MulLong { .. } | Insn::MulHigh { .. } | Insn::LogicalImm { .. }
+        | Insn::CondSelect { .. } | Insn::Div { .. } => None,
     }
 }
 

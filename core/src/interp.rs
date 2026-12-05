@@ -109,6 +109,8 @@ pub struct Vm {
     pub rng: u64,
     /// Path reported by `readlink("/proc/self/exe")`.
     pub exe_path: String,
+    /// TLS thread pointer (`TPIDR_EL0`), which bionic reads on every TLS access.
+    pub tls: u64,
 }
 
 impl Default for Vm {
@@ -132,6 +134,7 @@ impl Vm {
             steps: 0,
             rng: 0x9E37_79B9_7F4A_7C15,
             exe_path: "/system/bin/init".to_string(),
+            tls: 0,
         }
     }
 
@@ -178,22 +181,34 @@ impl Vm {
                 };
                 write_reg(&mut self.cpu, rd as u8, val, sf);
             }
-            Insn::LogicalReg { sf, opc, shift, rn, rm, rd } => {
-                if shift != 0 {
-                    return Err(InterpError::Unsupported("shifted logical register"));
-                }
+            Insn::LogicalReg { sf, opc, shift, imm6, rn, rm, rd } => {
                 // In logical instructions, register 31 is XZR (not SP).
                 // ORR Rd, XZR, Rm is the canonical MOV-register alias.
                 let a = if rn == 31 { 0 } else { read_reg(&self.cpu, rn as u8, sf) };
-                let b = if rm == 31 { 0 } else { read_reg(&self.cpu, rm as u8, sf) };
+                let b = if rm == 31 {
+                    0
+                } else {
+                    apply_shift(read_reg(&self.cpu, rm as u8, sf), shift, imm6, sf)
+                };
                 let val = match opc {
                     0 => a & b,            // AND
                     1 => a | b,            // ORR (also the MOV register alias when rn==31)
                     2 => a ^ b,            // EOR
-                    3 => !(a & b),         // ANDS/BIC family (approximated)
+                    3 => !(a & b),         // BIC/BICS family
                     _ => unreachable!(),
                 };
-                write_reg(&mut self.cpu, rd as u8, val, sf);
+                let val = truncate(val, sf);
+                // In logical instructions Rd==31 is XZR (discard), never SP.
+                if rd != 31 {
+                    write_reg(&mut self.cpu, rd as u8, val, sf);
+                }
+                if opc == 3 {
+                    // ANDS sets N/Z, clears C/V.
+                    self.cpu.n = sign_bit(val, sf);
+                    self.cpu.z = val == 0;
+                    self.cpu.c = false;
+                    self.cpu.v = false;
+                }
             }
             Insn::Adr { adrp, rd, imm } => {
                 let base = if adrp { pc & !0xfff } else { pc };
@@ -203,30 +218,219 @@ impl Vm {
             Insn::AddSub { sf, sub, set_flags, imm12, shift, rn, rd } => {
                 let a = read_reg(&self.cpu, rn as u8, sf);
                 let b = (imm12 as u64) << (shift * 12);
-                let result = if sub { a.wrapping_sub(b) } else { a.wrapping_add(b) };
-                write_reg(&mut self.cpu, rd as u8, result, sf);
+                let result = truncate(if sub { a.wrapping_sub(b) } else { a.wrapping_add(b) }, sf);
+                if !(set_flags && rd == 31) {
+                    write_reg(&mut self.cpu, rd as u8, result, sf);
+                }
                 if set_flags {
-                    self.cpu.n = (result as i64) < 0;
-                    self.cpu.z = result == 0;
-                    self.cpu.c = if sub { a >= b } else { result < a };
-                    self.cpu.v = false;
+                    set_add_sub_flags(&mut self.cpu, a, b, result, sub, sf);
                 }
             }
             Insn::AddSubReg { sf, sub, set_flags, shift, rm, imm6, rn, rd } => {
-                if shift != 0 || imm6 != 0 {
-                    return Err(InterpError::Unsupported("shifted add/sub register"));
+                let a = read_reg(&self.cpu, rn as u8, sf);
+                let b = apply_shift(read_reg(&self.cpu, rm as u8, sf), shift, imm6, sf);
+                let result = if sub { a.wrapping_sub(b) } else { a.wrapping_add(b) };
+                let result = truncate(result, sf);
+                // CMP/CMN are SUBS/ADDS with Rd==31: set flags, discard result.
+                if !(set_flags && rd == 31) {
+                    write_reg(&mut self.cpu, rd as u8, result, sf);
                 }
+                if set_flags {
+                    set_add_sub_flags(&mut self.cpu, a, b, result, sub, sf);
+                }
+            }
+            Insn::LoadStorePair { load, sf, pre, post, imm, rt, rt2, rn } => {
+                let scale = if sf { 8u64 } else { 4 };
+                let base = if rn == 31 { self.cpu.sp } else { self.cpu.x[rn as usize] };
+                let addr = if post { base } else { base.wrapping_add(imm as u64) };
+                if load {
+                    let raw = self.mem.read(addr, scale as usize)?;
+                    let mut buf = [0u8; 8];
+                    buf[..raw.len()].copy_from_slice(&raw);
+                    write_reg(&mut self.cpu, rt as u8, u64::from_le_bytes(buf), sf);
+                    let raw2 = self.mem.read(addr.wrapping_add(scale), scale as usize)?;
+                    let mut buf2 = [0u8; 8];
+                    buf2[..raw2.len()].copy_from_slice(&raw2);
+                    write_reg(&mut self.cpu, rt2 as u8, u64::from_le_bytes(buf2), sf);
+                } else {
+                    let v1 = read_reg(&self.cpu, rt as u8, sf).to_le_bytes();
+                    self.mem.write(addr, &v1[..scale as usize])?;
+                    let v2 = read_reg(&self.cpu, rt2 as u8, sf).to_le_bytes();
+                    self.mem.write(addr.wrapping_add(scale), &v2[..scale as usize])?;
+                }
+                if pre || post {
+                    let new_base = base.wrapping_add(imm as u64);
+                    if rn == 31 {
+                        self.cpu.sp = new_base;
+                    } else {
+                        self.cpu.x[rn as usize] = new_base;
+                    }
+                }
+            }
+            Insn::LoadStoreReg { store, size, rn, rt, rm, option, scale } => {
+                let width = 1u64 << size;
+                let base = if rn == 31 { self.cpu.sp } else { self.cpu.x[rn as usize] };
+                let raw_index = self.cpu.x[rm as usize];
+                let mut index = match option {
+                    0b010 => raw_index & 0xffff_ffff,       // UXTW
+                    0b110 => (raw_index as u32 as i32) as i64 as u64, // SXTW
+                    0b111 => raw_index,                     // SXTX
+                    _ => raw_index,                         // LSL (011)
+                };
+                if scale {
+                    index = index.wrapping_shl(size);
+                }
+                let addr = base.wrapping_add(index);
+                if store {
+                    let val = read_reg(&self.cpu, rt as u8, size == 3).to_le_bytes();
+                    self.mem.write(addr, &val[..width as usize])?;
+                } else {
+                    let raw = self.mem.read(addr, width as usize)?;
+                    let mut buf = [0u8; 8];
+                    buf[..raw.len()].copy_from_slice(&raw);
+                    write_reg(&mut self.cpu, rt as u8, u64::from_le_bytes(buf), size == 3);
+                }
+            }
+            Insn::Bitfield { sf, opc, immr, imms, rn, rd } => {
+                let src = read_reg(&self.cpu, rn as u8, sf);
+                let dst = read_reg(&self.cpu, rd as u8, sf);
+                let val = bitfield_value(sf, opc, immr, imms, src, dst);
+                write_reg(&mut self.cpu, rd as u8, val, sf);
+            }
+            Insn::MulAdd { sf, sub, rm, ra, rn, rd } => {
                 let a = read_reg(&self.cpu, rn as u8, sf);
                 let b = read_reg(&self.cpu, rm as u8, sf);
-                let result = if sub { a.wrapping_sub(b) } else { a.wrapping_add(b) };
-                write_reg(&mut self.cpu, rd as u8, result, sf);
-                if set_flags {
-                    self.cpu.n = (result as i64) < 0;
-                    self.cpu.z = result == 0;
-                    self.cpu.c = if sub { a >= b } else { result < a };
+                let acc = read_reg(&self.cpu, ra as u8, sf);
+                let prod = a.wrapping_mul(b);
+                let val = if sub { acc.wrapping_sub(prod) } else { acc.wrapping_add(prod) };
+                write_reg(&mut self.cpu, rd as u8, truncate(val, sf), sf);
+            }
+            Insn::MulLong { signed, sub, rm, ra, rn, rd } => {
+                let a = read_reg(&self.cpu, rn as u8, false);
+                let b = read_reg(&self.cpu, rm as u8, false);
+                let acc = read_reg(&self.cpu, ra as u8, true);
+                let prod = if signed {
+                    ((a as u32 as i32 as i64).wrapping_mul(b as u32 as i32 as i64)) as u64
+                } else {
+                    (a & 0xffff_ffff).wrapping_mul(b & 0xffff_ffff)
+                };
+                let val = if sub { acc.wrapping_sub(prod) } else { acc.wrapping_add(prod) };
+                write_reg(&mut self.cpu, rd as u8, val, true);
+            }
+            Insn::MulHigh { signed, rm, rn, rd } => {
+                let a = read_reg(&self.cpu, rn as u8, true);
+                let b = read_reg(&self.cpu, rm as u8, true);
+                let val = if signed {
+                    (((a as i64 as i128) * (b as i64 as i128)) >> 64) as u64
+                } else {
+                    (((a as u128) * (b as u128)) >> 64) as u64
+                };
+                write_reg(&mut self.cpu, rd as u8, val, true);
+            }
+            Insn::LogicalImm { sf, opc, n, immr, imms, rn, rd } => {
+                let a = read_reg(&self.cpu, rn as u8, sf);
+                let mask = decode_bitmask_immediate(sf, n, imms, immr);
+                let val = match opc {
+                    0 => a & mask,
+                    1 => a | mask,
+                    2 => a ^ mask,
+                    _ => a & mask, // ANDS
+                };
+                if rd != 31 {
+                    write_reg(&mut self.cpu, rd as u8, truncate(val, sf), sf);
+                }
+                if opc == 3 {
+                    self.cpu.n = sign_bit(val, sf);
+                    self.cpu.z = truncate(val, sf) == 0;
+                    self.cpu.c = false;
                     self.cpu.v = false;
                 }
             }
+            Insn::LoadStoreUnscaled { store, signed, size, pre, post, imm, rn, rt } => {
+                let scale = 1u64 << size;
+                let base = if rn == 31 { self.cpu.sp } else { self.cpu.x[rn as usize] };
+                let addr = if post { base } else { base.wrapping_add(imm as u64) };
+                if store {
+                    let val = read_reg(&self.cpu, rt as u8, size == 3);
+                    self.mem.write(addr, &val.to_le_bytes()[..scale as usize])?;
+                } else {
+                    let raw = self.mem.read(addr, scale as usize)?;
+                    let mut buf = [0u8; 8];
+                    buf[..raw.len()].copy_from_slice(&raw);
+                    let mut val = u64::from_le_bytes(buf);
+                    if signed && size < 3 {
+                        let shift = 64 - (size + 1) * 8;
+                        val = (((val << shift) as i64) >> shift) as u64;
+                    }
+                    write_reg(&mut self.cpu, rt as u8, val, size == 3);
+                }
+                if pre || post {
+                    let new_base = base.wrapping_add(imm as u64);
+                    if rn == 31 {
+                        self.cpu.sp = new_base;
+                    } else {
+                        self.cpu.x[rn as usize] = new_base;
+                    }
+                }
+            }
+            Insn::CondSelect { sf, op, op2, cond, rm, rn, rd } => {
+                let a = read_reg(&self.cpu, rn as u8, sf);
+                let b = read_reg(&self.cpu, rm as u8, sf);
+                let val = if condition(&self.cpu, cond) {
+                    a
+                } else {
+                    match (op, op2) {
+                        (0, 0) => b,                    // CSEL
+                        (0, 1) => b.wrapping_add(1),    // CSINC
+                        (1, 0) => !b,                   // CSINV
+                        _ => b.wrapping_neg(),          // CSNEG
+                    }
+                };
+                write_reg(&mut self.cpu, rd as u8, truncate(val, sf), sf);
+            }
+            Insn::Div { sf, signed, rm, rn, rd } => {
+                let a = read_reg(&self.cpu, rn as u8, sf);
+                let b = read_reg(&self.cpu, rm as u8, sf);
+                let val = if b == 0 {
+                    0
+                } else if signed {
+                    if sf {
+                        (a as i64).checked_div(b as i64).unwrap_or(a as i64) as u64
+                    } else {
+                        let sa = a as u32 as i32 as i64;
+                        let sb = b as u32 as i32 as i64;
+                        sa.checked_div(sb).unwrap_or(sa) as u64
+                    }
+                } else {
+                    a / b
+                };
+                write_reg(&mut self.cpu, rd as u8, truncate(val, sf), sf);
+            }
+            Insn::BranchReg { link, rn } => {
+                if link {
+                    self.cpu.x[30] = pc.wrapping_add(4);
+                }
+                next = if rn == 31 { 0 } else { self.cpu.x[rn as usize] };
+            }
+            Insn::LoadLiteral { sf, imm, rt } => {
+                let addr = (pc as i64 + imm) as u64;
+                let scale = if sf { 8 } else { 4 };
+                let raw = self.mem.read(addr, scale)?;
+                let mut buf = [0u8; 8];
+                buf[..raw.len()].copy_from_slice(&raw);
+                write_reg(&mut self.cpu, rt as u8, u64::from_le_bytes(buf), sf);
+            }
+            Insn::SystemReg { msr, reg, rt } => match (msr, reg) {
+                (true, 0) => self.tls = read_reg(&self.cpu, rt as u8, true),
+                (false, 0) => write_reg(&mut self.cpu, rt as u8, self.tls, true),
+                (false, 1) => {
+                    // CNTVCT_EL0: synthetic counter derived from executed steps.
+                    let v = 1_700_000_000u64.wrapping_mul(1_000_000).wrapping_add(self.steps);
+                    write_reg(&mut self.cpu, rt as u8, v, true);
+                }
+                (false, 2) => write_reg(&mut self.cpu, rt as u8, 1_000_000, true),
+                _ => {}
+            },
             Insn::Svc(imm) => {
                 if imm != 0 {
                     return Err(InterpError::Unsupported("svc with imm != 0"));
@@ -685,11 +889,35 @@ impl Vm {
 pub enum Insn {
     Mov { sf: bool, opc: u32, hw: u32, rd: u32, imm16: u32 },
     /// Logical (shifted register) op — ORR with Rn==31 is the MOV register alias.
-    LogicalReg { sf: bool, opc: u32, shift: u32, rn: u32, rm: u32, rd: u32 },
+    LogicalReg { sf: bool, opc: u32, shift: u32, imm6: u32, rn: u32, rm: u32, rd: u32 },
     Adr { adrp: bool, rd: u32, imm: i64 },
     AddSub { sf: bool, sub: bool, set_flags: bool, imm12: u32, shift: u32, rn: u32, rd: u32 },
     /// ADD/SUB (shifted register) — required by virtually every real guest.
     AddSubReg { sf: bool, sub: bool, set_flags: bool, shift: u32, rm: u32, imm6: u32, rn: u32, rd: u32 },
+    /// LDP/STP, 32/64-bit, signed offset / pre-index / post-index.
+    LoadStorePair { load: bool, sf: bool, pre: bool, post: bool, imm: i64, rt: u32, rt2: u32, rn: u32 },
+    /// LDR/STR (register offset), zero-extend loads.
+    LoadStoreReg { store: bool, size: u32, rn: u32, rt: u32, rm: u32, option: u32, scale: bool },
+    /// UBFM/SBFM/BFM — the encoding behind MOV/LSL/LSR/ASR/UBFX/SBFX.
+    Bitfield { sf: bool, opc: u32, immr: u32, imms: u32, rn: u32, rd: u32 },
+    /// MADD/MSUB.
+    MulAdd { sf: bool, sub: bool, rm: u32, ra: u32, rn: u32, rd: u32 },
+    /// SMADDL/UMADDL/SMSUBL/UMSUBL (32x32 → 64, add/sub).
+    MulLong { signed: bool, sub: bool, rm: u32, ra: u32, rn: u32, rd: u32 },
+    /// SMULH/UMULH (high 64 bits of a 64x64 product).
+    MulHigh { signed: bool, rm: u32, rn: u32, rd: u32 },
+    /// AND/ORR/EOR/ANDS (immediate).
+    LogicalImm { sf: bool, opc: u32, n: u32, immr: u32, imms: u32, rn: u32, rd: u32 },
+    /// LDUR/STUR and pre/post-index single load/store (imm9).
+    LoadStoreUnscaled { store: bool, signed: bool, size: u32, pre: bool, post: bool, imm: i64, rn: u32, rt: u32 },
+    /// CSEL/CSINC/CSINV/CSNEG.
+    CondSelect { sf: bool, op: u32, op2: u32, cond: u32, rm: u32, rn: u32, rd: u32 },
+    /// UDIV/SDIV.
+    Div { sf: bool, signed: bool, rm: u32, rn: u32, rd: u32 },
+    /// BR/BLR.
+    BranchReg { link: bool, rn: u32 },
+    /// LDR (literal).
+    LoadLiteral { sf: bool, imm: i64, rt: u32 },
     Svc(u32),
     Nop,
     Ret(u32),
@@ -697,6 +925,8 @@ pub enum Insn {
     BranchCond { cond: u32, imm: i64 },
     Cb { nonzero: bool, rt: u32, imm: i64 },
     LoadStore { store: bool, size: u32, imm12: u32, rn: u32, rt: u32 },
+    /// MRS/MSR of the system registers bionic touches (TPIDR_EL0, counters).
+    SystemReg { msr: bool, reg: u32, rt: u32 },
 }
 
 fn sign_extend(value: u64, bits: u32) -> i64 {
@@ -723,6 +953,7 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             sf: (insn >> 31) & 1 == 1,
             opc: (insn >> 29) & 0x3,
             shift: (insn >> 22) & 0x3,
+            imm6: (insn >> 10) & 0x3f,
             rn: (insn >> 5) & 0x1f,
             rm: (insn >> 16) & 0x1f,
             rd: insn & 0x1f,
@@ -766,8 +997,8 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
     if insn & 0xffe0001f == 0xd4000001 {
         return Ok(Insn::Svc((insn >> 5) & 0xffff));
     }
-    if insn == 0xd503201f {
-        return Ok(Insn::Nop);
+    if matches!(insn, 0xd503201f | 0xd5033f9f | 0xd5033fbf | 0xd5033fdf) {
+        return Ok(Insn::Nop); // NOP / DSB / DMB / ISB
     }
     // RET
     if insn & 0xfffffc1f == 0xd65f0000 {
@@ -805,7 +1036,286 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             rt: insn & 0x1f,
         });
     }
+    // LDP / STP (integer), signed offset / pre-index / post-index.
+    if insn & 0x3a000000 == 0x28000000 {
+        let opc = (insn >> 30) & 0x3;
+        let mode = (insn >> 23) & 0x3;
+        let sf = opc == 2;
+        let scale = if sf { 8i64 } else { 4 };
+        return Ok(Insn::LoadStorePair {
+            load: (insn >> 22) & 1 == 1,
+            sf,
+            // Pair addressing modes (bits 24:23): 0=no-allocate, 1=post-index,
+            // 2=signed offset, 3=pre-index.
+            pre: mode == 3,
+            post: mode == 1,
+            imm: sign_extend(((insn >> 15) & 0x7f) as u64, 7) * scale,
+            rt: insn & 0x1f,
+            rt2: (insn >> 10) & 0x1f,
+            rn: (insn >> 5) & 0x1f,
+        });
+    }
+    // LDR / STR (register offset), zero-extending loads.
+    if insn & 0x3f200c00 == 0x38200800 {
+        let opc = (insn >> 22) & 0x3;
+        if opc <= 1 {
+            return Ok(Insn::LoadStoreReg {
+                store: opc == 0,
+                size: (insn >> 30) & 0x3,
+                rn: (insn >> 5) & 0x1f,
+                rt: insn & 0x1f,
+                rm: (insn >> 16) & 0x1f,
+                option: (insn >> 13) & 0x7,
+                scale: (insn >> 12) & 1 == 1,
+            });
+        }
+    }
+    // Bitfield: sf opc 100110 N immr imms Rn Rd.
+    if insn & 0x1f800000 == 0x13000000 && (insn >> 22) & 1 == (insn >> 31) & 1 {
+        return Ok(Insn::Bitfield {
+            sf: (insn >> 31) & 1 == 1,
+            opc: (insn >> 29) & 0x3,
+            immr: (insn >> 16) & 0x3f,
+            imms: (insn >> 10) & 0x3f,
+            rn: (insn >> 5) & 0x1f,
+            rd: insn & 0x1f,
+        });
+    }
+    // Data-processing (3 source): MADD/MSUB, long multiply, high multiply.
+    if insn & 0x1f000000 == 0x1b000000 {
+        let op = (insn >> 21) & 0x7;
+        let rm = (insn >> 16) & 0x1f;
+        let ra = (insn >> 10) & 0x1f;
+        let rn = (insn >> 5) & 0x1f;
+        let rd = insn & 0x1f;
+        let sub = (insn >> 15) & 1 == 1;
+        match op {
+            0 => {
+                return Ok(Insn::MulAdd {
+                    sf: (insn >> 31) & 1 == 1,
+                    sub,
+                    rm,
+                    ra,
+                    rn,
+                    rd,
+                })
+            }
+            1 | 5 => return Ok(Insn::MulLong { signed: op == 1, sub, rm, ra, rn, rd }),
+            2 | 6 => return Ok(Insn::MulHigh { signed: op == 2, rm, rn, rd }),
+            _ => {}
+        }
+    }
+    // Logical (immediate): sf opc 100100 N immr imms Rn Rd.
+    if insn & 0x1f800000 == 0x12000000 {
+        return Ok(Insn::LogicalImm {
+            sf: (insn >> 31) & 1 == 1,
+            opc: (insn >> 29) & 0x3,
+            n: (insn >> 22) & 1,
+            immr: (insn >> 16) & 0x3f,
+            imms: (insn >> 10) & 0x3f,
+            rn: (insn >> 5) & 0x1f,
+            rd: insn & 0x1f,
+        });
+    }
+    // LDUR/STUR and pre/post-index single load/store (imm9).
+    if insn & 0x3b200000 == 0x38000000 {
+        let opc = (insn >> 22) & 0x3;
+        if opc != 3 {
+            let mode = (insn >> 10) & 0x3;
+            return Ok(Insn::LoadStoreUnscaled {
+                store: opc == 0,
+                signed: opc >= 2,
+                size: (insn >> 30) & 0x3,
+                pre: mode == 3,
+                post: mode == 1,
+                imm: sign_extend(((insn >> 12) & 0x1ff) as u64, 9),
+                rn: (insn >> 5) & 0x1f,
+                rt: insn & 0x1f,
+            });
+        }
+    }
+    // CSEL / CSINC / CSINV / CSNEG.
+    if insn & 0x3fe00000 == 0x1a800000 {
+        return Ok(Insn::CondSelect {
+            sf: (insn >> 31) & 1 == 1,
+            op: (insn >> 30) & 1,
+            op2: (insn >> 10) & 1,
+            cond: (insn >> 12) & 0xf,
+            rm: (insn >> 16) & 0x1f,
+            rn: (insn >> 5) & 0x1f,
+            rd: insn & 0x1f,
+        });
+    }
+    // UDIV / SDIV.
+    if insn & 0x1fe0fc00 == 0x1ac00800 {
+        return Ok(Insn::Div {
+            sf: (insn >> 31) & 1 == 1,
+            signed: (insn >> 30) & 1 == 1,
+            rm: (insn >> 16) & 0x1f,
+            rn: (insn >> 5) & 0x1f,
+            rd: insn & 0x1f,
+        });
+    }
+    // BR / BLR.
+    if insn & 0xfffffc1f == 0xd61f0000 {
+        return Ok(Insn::BranchReg { link: false, rn: (insn >> 5) & 0x1f });
+    }
+    if insn & 0xfffffc1f == 0xd63f0000 {
+        return Ok(Insn::BranchReg { link: true, rn: (insn >> 5) & 0x1f });
+    }
+    // LDR (literal), 32/64-bit.
+    if insn & 0x3b000000 == 0x18000000 {
+        let opc = (insn >> 30) & 0x3;
+        if opc == 0 || opc == 1 {
+            return Ok(Insn::LoadLiteral {
+                sf: opc == 1,
+                imm: sign_extend(((insn >> 5) & 0x7ffff) as u64, 19) * 4,
+                rt: insn & 0x1f,
+            });
+        }
+    }
+    // MRS / MSR of the system registers bionic touches.
+    let sys = insn & 0xffff_ffe0;
+    let rt = insn & 0x1f;
+    match sys {
+        0xd53bd040 => return Ok(Insn::SystemReg { msr: false, reg: 0, rt }),
+        0xd51bd040 => return Ok(Insn::SystemReg { msr: true, reg: 0, rt }),
+        0xd53be040 => return Ok(Insn::SystemReg { msr: false, reg: 1, rt }),
+        0xd53be000 => return Ok(Insn::SystemReg { msr: false, reg: 2, rt }),
+        _ => {}
+    }
     Err(InterpError::InvalidInstruction(insn))
+}
+
+fn width_mask(sf: bool) -> u64 {
+    if sf {
+        u64::MAX
+    } else {
+        0xffff_ffff
+    }
+}
+
+fn truncate(v: u64, sf: bool) -> u64 {
+    v & width_mask(sf)
+}
+
+fn sign_bit(v: u64, sf: bool) -> bool {
+    v & (1u64 << (if sf { 63 } else { 31 })) != 0
+}
+
+fn apply_shift(val: u64, shift: u32, amount: u32, sf: bool) -> u64 {
+    let bits = if sf { 64 } else { 32 };
+    let m = width_mask(sf);
+    let v = val & m;
+    let amount = amount & (bits - 1);
+    match shift {
+        0 => {
+            if amount == 0 {
+                v
+            } else {
+                (v << amount) & m
+            }
+        }
+        1 => v >> amount,
+        2 => {
+            let sv = if sf { v as i64 } else { (v as u32 as i32) as i64 };
+            ((sv >> amount) as u64) & m
+        }
+        _ => {
+            if amount == 0 {
+                v
+            } else {
+                ((v >> amount) | (v << (bits - amount))) & m
+            }
+        }
+    }
+}
+
+fn set_add_sub_flags(cpu: &mut Cpu, a: u64, b: u64, result: u64, sub: bool, sf: bool) {
+    let m = width_mask(sf);
+    let sign = 1u64 << (if sf { 63 } else { 31 });
+    let a = a & m;
+    let b = b & m;
+    let r = result & m;
+    cpu.z = r == 0;
+    cpu.n = r & sign != 0;
+    if sub {
+        cpu.c = a >= b;
+        cpu.v = ((a ^ b) & (a ^ r) & sign) != 0;
+    } else {
+        let sum = a as u128 + b as u128;
+        cpu.c = if sf { sum > u64::MAX as u128 } else { sum > 0xffff_ffff };
+        cpu.v = ((a ^ r) & (b ^ r) & sign) != 0;
+    }
+}
+
+/// Bitfield extract/insert for UBFM (2), SBFM (0) and BFM (1).
+fn bitfield_value(sf: bool, opc: u32, immr: u32, imms: u32, src: u64, dst: u64) -> u64 {
+    let bits = if sf { 64 } else { 32 };
+    let m = width_mask(sf);
+    let immr = immr & (bits - 1);
+    let imms = imms & (bits - 1);
+    let v = src & m;
+    // UBFM/SBFM extract bits [imms:immr]; when imms < immr the field wraps
+    // around the top of the register, which is a rotate-right by `immr`.
+    let (field, field_bits) = if imms >= immr {
+        (v >> immr, imms - immr + 1)
+    } else {
+        (((v >> immr) | (v << (bits - immr))) & m, imms + 1)
+    };
+    let field_mask = if field_bits >= bits {
+        m
+    } else {
+        (1u64 << field_bits) - 1
+    };
+    match opc {
+        2 => field & field_mask, // UBFM
+        0 => {
+            // SBFM: sign-extend the extracted field.
+            let shift = 64 - field_bits;
+            (((field << shift) as i64) >> shift) as u64 & m
+        }
+        _ => (dst & !field_mask) | (field & field_mask), // BFM (approximation)
+    }
+}
+
+/// ARM `DecodeBitMasks` for logical-immediate instructions (AND/ORR/EOR/ANDS
+/// with N:immr:imms). Returns the replicated/rotated immediate.
+fn decode_bitmask_immediate(sf: bool, n: u32, imms: u32, immr: u32) -> u64 {
+    let width = if sf { 64u32 } else { 32 };
+    let x = ((n as u64) << 6) | ((!imms as u64) & 0x3f);
+    let len = if x == 0 { 0 } else { 63 - x.leading_zeros() };
+    if len < 1 || len > 6 {
+        return 0;
+    }
+    let esize = 1u32 << len;
+    let levels = esize - 1;
+    let s = imms & levels;
+    if s == levels {
+        return 0;
+    }
+    let r = immr & levels;
+    let elem_mask = if esize >= 64 { u64::MAX } else { (1u64 << esize) - 1 };
+    let welem = if s + 1 >= esize {
+        elem_mask
+    } else {
+        (1u64 << (s + 1)) - 1
+    };
+    // Rotate *within the element*, then replicate the element across the
+    // register. Rotating across the full width (as opposed to esize) is the
+    // classic DecodeBitMasks bug.
+    let rotated = if r == 0 {
+        welem
+    } else {
+        ((welem >> r) | (welem << (esize - r))) & elem_mask
+    };
+    let mut wmask = 0u64;
+    let mut e = 0u32;
+    while e < width {
+        wmask |= rotated << e;
+        e += esize;
+    }
+    wmask & width_mask(sf)
 }
 
 fn read_reg(cpu: &Cpu, reg: u8, sf: bool) -> u64 {
@@ -825,15 +1335,22 @@ fn write_reg(cpu: &mut Cpu, reg: u8, val: u64, sf: bool) {
 }
 
 fn condition(cpu: &Cpu, cond: u32) -> bool {
-    match cond & 0xe {
-        0 => cpu.z,                    // EQ / NE
-        2 => cpu.c,                    // CS / CC
-        4 => cpu.n,                    // MI / PL
-        6 => cpu.v,                    // VS / VC
-        8 => cpu.c && !cpu.z,          // HI / LS
-        10 => cpu.n == cpu.v,          // GE / LT
+    // ARM encodes each pair as `<base>` and `<base> + 1` (the inverse), e.g.
+    // EQ=0x0 / NE=0x1, GE=0xA / LT=0xB. The low bit selects the inverse.
+    let base = match cond & 0xe {
+        0 => cpu.z,                     // EQ / NE
+        2 => cpu.c,                     // CS / CC
+        4 => cpu.n,                     // MI / PL
+        6 => cpu.v,                     // VS / VC
+        8 => cpu.c && !cpu.z,           // HI / LS
+        10 => cpu.n == cpu.v,           // GE / LT
         12 => !cpu.z && cpu.n == cpu.v, // GT / LE
-        _ => true,                     // AL
+        _ => true,                      // AL (0xE) / NV (0xF)
+    };
+    if cond & 1 == 1 {
+        !base
+    } else {
+        base
     }
 }
 
@@ -1063,6 +1580,20 @@ mod tests {
             8
         );
         assert_eq!(vm.mem.read_u64(p + 0x200).unwrap(), 1);
+    }
+
+    #[test]
+    fn bitfield_and_logical_immediate_helpers() {
+        // LSL x, #3 is UBFM #61,#60; LSR x, #3 is UBFM #3,#63.
+        assert_eq!(bitfield_value(true, 2, 61, 60, 0x123, 0), 0x918);
+        assert_eq!(bitfield_value(true, 2, 3, 63, 0x918, 0), 0x123);
+        // SBFM #0,#7 sign-extends a byte.
+        assert_eq!(bitfield_value(true, 0, 0, 7, 0x80, 0), 0xffff_ffff_ffff_ff80);
+        // The repeated 0xCCCC..CCCC bitmask (N=0, imms=57, immr=2).
+        assert_eq!(
+            decode_bitmask_immediate(true, 0, 57, 2),
+            0xCCCC_CCCC_CCCC_CCCC
+        );
     }
 
     #[test]
