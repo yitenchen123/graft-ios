@@ -243,7 +243,10 @@ pub fn link_with_resolver(
     vm.brk = heap_base;
 
     let entry = libs[0].base.wrapping_add(libs[0].image.header.entry);
-    crate::loader::setup_initial_stack(&mut vm, entry)?;
+    let mut aux = crate::loader::AuxvInfo::from_image(&libs[0].image);
+    aux.entry = entry;
+    aux.phdr = aux.phdr.wrapping_add(libs[0].base);
+    crate::loader::setup_initial_stack(&mut vm, aux)?;
     vm.cpu.pc = entry;
 
     let libraries = libs

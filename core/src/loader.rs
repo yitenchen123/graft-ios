@@ -115,7 +115,7 @@ pub fn load_with_resolver(
     vm.heap_limit = heap_end;
     vm.brk = heap_base;
 
-    setup_initial_stack(&mut vm, image.header.entry)?;
+    setup_initial_stack(&mut vm, AuxvInfo::from_image(&image))?;
     vm.cpu.pc = image.header.entry;
     Ok(vm)
 }
@@ -148,20 +148,66 @@ pub fn boot_from_erofs(image: std::sync::Arc<[u8]>, path: &str) -> Result<Vm, In
     Ok(vm)
 }
 
+/// Startup information the aux vector needs.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct AuxvInfo {
+    pub entry: u64,
+    /// Virtual address of the program header table (AT_PHDR).
+    pub phdr: u64,
+    pub phentsize: u16,
+    pub phnum: u16,
+}
+
+impl AuxvInfo {
+    /// Derive AT_PHDR/AT_PHENT/AT_PHNUM/AT_ENTRY from a parsed image.
+    ///
+    /// AT_PHDR is a *virtual address*, not a file offset: the phdrs live inside
+    /// the first PT_LOAD, whose vaddr is non-zero in real Android binaries.
+    pub(crate) fn from_image(image: &ElfImage) -> Self {
+        let h = &image.header;
+        let phdr = image
+            .loads
+            .iter()
+            .find(|s| h.phoff >= s.offset && h.phoff < s.offset + s.filesz)
+            .map(|s| s.vaddr + (h.phoff - s.offset))
+            .unwrap_or(h.phoff);
+        Self {
+            entry: h.entry,
+            phdr,
+            phentsize: h.phentsize,
+            phnum: h.phnum,
+        }
+    }
+}
+
 /// Build the initial AArch64 Linux process stack.
 ///
 /// Layout at `sp`:
 /// `argc`, `argv[0..argc]`, NULL, `envp[0..]`, NULL, `auxv` pairs, AT_NULL.
-/// Graft does not know a real program path yet, so it uses the stable name
-/// `graft` rather than pretending argv[0] came from the host.
-pub(crate) fn setup_initial_stack(vm: &mut Vm, entry: u64) -> Result<(), InterpError> {
+/// bionic's `__libc_init` reads these entries (AT_PHDR/AT_PHENT/AT_PHNUM for
+/// its own ELF header, AT_RANDOM for arc4random seeding, AT_HWCAP to choose
+/// code paths), so a complete vector matters for a real Android libc.
+pub(crate) fn setup_initial_stack(vm: &mut Vm, aux: AuxvInfo) -> Result<(), InterpError> {
     const AT_NULL: u64 = 0;
+    const AT_PHDR: u64 = 3;
+    const AT_PHENT: u64 = 4;
+    const AT_PHNUM: u64 = 5;
     const AT_PAGESZ: u64 = 6;
+    const AT_BASE: u64 = 7;
+    const AT_FLAGS: u64 = 8;
     const AT_ENTRY: u64 = 9;
     const AT_UID: u64 = 11;
     const AT_EUID: u64 = 12;
     const AT_GID: u64 = 13;
     const AT_EGID: u64 = 14;
+    const AT_PLATFORM: u64 = 15;
+    const AT_HWCAP: u64 = 16;
+    const AT_CLKTCK: u64 = 17;
+    const AT_SECURE: u64 = 23;
+    const AT_RANDOM: u64 = 25;
+    const AT_HWCAP2: u64 = 26;
+    const AT_EXECFN: u64 = 31;
+    const AT_MINSIGSTKSZ: u64 = 51;
 
     let stack_base = STACK_TOP - STACK_SIZE;
     vm.mem.map_zeroed(stack_base, STACK_SIZE, Prot::RW)?;
@@ -172,17 +218,43 @@ pub(crate) fn setup_initial_stack(vm: &mut Vm, entry: u64) -> Result<(), InterpE
     vm.mem.write(sp, name)?;
     let argv0 = sp;
 
+    let platform = b"aarch64\0";
+    sp -= platform.len() as u64;
+    vm.mem.write(sp, platform)?;
+    let at_platform = sp;
+
+    let random = vm.fill_random(16);
+    sp -= 16;
+    vm.mem.write(sp, &random)?;
+    let at_random = sp;
+
     let mut words: Vec<u64> = Vec::new();
     words.push(1); // argc
     words.push(argv0); // argv[0]
     words.push(0); // argv terminator
     words.push(0); // envp terminator
+    words.extend_from_slice(&[AT_PHDR, aux.phdr]);
+    words.extend_from_slice(&[AT_PHENT, aux.phentsize as u64]);
+    words.extend_from_slice(&[AT_PHNUM, aux.phnum as u64]);
     words.extend_from_slice(&[AT_PAGESZ, GUEST_PAGE]);
-    words.extend_from_slice(&[AT_ENTRY, entry]);
+    words.extend_from_slice(&[AT_BASE, 0]);
+    words.extend_from_slice(&[AT_FLAGS, 0]);
+    words.extend_from_slice(&[AT_ENTRY, aux.entry]);
     words.extend_from_slice(&[AT_UID, 0]);
     words.extend_from_slice(&[AT_EUID, 0]);
     words.extend_from_slice(&[AT_GID, 0]);
     words.extend_from_slice(&[AT_EGID, 0]);
+    words.extend_from_slice(&[AT_PLATFORM, at_platform]);
+    // Advertise only the baseline integer/NEON feature bits. LSE/SVE/crypto
+    // are deliberately absent: we do not implement every one of those paths,
+    // so bionic must not select them.
+    words.extend_from_slice(&[AT_HWCAP, (1 << 0) | (1 << 1) | (1 << 2) | (1 << 9) | (1 << 10) | (1 << 11)]);
+    words.extend_from_slice(&[AT_HWCAP2, 0]);
+    words.extend_from_slice(&[AT_CLKTCK, 100]);
+    words.extend_from_slice(&[AT_SECURE, 0]);
+    words.extend_from_slice(&[AT_RANDOM, at_random]);
+    words.extend_from_slice(&[AT_EXECFN, argv0]);
+    words.extend_from_slice(&[AT_MINSIGSTKSZ, 5120]);
     words.push(AT_NULL);
     words.push(0);
 

@@ -168,6 +168,12 @@ pub struct Vm {
     /// Why the running thread is about to be parked (consumed by the switch).
     pub pending_wait_addr: u64,
     pub pending_wait_fd: bool,
+    /// Local exclusive monitor: address reserved by the last LDXR/LDAXR of the
+    /// running thread. Cleared on every context switch, mirroring hardware.
+    pub exclusive: Option<u64>,
+    /// When set, every `svc` is recorded in `syscall_log` (debugging aid).
+    pub trace: bool,
+    pub syscall_log: Vec<(u64, [u64; 6])>,
 }
 
 impl Default for Vm {
@@ -201,6 +207,9 @@ impl Vm {
             restart_syscall: false,
             pending_wait_addr: 0,
             pending_wait_fd: false,
+            exclusive: None,
+            trace: false,
+            syscall_log: Vec::new(),
         }
     }
 
@@ -258,6 +267,9 @@ impl Vm {
         self.current_tid = next.tid;
         self.current_state = next.state;
         self.tls = self.cpu.tls;
+        // A reservation never survives a reschedule: the parked thread must
+        // re-run its LDXR before its STXR can succeed.
+        self.exclusive = None;
         self.threads.push(Thread {
             cpu: prev_cpu,
             tid: prev_tid,
@@ -354,20 +366,23 @@ impl Vm {
                 };
                 write_xzr(&mut self.cpu, rd as u8, val, sf);
             }
-            Insn::LogicalReg { sf, opc, shift, imm6, rn, rm, rd } => {
+            Insn::LogicalReg { sf, n, opc, shift, imm6, rn, rm, rd } => {
                 // In logical instructions, register 31 is XZR (not SP).
                 // ORR Rd, XZR, Rm is the canonical MOV-register alias.
                 let a = if rn == 31 { 0 } else { read_reg(&self.cpu, rn as u8, sf) };
-                let b = if rm == 31 {
+                let mut b = if rm == 31 {
                     0
                 } else {
                     apply_shift(read_reg(&self.cpu, rm as u8, sf), shift, imm6, sf)
                 };
+                if n {
+                    b = truncate(!b, sf);
+                }
                 let val = match opc {
-                    0 => a & b,            // AND
-                    1 => a | b,            // ORR (also the MOV register alias when rn==31)
-                    2 => a ^ b,            // EOR
-                    3 => !(a & b),         // BIC/BICS family
+                    0 => a & b,            // AND / BIC (n==1)
+                    1 => a | b,            // ORR / ORN (n==1), also the MOV alias
+                    2 => a ^ b,            // EOR / EON (n==1)
+                    3 => a & b,            // ANDS / BICS (n==1)
                     _ => unreachable!(),
                 };
                 let val = truncate(val, sf);
@@ -451,7 +466,7 @@ impl Vm {
                     }
                 }
             }
-            Insn::LoadStoreReg { store, size, rn, rt, rm, option, scale } => {
+            Insn::LoadStoreReg { store, signed, size, rn, rt, rm, option, scale } => {
                 let width = 1u64 << size;
                 let base = if rn == 31 { self.cpu.sp } else { self.cpu.x[rn as usize] };
                 // The index register is XZR when encoded 31, never SP.
@@ -473,7 +488,13 @@ impl Vm {
                     let raw = self.mem.read(addr, width as usize)?;
                     let mut buf = [0u8; 8];
                     buf[..raw.len()].copy_from_slice(&raw);
-                    write_xzr(&mut self.cpu, rt as u8, u64::from_le_bytes(buf), size == 3);
+                    let val = u64::from_le_bytes(buf);
+                    let val = if signed && size < 3 {
+                        sign_extend(val & ((1u64 << (size + 1) * 8) - 1), (size + 1) * 8) as u64
+                    } else {
+                        val
+                    };
+                    write_xzr(&mut self.cpu, rt as u8, val, size == 3 || signed);
                 }
             }
             Insn::Bitfield { sf, opc, immr, imms, rn, rd } => {
@@ -606,20 +627,58 @@ impl Vm {
                 write_xzr(&mut self.cpu, rt as u8, u64::from_le_bytes(buf), sf);
             }
             Insn::SystemReg { msr, reg, rt } => match (msr, reg) {
-                (true, 0) => {
-                    self.cpu.tls = read_xzr(&self.cpu, rt as u8, true);
-                    self.tls = self.cpu.tls;
+                (true, SYS_TPIDR_EL0) => {
+                    let v = read_xzr(&self.cpu, rt as u8, true);
+                    self.cpu.tls = v;
+                    self.tls = v;
                 }
-                (false, 0) => {
-                    let tls = self.cpu.tls;
-                    write_xzr(&mut self.cpu, rt as u8, tls, true)
+                (false, SYS_TPIDR_EL0) => {
+                    let v = self.cpu.tls;
+                    write_xzr(&mut self.cpu, rt as u8, v, true);
                 }
-                (false, 1) => {
-                    // CNTVCT_EL0: synthetic counter derived from executed steps.
+                (false, SYS_CNTVCT_EL0) | (false, SYS_CNTPCT_EL0) => {
+                    // Synthetic monotonic counter derived from executed steps.
                     let v = 1_700_000_000u64.wrapping_mul(1_000_000).wrapping_add(self.steps);
                     write_xzr(&mut self.cpu, rt as u8, v, true);
                 }
-                (false, 2) => write_xzr(&mut self.cpu, rt as u8, 1_000_000, true),
+                (false, SYS_CNTFRQ_EL0) => write_xzr(&mut self.cpu, rt as u8, 1_000_000, true),
+                (false, SYS_DCZID_EL0) => write_xzr(&mut self.cpu, rt as u8, 0x10, true),
+                (false, SYS_CTR_EL0) => write_xzr(&mut self.cpu, rt as u8, 0x0004_4404, true),
+                (false, SYS_FPCR) => {
+                    let v = self.cpu.fpcr;
+                    write_xzr(&mut self.cpu, rt as u8, v, true);
+                }
+                (true, SYS_FPCR) => {
+                    self.cpu.fpcr = read_xzr(&self.cpu, rt as u8, true);
+                }
+                (false, SYS_FPSR) => {
+                    let v = self.cpu.fpsr;
+                    write_xzr(&mut self.cpu, rt as u8, v, true);
+                }
+                (true, SYS_FPSR) => {
+                    self.cpu.fpsr = read_xzr(&self.cpu, rt as u8, true);
+                }
+                (false, SYS_NZCV) => {
+                    let v = (self.cpu.n as u64) << 31
+                        | (self.cpu.z as u64) << 30
+                        | (self.cpu.c as u64) << 29
+                        | (self.cpu.v as u64) << 28;
+                    write_xzr(&mut self.cpu, rt as u8, v, true);
+                }
+                (true, SYS_NZCV) => {
+                    let v = read_xzr(&self.cpu, rt as u8, true);
+                    self.cpu.n = v & (1 << 31) != 0;
+                    self.cpu.z = v & (1 << 30) != 0;
+                    self.cpu.c = v & (1 << 29) != 0;
+                    self.cpu.v = v & (1 << 28) != 0;
+                }
+                (false, SYS_SP_EL0) => {
+                    let v = self.cpu.sp;
+                    write_xzr(&mut self.cpu, rt as u8, v, true);
+                }
+                (true, SYS_SP_EL0) => {
+                    self.cpu.sp = read_xzr(&self.cpu, rt as u8, true);
+                }
                 _ => {}
             },
             Insn::Svc(imm) => {
@@ -629,6 +688,21 @@ impl Vm {
                 // Advance past the `svc` *before* dispatching. A syscall may
                 // terminate this thread and promote another one, and the
                 // trailing pc write must never land on the newly scheduled CPU.
+                if self.trace {
+                    let nr = self.cpu.x[8];
+                    let args = [
+                        self.cpu.x[0],
+                        self.cpu.x[1],
+                        self.cpu.x[2],
+                        self.cpu.x[3],
+                        self.cpu.x[4],
+                        self.cpu.x[5],
+                    ];
+                    if self.syscall_log.len() >= 512 {
+                        self.syscall_log.remove(0);
+                    }
+                    self.syscall_log.push((nr, args));
+                }
                 self.cpu.pc = pc.wrapping_add(4);
                 self.syscall()?;
                 if self.restart_syscall {
@@ -733,11 +807,32 @@ impl Vm {
             Insn::SimdThree { op, size, q, rn, rm, rd } => {
                 let a = self.cpu.q[rn as usize];
                 let b = self.cpu.q[rm as usize];
-                self.cpu.q[rd as usize] = simd_three(op, size, q, a, b);
+                let mask = if q { u128::MAX } else { u64::MAX as u128 };
+                let v = if op >= 13 {
+                    // BSL/BIF/BIT/ORN read the destination as a source operand.
+                    let d = self.cpu.q[rd as usize];
+                    let value = match op {
+                        13 => (d & b) | (a & !b), // BIF: keep Vd where Vm==1, else Vn
+                        14 => (d & !b) | (a & b), // BSL/BIT: take Vn where Vm==1
+                        _ => a | !b,              // ORN
+                    };
+                    value & mask
+                } else {
+                    simd_three(op, size, q, a, b)
+                };
+                self.cpu.q[rd as usize] = v;
             }
-            Insn::SimdCmeqZero { size, q, rn, rd } => {
+            Insn::SimdCmpZero { op, size, q, rn, rd } => {
                 let a = self.cpu.q[rn as usize];
-                self.cpu.q[rd as usize] = simd_three(6, size, q, a, 0);
+                let mask = if q { u128::MAX } else { u64::MAX as u128 };
+                let v = match op {
+                    0 => simd_three(6, size, q, a, 0),
+                    1 => simd_three(11, size, q, a, 0),
+                    2 => simd_three(10, size, q, a, 0),
+                    3 => simd_three(10, size, q, a, 0) ^ mask,
+                    _ => simd_three(11, size, q, a, 0) ^ mask,
+                };
+                self.cpu.q[rd as usize] = v & mask;
             }
             Insn::SimdShiftImm { logical_right, size, q, imm, rn, rd } => {
                 let esize = 8u32 << size;
@@ -836,7 +931,8 @@ impl Vm {
                         2 => x * y,
                         3 => x / y,
                         4 => x.max(y),
-                        _ => x.min(y),
+                        5 => x.min(y),
+                        _ => -(x * y), // FNMUL
                     };
                     self.cpu.q[rd as usize] = z.to_bits() as u128;
                 } else {
@@ -848,7 +944,8 @@ impl Vm {
                         2 => x * y,
                         3 => x / y,
                         4 => x.max(y),
-                        _ => x.min(y),
+                        5 => x.min(y),
+                        _ => -(x * y), // FNMUL
                     };
                     self.cpu.q[rd as usize] = z.to_bits() as u128;
                 }
@@ -954,6 +1051,610 @@ impl Vm {
                     next = (pc as i64 + imm) as u64;
                 }
             }
+            Insn::AtomicLdSt { store, size, rn, rt } => {
+                let width = 1usize << size;
+                let addr = read_reg(&self.cpu, rn as u8, true);
+                if store {
+                    let val = read_xzr(&self.cpu, rt as u8, size == 3).to_le_bytes();
+                    self.mem.write(addr, &val[..width])?;
+                } else {
+                    let raw = self.mem.read(addr, width)?;
+                    let mut buf = [0u8; 8];
+                    buf[..width].copy_from_slice(&raw);
+                    write_xzr(&mut self.cpu, rt as u8, u64::from_le_bytes(buf), size == 3);
+                }
+            }
+            Insn::Exclusive { store, acquire: _, size, rs, rn, rt } => {
+                let width = 1usize << size;
+                let addr = read_reg(&self.cpu, rn as u8, true);
+                if store {
+                    let ok = self.exclusive == Some(addr);
+                    if ok {
+                        let val = read_xzr(&self.cpu, rt as u8, size == 3).to_le_bytes();
+                        self.mem.write(addr, &val[..width])?;
+                    }
+                    self.exclusive = None;
+                    write_xzr(&mut self.cpu, rs as u8, if ok { 0 } else { 1 }, false);
+                } else {
+                    let raw = self.mem.read(addr, width)?;
+                    let mut buf = [0u8; 8];
+                    buf[..width].copy_from_slice(&raw);
+                    write_xzr(&mut self.cpu, rt as u8, u64::from_le_bytes(buf), size == 3);
+                    self.exclusive = Some(addr);
+                }
+            }
+            Insn::LseAtomic { op, size, rs, rn, rt } => {
+                let width = 1usize << size;
+                let addr = read_reg(&self.cpu, rn as u8, true);
+                let raw = self.mem.read(addr, width)?;
+                let mut buf = [0u8; 8];
+                buf[..width].copy_from_slice(&raw);
+                let old = u64::from_le_bytes(buf);
+                let operand = read_xzr(&self.cpu, rs as u8, size == 3);
+                let m = if width == 8 { u64::MAX } else { (1u64 << (width * 8)) - 1 };
+                let (a, b) = (old & m, operand & m);
+                let sh = 64 - (width as u32) * 8;
+                let new = match op {
+                    0 => a.wrapping_add(b),
+                    1 => a & !b,
+                    2 => a ^ b,
+                    3 => a | b,
+                    4 => {
+                        if ((a << sh) as i64) >= ((b << sh) as i64) { a } else { b }
+                    }
+                    5 => {
+                        if ((a << sh) as i64) <= ((b << sh) as i64) { a } else { b }
+                    }
+                    6 => {
+                        if a >= b { a } else { b }
+                    }
+                    7 => {
+                        if a <= b { a } else { b }
+                    }
+                    _ => b, // SWP
+                } & m;
+                self.mem.write(addr, &new.to_le_bytes()[..width])?;
+                if rt != 31 {
+                    write_xzr(&mut self.cpu, rt as u8, old, size == 3);
+                }
+            }
+            Insn::LseCas { size, pair, rs, rn, rt } => {
+                let width = 1usize << size;
+                let addr = read_reg(&self.cpu, rn as u8, true);
+                let count = if pair { 2usize } else { 1 };
+                let mut equal = true;
+                for i in 0..count {
+                    let raw = self.mem.read(addr + (i * width) as u64, width)?;
+                    let mut buf = [0u8; 8];
+                    buf[..width].copy_from_slice(&raw);
+                    let expected = read_xzr(&self.cpu, (rs as usize + i) as u8, size == 3);
+                    if u64::from_le_bytes(buf) != expected {
+                        equal = false;
+                        break;
+                    }
+                }
+                if equal {
+                    for i in 0..count {
+                        let val = read_xzr(&self.cpu, (rt as usize + i) as u8, size == 3);
+                        self.mem.write(addr + (i * width) as u64, &val.to_le_bytes()[..width])?;
+                    }
+                }
+                write_xzr(&mut self.cpu, rs as u8, if equal { 0 } else { 1 }, false);
+            }
+            Insn::CondCmp { sf, sub, reg, cond, rn, op2, nzcv } => {
+                let a = read_xzr(&self.cpu, rn as u8, sf);
+                if condition(&self.cpu, cond) {
+                    let b = if reg {
+                        read_xzr(&self.cpu, op2 as u8, sf)
+                    } else {
+                        op2 as u64
+                    };
+                    let result = if sub {
+                        truncate(a.wrapping_sub(b), sf)
+                    } else {
+                        truncate(a.wrapping_add(b), sf)
+                    };
+                    set_add_sub_flags(&mut self.cpu, a, b, result, sub, sf);
+                } else {
+                    self.cpu.n = nzcv & 8 != 0;
+                    self.cpu.z = nzcv & 4 != 0;
+                    self.cpu.c = nzcv & 2 != 0;
+                    self.cpu.v = nzcv & 1 != 0;
+                }
+            }
+            Insn::Extr { sf, rn, rm, imms, rd } => {
+                let hi = read_xzr(&self.cpu, rn as u8, sf);
+                let lo = read_xzr(&self.cpu, rm as u8, sf);
+                let val = if sf {
+                    (((hi as u128) << 64) | (lo as u128)) >> imms
+                } else {
+                    ((((hi & 0xffff_ffff) as u128) << 32) | ((lo & 0xffff_ffff) as u128)) >> imms
+                };
+                write_xzr(&mut self.cpu, rd as u8, truncate(val as u64, sf), sf);
+            }
+            Insn::Data2Src { op, sf, rm, rn, rd } => {
+                let a = read_xzr(&self.cpu, rn as u8, sf);
+                let b = read_xzr(&self.cpu, rm as u8, sf);
+                let bits = if sf { 64 } else { 32 };
+                let m = width_mask(sf);
+                let val = match op {
+                    2 => {
+                        if b == 0 { 0 } else { a / b }
+                    }
+                    3 => {
+                        if b == 0 {
+                            0
+                        } else if sf {
+                            (a as i64).checked_div(b as i64).unwrap_or(a as i64) as u64
+                        } else {
+                            let sa = a as u32 as i32;
+                            let sb = b as u32 as i32;
+                            (sa.checked_div(sb).unwrap_or(sa) as u32) as u64
+                        }
+                    }
+                    8 => ((a << (b & (bits - 1))) & m) as u64,
+                    9 => a >> (b & (bits - 1)),
+                    10 => {
+                        if sf {
+                            ((a as i64) >> (b & 63)) as u64
+                        } else {
+                            (((a as u32 as i32) >> (b & 31)) as u32) as u64
+                        }
+                    }
+                    11 => {
+                        let s = b & (bits - 1);
+                        if s == 0 {
+                            a
+                        } else {
+                            ((a >> s) | (a << (bits - s))) & m
+                        }
+                    }
+                    16..=23 => {
+                        let bytes = match op {
+                            16 | 20 => 1,
+                            17 | 21 => 2,
+                            18 | 22 => 4,
+                            _ => 8,
+                        };
+                        let poly = if op >= 20 { 0x82F6_3B78 } else { 0xEDB8_8320 };
+                        let crc = (a & 0xffff_ffff) as u32;
+                        crc32_step(crc, b, bytes, poly) as u64
+                    }
+                    _ => 0,
+                };
+                write_xzr(&mut self.cpu, rd as u8, truncate(val, sf), sf);
+            }
+            Insn::Data1Src { op, sf, rn, rd } => {
+                let v = read_xzr(&self.cpu, rn as u8, sf);
+                let bits = if sf { 64 } else { 32 };
+                let m = width_mask(sf);
+                let val = match op {
+                    0 => v.reverse_bits().wrapping_shr(64 - bits),
+                    1 => {
+                        let mut out = 0u64;
+                        for i in 0..(bits / 16) {
+                            let half = (v >> (i * 16)) & 0xffff;
+                            out |= (half.swap_bytes() >> 48) << (i * 16);
+                        }
+                        out
+                    }
+                    2 => {
+                        if sf {
+                            let mut out = 0u64;
+                            for i in 0..2 {
+                                let w = (v >> (i * 32)) & 0xffff_ffff;
+                                out |= w.swap_bytes().rotate_right(32) << (i * 32);
+                            }
+                            out
+                        } else {
+                            v.swap_bytes() >> 32
+                        }
+                    }
+                    3 => v.swap_bytes().wrapping_shr(64 - bits),
+                    4 => (v.leading_zeros() as u64).saturating_sub((64 - bits) as u64),
+                    5 => {
+                        if v == 0 || v == m {
+                            (bits - 1) as u64
+                        } else {
+                            let x = if sf { v } else { (v as u32 as i32) as i64 as u64 };
+                            let y = x ^ (x << 1);
+                            let lz = if sf { y.leading_zeros() } else {
+                                (y as u32).leading_zeros()
+                            };
+                            (lz.saturating_sub(1)) as u64
+                        }
+                    }
+                    _ => 0,
+                };
+                write_xzr(&mut self.cpu, rd as u8, truncate(val, sf), sf);
+            }
+            Insn::AdcSbc { sf, sub, set_flags, rm, rn, rd } => {
+                let m = width_mask(sf);
+                let sign = 1u64 << (if sf { 63 } else { 31 });
+                let a = read_xzr(&self.cpu, rn as u8, sf) & m;
+                let b0 = read_xzr(&self.cpu, rm as u8, sf) & m;
+                let carry = if self.cpu.c { 1u128 } else { 0 };
+                let b = b0 as u128 + carry;
+                let engadin = a as u128 + b;
+                let r = engadin & m as u128;
+                if sub {
+                    let rsub = (a as u128).wrapping_sub(b);
+                    let res = (rsub & m as u128) as u64;
+                    if set_flags {
+                        self.cpu.n = res & sign != 0;
+                        self.cpu.z = res == 0;
+                        self.cpu.c = a as u128 >= b;
+                        self.cpu.v = ((a ^ res) & (b0 ^ res) & sign) != 0;
+                    }
+                    write_xzr(&mut self.cpu, rd as u8, res, sf);
+                } else {
+                    let res = r as u64;
+                    if set_flags {
+                        self.cpu.n = res & sign != 0;
+                        self.cpu.z = res == 0;
+                        self.cpu.c = engadin > m as u128;
+                        self.cpu.v = ((a ^ res) & ((b as u64) ^ res) & sign) != 0;
+                    }
+                    write_xzr(&mut self.cpu, rd as u8, res, sf);
+                }
+            }
+            Insn::MteGpr { op, rn, rm, rd } => {
+                let a = read_xzr(&self.cpu, rn as u8, true);
+                let b = read_xzr(&self.cpu, rm as u8, true);
+                match op {
+                    0 | 1 => {
+                        let res = a.wrapping_sub(b);
+                        write_xzr(&mut self.cpu, rd as u8, res, true);
+                        if op == 1 {
+                            self.cpu.n = (res as i64) < 0;
+                            self.cpu.z = res == 0;
+                            self.cpu.c = a >= b;
+                            self.cpu.v = false;
+                        }
+                    }
+                    _ => write_xzr(&mut self.cpu, rd as u8, a, true),
+                }
+            }
+            Insn::MteMem { op, mode, rt, rn, imm } => {
+                let base = read_reg(&self.cpu, rn as u8, true);
+                let addr = base.wrapping_add(imm as u64);
+                match op {
+                    1 => {
+                        // STZG: zero 16 bytes.
+                        self.mem.write(addr, &[0u8; 16])?;
+                    }
+                    3 => {
+                        // STZ2G: zero 32 bytes.
+                        self.mem.write(addr, &[0u8; 32])?;
+                    }
+                    4 | 6 => {
+                        // LDG / LDGM: untagged address in Rt.
+                        if rt != 31 {
+                            write_xzr(&mut self.cpu, rt as u8, addr, true);
+                        }
+                    }
+                    _ => {}
+                }
+                // Offset modes 00/10 do not write back; 01 post, 11 pre.
+                let wb = match mode {
+                    1 => Some(base.wrapping_add(imm as u64)),
+                    3 => Some(addr),
+                    _ => None,
+                };
+                if let Some(nb) = wb {
+                    write_reg(&mut self.cpu, rn as u8, nb, true);
+                }
+            }
+            Insn::DcZva { rt } => {
+                let addr = read_xzr(&self.cpu, rt as u8, true) & !63u64;
+                self.mem.write(addr, &[0u8; 64])?;
+            }
+            Insn::MsrPstate { .. } => {}
+            Insn::Brk => return Err(InterpError::Unsupported("brk")),
+            Insn::SimdLdStReg { store, bytes, rn, rt, rm, option, s } => {
+                let base = read_reg(&self.cpu, rn as u8, true);
+                let raw = read_xzr(&self.cpu, rm as u8, true);
+                let mut index = match option {
+                    0b010 => raw & 0xffff_ffff,
+                    0b110 => (raw as u32 as i32) as i64 as u64,
+                    0b111 => raw,
+                    _ => raw,
+                };
+                if s {
+                    index = index.wrapping_shl(bytes.trailing_zeros());
+                }
+                let addr = base.wrapping_add(index);
+                if store {
+                    let raw = self.cpu.q[rt as usize].to_le_bytes();
+                    self.mem.write(addr, &raw[..bytes as usize])?;
+                } else {
+                    let raw = self.mem.read(addr, bytes as usize)?;
+                    let mut buf = [0u8; 16];
+                    buf[..raw.len()].copy_from_slice(&raw);
+                    self.cpu.q[rt as usize] = u128::from_le_bytes(buf);
+                }
+            }
+            Insn::SimdMulti { store, q, size, count, post, rm, rn, rt } => {
+                let base = read_reg(&self.cpu, rn as u8, true);
+                let bytes = if q { 16usize } else { 8 };
+                for i in 0..count as usize {
+                    let reg = ((rt as usize + i) & 0x1f) as usize;
+                    let addr = base.wrapping_add((i * bytes) as u64);
+                    if store {
+                        let raw = self.cpu.q[reg].to_le_bytes();
+                        self.mem.write(addr, &raw[..bytes])?;
+                    } else {
+                        let raw = self.mem.read(addr, bytes)?;
+                        let mut buf = [0u8; 16];
+                        buf[..raw.len()].copy_from_slice(&raw);
+                        self.cpu.q[reg] = u128::from_le_bytes(buf);
+                    }
+                }
+                let _ = size;
+                if post {
+                    let inc = if rm == 31 {
+                        (count as u64) * bytes as u64
+                    } else {
+                        read_xzr(&self.cpu, rm as u8, true)
+                    };
+                    write_reg(&mut self.cpu, rn as u8, base.wrapping_add(inc), true);
+                }
+            }
+            Insn::SimdRepl { q, size, count, rn, rt } => {
+                let base = read_reg(&self.cpu, rn as u8, true);
+                let esize = 8u32 << size;
+                let raw = self.mem.read(base, (esize / 8) as usize)?;
+                let mut buf = [0u8; 8];
+                buf[..raw.len()].copy_from_slice(&raw);
+                let elem = u64::from_le_bytes(buf);
+                let m = lane_mask(esize) as u128;
+                let lanes = if q { 128 / esize } else { 64 / esize };
+                let mut out = 0u128;
+                for i in 0..lanes {
+                    out |= ((elem & lane_mask(esize)) as u128 & m) << (i * esize);
+                }
+                for i in 0..count as usize {
+                    self.cpu.q[((rt as usize + i) & 0x1f)] = out;
+                }
+            }
+            Insn::SimdNarrow { op, q, size, rn, rd } => {
+                let src = self.cpu.q[rn as usize];
+                let src_esize = 16u32 << size;
+                let dst_esize = 8u32 << size;
+                let count = 128 / src_esize;
+                let dm = lane_mask(dst_esize);
+                let mut out = if q { self.cpu.q[rd as usize] } else { 0u128 };
+                for i in 0..count {
+                    let v = q_lane(src, src_esize, i);
+                    let signed = sext_lane(v, src_esize);
+                    let smax = (dm >> 1) as i64;
+                    let smin = -(smax as i64) - 1;
+                    let narrowed = match op {
+                        0 => v & dm, // XTN
+                        1 => signed.clamp(smin, smax) as u64 & dm, // SQXTN
+                        2 => if signed < 0 { 0 } else { v.min(dm) }, // UQXTN
+                        _ => if signed < 0 { 0 } else { v.min(dm) }, // SQXTUN
+                    };
+                    let lane = i + if q { count } else { 0 };
+                    out |= ((narrowed & dm) as u128) << (lane * dst_esize);
+                }
+                self.cpu.q[rd as usize] = out;
+            }
+            Insn::SimdShiftNarrow { round, q, size, shift, rn, rd } => {
+                let src = self.cpu.q[rn as usize];
+                let src_esize = 16u32 << size;
+                let dst_esize = 8u32 << size;
+                let count = 128 / src_esize;
+                let dm = lane_mask(dst_esize);
+                let mut out = if q { self.cpu.q[rd as usize] } else { 0u128 };
+                for i in 0..count {
+                    let v = q_lane(src, src_esize, i);
+                    let mut r = if shift == 0 { v } else { v >> shift };
+                    if round && shift > 0 {
+                        r = (v + (1u64 << (shift - 1))) >> shift;
+                    }
+                    let lane = i + if q { count } else { 0 };
+                    out |= ((r & dm) as u128) << (lane * dst_esize);
+                }
+                self.cpu.q[rd as usize] = out;
+            }
+            Insn::SimdPairwise { op, size, q, rn, rm, rd } => {
+                let a = self.cpu.q[rn as usize];
+                let b = self.cpu.q[rm as usize];
+                let esize = 8u32 << size;
+                let lanes = if q { 128 / esize } else { 64 / esize };
+                let half = lanes / 2;
+                let m = lane_mask(esize);
+                let mut out = 0u128;
+                for i in 0..half {
+                    let x = q_lane(a, esize, 2 * i);
+                    let y = q_lane(a, esize, 2 * i + 1);
+                    let z = q_lane(b, esize, 2 * i);
+                    let w = q_lane(b, esize, 2 * i + 1);
+                    let lo = pairwise_op(op, esize, x, y, m);
+                    let hi = pairwise_op(op, esize, z, w, m);
+                    out |= (lo as u128) << (i * esize);
+                    out |= (hi as u128) << ((i + half) * esize);
+                }
+                self.cpu.q[rd as usize] = out;
+            }
+            Insn::SimdAddlp { op, size, q, rn, rd } => {
+                let a = self.cpu.q[rn as usize];
+                let src_esize = 8u32 << size;
+                let dst_esize = src_esize * 2;
+                let out_lanes = if q { 128 / dst_esize } else { 64 / dst_esize };
+                let signed = op == 0 || op == 2;
+                let accumulate = op >= 2;
+                let dm = lane_mask(dst_esize);
+                let mut out = if accumulate { self.cpu.q[rd as usize] } else { 0u128 };
+                for i in 0..out_lanes {
+                    let x = q_lane(a, src_esize, 2 * i);
+                    let y = q_lane(a, src_esize, 2 * i + 1);
+                    let sum = if signed {
+                        (sext_lane(x, src_esize) + sext_lane(y, src_esize)) as u64
+                    } else {
+                        x.wrapping_add(y)
+                    } & dm;
+                    let mut val = sum;
+                    if accumulate {
+                        val = val.wrapping_add(q_lane(out, dst_esize, i)) & dm;
+                    }
+                    let shift = i * dst_esize;
+                    out = (out & !((dm as u128) << shift)) | ((val as u128) << shift);
+                }
+                self.cpu.q[rd as usize] = out;
+            }
+            Insn::SimdAcross { op, size, q, rn, rd } => {
+                let a = self.cpu.q[rn as usize];
+                let esize = 8u32 << size;
+                let lanes = if q { 128 / esize } else { 64 / esize };
+                let dst_esize = if op == 1 || op == 2 { esize * 2 } else { esize };
+                let mut acc: i128 = 0;
+                let mut first = true;
+                for i in 0..lanes {
+                    let v = q_lane(a, esize, i);
+                    match op {
+                        0 => acc += v as i128,
+                        1 | 2 => acc += sext_lane(v, esize) as i128,
+                        3 => {
+                            let u = v as i128;
+                            acc = if first { u } else { acc.max(u) };
+                        }
+                        4 => {
+                            let s = sext_lane(v, esize) as i128;
+                            acc = if first { s } else { acc.max(s) };
+                        }
+                        5 => {
+                            let u = v as i128;
+                            acc = if first { u } else { acc.min(u) };
+                        }
+                        _ => {
+                            let s = sext_lane(v, esize) as i128;
+                            acc = if first { s } else { acc.min(s) };
+                        }
+                    }
+                    first = false;
+                }
+                let mask = if dst_esize >= 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << dst_esize) - 1
+                };
+                self.cpu.q[rd as usize] = (acc as u128) & mask;
+            }
+            Insn::SimdShiftReg { signed, size, q, rn, rm, rd } => {
+                let a = self.cpu.q[rn as usize];
+                let b = self.cpu.q[rm as usize];
+                let esize = 8u32 << size;
+                let lanes = if q { 128 / esize } else { 64 / esize };
+                let m = lane_mask(esize);
+                let mut out = 0u128;
+                for i in 0..lanes {
+                    let x = q_lane(a, esize, i);
+                    let shift = q_lane(b, esize, i) as i64;
+                    let r = if shift >= 0 {
+                        let s = shift as u32;
+                        if s >= esize { 0 } else { (x << s) & m }
+                    } else {
+                        let s = (-shift) as u32;
+                        if signed {
+                            let sx = sext_lane(x, esize);
+                            if s >= esize {
+                                if sx < 0 { m } else { 0 }
+                            } else {
+                                ((sx >> s) as u64) & m
+                            }
+                        } else if s >= esize {
+                            0
+                        } else {
+                            x >> s
+                        }
+                    };
+                    out |= (r as u128) << (i * esize);
+                }
+                self.cpu.q[rd as usize] = out;
+            }
+            Insn::SimdTbl { q, len, tbx, rn, rm, rd } => {
+                let idx = self.cpu.q[rm as usize];
+                let mut table = [0u8; 64];
+                for i in 0..(len as usize + 1) {
+                    let reg = ((rn as usize + i) & 0x1f) as usize;
+                    let bytes = self.cpu.q[reg].to_le_bytes();
+                    table[i * 16..(i + 1) * 16].copy_from_slice(&bytes);
+                }
+                let table_len = (len as usize + 1) * 16;
+                let mut out_bytes = if tbx { self.cpu.q[rd as usize].to_le_bytes() } else { [0u8; 16] };
+                let lanes = if q { 16 } else { 8 };
+                for i in 0..lanes {
+                    let index = idx.to_le_bytes()[i] as usize;
+                    if index < table_len {
+                        out_bytes[i] = table[index];
+                    } else if !tbx {
+                        out_bytes[i] = 0;
+                    }
+                }
+                self.cpu.q[rd as usize] = u128::from_le_bytes(out_bytes);
+            }
+            Insn::SimdIns { q, size, index, rn, rd } => {
+                let esize = 8u32 << size;
+                let val = read_xzr(&self.cpu, rn as u8, size == 3);
+                let m = lane_mask(esize) as u128;
+                let shift = index * esize;
+                let cur = self.cpu.q[rd as usize];
+                let _ = q;
+                self.cpu.q[rd as usize] = (cur & !(m << shift)) | ((val as u128 & m) << shift);
+            }
+            Insn::SimdMovImm { q, op, cmode, o2, imm8, rd } => {
+                if cmode == 0xf {
+                    // FMOV Vd.T, #imm8.
+                    let bits = if o2 { 16 } else { 32 };
+                    let f = vfp_expand_imm(imm8, false);
+                    let elem = if bits == 32 { f as u64 } else { f as u64 & 0xffff };
+                    let m = lane_mask(bits);
+                    let lanes = if q { 128 / bits } else { 64 / bits };
+                    let mut out = 0u128;
+                    for i in 0..lanes {
+                        out |= ((elem & m) as u128) << (i * bits);
+                    }
+                    self.cpu.q[rd as usize] = out;
+                } else if let Some(v) = simd_modified_imm(q, op, cmode, imm8) {
+                    self.cpu.q[rd as usize] = v;
+                }
+            }
+            Insn::FpSel { sf, cond, rn, rm, rd } => {
+                let val = if condition(&self.cpu, cond) {
+                    self.cpu.q[rn as usize]
+                } else {
+                    self.cpu.q[rm as usize]
+                };
+                let mask: u128 = if sf { u128::MAX } else { 0xffff_ffff };
+                self.cpu.q[rd as usize] = val & mask;
+            }
+            Insn::FpCc { sf, rn, rm, nzcv } => {
+                let a = f64_reg(self.cpu.q[rn as usize], sf);
+                let b = f64_reg(self.cpu.q[rm as usize], sf);
+                if a.is_nan() || b.is_nan() {
+                    self.cpu.n = false;
+                    self.cpu.z = false;
+                    self.cpu.c = true;
+                    self.cpu.v = true;
+                } else if a == b {
+                    self.cpu.n = nzcv & 8 != 0;
+                    self.cpu.z = true;
+                    self.cpu.c = nzcv & 2 != 0;
+                    self.cpu.v = nzcv & 1 != 0;
+                } else if a < b {
+                    self.cpu.n = nzcv & 8 != 0;
+                    self.cpu.z = false;
+                    self.cpu.c = false;
+                    self.cpu.v = nzcv & 1 != 0;
+                } else {
+                    self.cpu.n = nzcv & 8 != 0;
+                    self.cpu.z = false;
+                    self.cpu.c = true;
+                    self.cpu.v = nzcv & 1 != 0;
+                }
+            }
             Insn::LoadStore { store, signed, size, imm12, rn, rt } => {
                 let scale = match size {
                     0 => 1,
@@ -1003,7 +1704,7 @@ impl Vm {
         x
     }
 
-    fn fill_random(&mut self, n: usize) -> Vec<u8> {
+    pub(crate) fn fill_random(&mut self, n: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(n);
         while out.len() < n {
             let word = self.next_random().to_le_bytes();
@@ -1501,6 +2202,12 @@ impl Vm {
             Some(v) => v / GUEST_PAGE * GUEST_PAGE,
             None => return ENOMEM,
         };
+        if self.trace && len >= 16 << 20 {
+            eprintln!(
+                "[mmap] len={:#x} addr={:#x} prot={:#x} flags={:#x} pc={:#x}",
+                len, addr, prot, flags, self.cpu.pc
+            );
+        }
         let fixed = flags & MAP_FIXED != 0;
         let no_replace = flags & MAP_FIXED_NOREPLACE != 0;
 
@@ -1636,7 +2343,7 @@ impl Vm {
 pub enum Insn {
     Mov { sf: bool, opc: u32, hw: u32, rd: u32, imm16: u32 },
     /// Logical (shifted register) op — ORR with Rn==31 is the MOV register alias.
-    LogicalReg { sf: bool, opc: u32, shift: u32, imm6: u32, rn: u32, rm: u32, rd: u32 },
+    LogicalReg { sf: bool, n: bool, opc: u32, shift: u32, imm6: u32, rn: u32, rm: u32, rd: u32 },
     Adr { adrp: bool, rd: u32, imm: i64 },
     AddSub { sf: bool, sub: bool, set_flags: bool, imm12: u32, shift: u32, rn: u32, rd: u32 },
     /// ADD/SUB (shifted register) — required by virtually every real guest.
@@ -1645,8 +2352,8 @@ pub enum Insn {
     AddSubExt { sf: bool, sub: bool, set_flags: bool, option: u32, imm3: u32, rm: u32, rn: u32, rd: u32 },
     /// LDP/STP, 32/64-bit, signed offset / pre-index / post-index.
     LoadStorePair { load: bool, sf: bool, pre: bool, post: bool, imm: i64, rt: u32, rt2: u32, rn: u32 },
-    /// LDR/STR (register offset), zero-extend loads.
-    LoadStoreReg { store: bool, size: u32, rn: u32, rt: u32, rm: u32, option: u32, scale: bool },
+    /// LDR/STR (register offset); `signed` covers LDRSB/LDRSH/LDRSW.
+    LoadStoreReg { store: bool, signed: bool, size: u32, rn: u32, rt: u32, rm: u32, option: u32, scale: bool },
     /// UBFM/SBFM/BFM — the encoding behind MOV/LSL/LSR/ASR/UBFX/SBFX.
     Bitfield { sf: bool, opc: u32, immr: u32, imms: u32, rn: u32, rd: u32 },
     /// MADD/MSUB.
@@ -1686,8 +2393,9 @@ pub enum Insn {
     SimdDupGp { q: bool, size: u32, rn: u32, rd: u32 },
     /// ADD/SUB/AND/ORR/EOR/BIC/CMEQ/MUL (vector, same width).
     SimdThree { op: u32, size: u32, q: bool, rn: u32, rm: u32, rd: u32 },
-    /// CMEQ Vd.T, Vn.T, #0.
-    SimdCmeqZero { size: u32, q: bool, rn: u32, rd: u32 },
+    /// Compare-against-zero (2-register misc): `op` is
+    /// 0=CMEQ 1=CMGE 2=CMGT 3=CMLE 4=CMLT.
+    SimdCmpZero { op: u32, size: u32, q: bool, rn: u32, rd: u32 },
     /// SHL/USHR (vector, immediate).
     SimdShiftImm { logical_right: bool, size: u32, q: bool, imm: u32, rn: u32, rd: u32 },
     /// REV64/REV32/REV16, CNT (vector).
@@ -1720,6 +2428,63 @@ pub enum Insn {
     FpGp { to_gp: bool, sf: bool, rn: u32, rd: u32 },
     /// TBZ/TBNZ.
     Tbz { nonzero: bool, rt: u32, bit: u32, imm: i64 },
+    /// LDAR/LDARB/LDARH and STLR/STLRB/STLRH (acquire/release single).
+    AtomicLdSt { store: bool, size: u32, rn: u32, rt: u32 },
+    /// LDXR/LDAXR and STXR/STLXR (exclusive monitor).
+    Exclusive { store: bool, acquire: bool, size: u32, rs: u32, rn: u32, rt: u32 },
+    /// LSE atomic memory op (LDADD..SWP); `op` is the LSE_* opcode.
+    LseAtomic { op: u32, size: u32, rs: u32, rn: u32, rt: u32 },
+    /// LSE CAS (`pair == false`) or CASP (`pair == true`).
+    LseCas { size: u32, pair: bool, rs: u32, rn: u32, rt: u32 },
+    /// CCMP/CCMN: conditional compare.
+    CondCmp { sf: bool, sub: bool, reg: bool, cond: u32, rn: u32, op2: u32, nzcv: u32 },
+    /// EXTR: extract a register pair at a bit offset.
+    Extr { sf: bool, rn: u32, rm: u32, imms: u32, rd: u32 },
+    /// Data-processing (2 source): LSLV/LSRV/ASRV/RORV/UDIV/SDIV/CRC32*.
+    /// `op` is the raw opcode field (bits 15:10).
+    Data2Src { op: u32, sf: bool, rm: u32, rn: u32, rd: u32 },
+    /// Data-processing (1 source): RBIT/REV16/REV32/REV/CLZ/CLS.
+    Data1Src { op: u32, sf: bool, rn: u32, rd: u32 },
+    /// ADC/ADCS/SBC/SBCS.
+    AdcSbc { sf: bool, sub: bool, set_flags: bool, rm: u32, rn: u32, rd: u32 },
+    /// MTE GPR helper: 0=SUBP 1=SUBPS 2=IRG 3=GMI.
+    MteGpr { op: u32, rn: u32, rm: u32, rd: u32 },
+    /// MTE memory op: 0=STG 1=STZG 2=ST2G 3=STZ2G 4=LDG 5=STGM 6=LDGM.
+    MteMem { op: u32, mode: u32, rt: u32, rn: u32, imm: i64 },
+    /// DC ZVA (zero a cache block).
+    DcZva { rt: u32 },
+    /// MSR <pstatefield>, #imm — accepted and ignored.
+    MsrPstate { imm: u32 },
+    /// BRK.
+    Brk,
+    /// SIMD&FP load/store (register offset).
+    SimdLdStReg { store: bool, bytes: u32, rn: u32, rt: u32, rm: u32, option: u32, s: bool },
+    /// LD1/ST1..LD4/ST4 structure load/store (optionally post-indexed).
+    SimdMulti { store: bool, q: bool, size: u32, count: u32, post: bool, rm: u32, rn: u32, rt: u32 },
+    /// LD1R/LD2R/LD3R/LD4R (load single element and replicate).
+    SimdRepl { q: bool, size: u32, count: u32, rn: u32, rt: u32 },
+    /// XTN/XTN2/SQXTN/UQXTN/SQXTUN: `op` is 0=XTN 1=SQXTN 2=UQXTN 3=SQXTUN.
+    SimdNarrow { op: u32, q: bool, size: u32, rn: u32, rd: u32 },
+    /// SHRN/SHRN2/RSHRN/RSHRN2.
+    SimdShiftNarrow { round: bool, q: bool, size: u32, shift: u32, rn: u32, rd: u32 },
+    /// ADDP/UMAXP/SMAXP/UMINP/SMINP: `op` is 0..4 in that order.
+    SimdPairwise { op: u32, size: u32, q: bool, rn: u32, rm: u32, rd: u32 },
+    /// ADDLP/UADDLP/SADALP/UADALP: `op` 0=SADDLP 1=UADDLP 2=SADALP 3=UADALP.
+    SimdAddlp { op: u32, size: u32, q: bool, rn: u32, rd: u32 },
+    /// ADDV/UADDLV/SADDLV/UMAXV/SMAXV/UMINV/SMINV: `op` 0..6 in that order.
+    SimdAcross { op: u32, size: u32, q: bool, rn: u32, rd: u32 },
+    /// USHL/SSHL (vector shift by register).
+    SimdShiftReg { signed: bool, size: u32, q: bool, rn: u32, rm: u32, rd: u32 },
+    /// TBL/TBX.
+    SimdTbl { q: bool, len: u32, tbx: bool, rn: u32, rm: u32, rd: u32 },
+    /// INS (general): insert a GPR into a vector lane.
+    SimdIns { q: bool, size: u32, index: u32, rn: u32, rd: u32 },
+    /// MOVI/MVNI (vector immediate).
+    SimdMovImm { q: bool, op: bool, cmode: u32, o2: bool, imm8: u32, rd: u32 },
+    /// FCSEL.
+    FpSel { sf: bool, cond: u32, rn: u32, rm: u32, rd: u32 },
+    /// FCCMP/FCCMPE.
+    FpCc { sf: bool, rn: u32, rm: u32, nzcv: u32 },
 }
 
 /// ARM `ExtendReg` for ADD/SUB (extended register) operands.
@@ -1751,6 +2516,7 @@ fn q_lane(v: u128, esize: u32, idx: u32) -> u64 {
 
 /// Vector integer ALU on same-width lanes.
 /// 0=ADD 1=SUB 2=AND 3=ORR 4=EOR 5=BIC 6=CMEQ 7=CMHI 8=CMHS 9=MUL
+/// 10=CMGT(signed) 11=CMGE(signed) 12=CMTST
 fn simd_three(op: u32, size: u32, q: bool, a: u128, b: u128) -> u128 {
     let esize = 8u32 << size;
     let lanes = if q { 128 / esize } else { 64 / esize };
@@ -1787,11 +2553,66 @@ fn simd_three(op: u32, size: u32, q: bool, a: u128, b: u128) -> u128 {
                     0
                 }
             }
+            10 => {
+                if sext_lane(x, esize) > sext_lane(y, esize) {
+                    m
+                } else {
+                    0
+                }
+            }
+            11 => {
+                if sext_lane(x, esize) >= sext_lane(y, esize) {
+                    m
+                } else {
+                    0
+                }
+            }
+            12 => {
+                if x & y != 0 {
+                    m
+                } else {
+                    0
+                }
+            }
             _ => x.wrapping_mul(y) & m,
         };
         out |= (z as u128) << (i * esize);
     }
     out
+}
+
+/// Sign-extend one lane of `esize` bits to an i64.
+fn sext_lane(v: u64, esize: u32) -> i64 {
+    if esize >= 64 {
+        v as i64
+    } else {
+        let sh = 64 - esize;
+        ((v << sh) as i64) >> sh
+    }
+}
+
+/// Pairwise reduce two lanes: 0=ADDP 1=UMAXP 2=SMAXP 3=UMINP 4=SMINP.
+fn pairwise_op(op: u32, esize: u32, x: u64, y: u64, m: u64) -> u64 {
+    match op {
+        0 => x.wrapping_add(y) & m,
+        1 => x.max(y),
+        2 => {
+            if sext_lane(x, esize) >= sext_lane(y, esize) { x } else { y }
+        }
+        3 => x.min(y),
+        _ => {
+            if sext_lane(x, esize) <= sext_lane(y, esize) { x } else { y }
+        }
+    }
+}
+
+/// Read a scalar FP register, widening single to double.
+fn f64_reg(q: u128, sf: bool) -> f64 {
+    if sf {
+        f64::from_bits(q as u64)
+    } else {
+        f32::from_bits(q as u32) as f64
+    }
 }
 
 /// 0=ZIP1 1=UZP1 2=TRN1.
@@ -1837,6 +2658,82 @@ fn sign_extend(value: u64, bits: u32) -> i64 {
     ((value << shift) as i64) >> shift
 }
 
+/// ARM `AdvSIMDExpandImm` for MOVI/MVNI. `cmode == 0xf` selects FMOV and is
+/// handled by the scalar FP path, so it returns `None` here.
+fn simd_modified_imm(q: bool, op: bool, cmode: u32, imm8: u32) -> Option<u128> {
+    if cmode == 0xf {
+        return None;
+    }
+    if cmode == 0xe && op {
+        // `MOVI Vd.2D, #imm8`: operand is a 64-bit *bitmask*, each imm8 bit
+        // selecting a 0x00 or 0xFF byte. This is the form `movi v0.2d, #0`
+        // (and #all-ones) uses; it is not MVNI's 8-bit splat.
+        let mut elem = 0u64;
+        for i in 0..8 {
+            if (imm8 >> i) & 1 != 0 {
+                elem |= 0xffu64 << (i * 8);
+            }
+        }
+        return Some(if q {
+            elem as u128 | ((elem as u128) << 64)
+        } else {
+            elem as u128
+        });
+    }
+    let (esize, shift, msl) = if cmode == 0xe {
+        (8u32, 0u32, false)
+    } else if cmode & 0x8 != 0 {
+        (16u32, ((cmode >> 1) & 1) * 8, cmode & 1 != 0)
+    } else {
+        (32u32, ((cmode >> 1) & 3) * 8, cmode & 1 != 0)
+    };
+    let mut elem = (imm8 as u64) << shift;
+    if msl && shift > 0 {
+        elem |= (1u64 << shift) - 1;
+    }
+    let m = lane_mask(esize);
+    elem &= m;
+    if op {
+        elem = (!elem) & m; // MVNI
+    }
+    let lanes = if q { 128 / esize } else { 64 / esize };
+    let mut out = 0u128;
+    for i in 0..lanes {
+        out |= (elem as u128) << (i * esize);
+    }
+    Some(out)
+}
+
+/// Bitwise reflected CRC32 update, as implemented by the ARMv8 CRC32/CRC32C
+/// instructions. `poly` is the reflected polynomial.
+fn crc32_step(crc: u32, data: u64, bytes: u32, poly: u32) -> u32 {
+    let mut c = crc;
+    for i in 0..(bytes * 8) {
+        let bit = ((data >> i) & 1) as u32;
+        let mix = (c ^ bit) & 1;
+        c = (c >> 1) ^ (poly & 0u32.wrapping_sub(mix));
+    }
+    c
+}
+
+/// Pack an AArch64 system-register name into one u32.
+pub const fn sysreg_key(op1: u32, crn: u32, crm: u32, op2: u32) -> u32 {
+    (op1 << 11) | (crn << 7) | (crm << 3) | op2
+}
+
+const SYS_TPIDR_EL0: u32 = sysreg_key(3, 13, 0, 2);
+const SYS_TPIDRRO_EL0: u32 = sysreg_key(3, 13, 0, 3);
+const SYS_CNTFRQ_EL0: u32 = sysreg_key(3, 14, 0, 0);
+const SYS_CNTPCT_EL0: u32 = sysreg_key(3, 14, 0, 1);
+const SYS_CNTVCT_EL0: u32 = sysreg_key(3, 14, 0, 2);
+const SYS_CTR_EL0: u32 = sysreg_key(3, 0, 0, 1);
+const SYS_DCZID_EL0: u32 = sysreg_key(3, 0, 0, 7);
+const SYS_FPCR: u32 = sysreg_key(3, 4, 4, 0);
+const SYS_FPSR: u32 = sysreg_key(3, 4, 4, 1);
+const SYS_NZCV: u32 = sysreg_key(3, 4, 2, 0);
+const SYS_DAIF: u32 = sysreg_key(3, 4, 2, 1);
+const SYS_SP_EL0: u32 = sysreg_key(0, 4, 1, 0);
+
 /// Decode one 32-bit AArch64 instruction into the supported subset.
 pub fn decode(insn: u32) -> Result<Insn, InterpError> {
     // MOVZ / MOVN / MOVK: sf opc 100101 hw imm16 Rd
@@ -1849,11 +2746,12 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             imm16: (insn >> 5) & 0xffff,
         });
     }
-    // Logical shifted register: sf 0 opc 01010 shift N Rm imm6 Rn Rd
-    // bit21 (N) must be 0 for AND/ORR/EOR/ANDS; MOV register = ORR with Rn=31.
-    if (insn >> 24) & 0x1f == 0x0a && (insn >> 21) & 1 == 0 {
+    // Logical shifted register: sf opc 01010 shift N Rm imm6 Rn Rd.
+    // N==1 selects the inverted forms (BIC/ORN/EON/BICS).
+    if (insn >> 24) & 0x1f == 0x0a {
         return Ok(Insn::LogicalReg {
             sf: (insn >> 31) & 1 == 1,
+            n: (insn >> 21) & 1 == 1,
             opc: (insn >> 29) & 0x3,
             shift: (insn >> 22) & 0x3,
             imm6: (insn >> 10) & 0x3f,
@@ -1976,12 +2874,95 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             rn: (insn >> 5) & 0x1f,
         });
     }
-    // LDR / STR (register offset), zero-extending loads.
+    // ---- Atomic / exclusive / LSE / MTE ----
+    // LDAR/STLR/STLLRB...: bit23 == 1, bits[29:24] == 001000, low == 0x7ff.
+    // Bit23 separates LDAR/STLR from the exclusive LDXR/STXR forms, which
+    // share bits[21:10] == 0x7ff.
+    if (insn >> 24) & 0x3f == 0x08 && (insn >> 23) & 1 == 1 && (insn >> 10) & 0xfff == 0x7ff {
+        return Ok(Insn::AtomicLdSt {
+            store: (insn >> 22) & 1 == 0,
+            size: (insn >> 30) & 3,
+            rn: (insn >> 5) & 0x1f,
+            rt: insn & 0x1f,
+        });
+    }
+    // LDXR/LDAXR/STXR/STLXR.
+    if (insn >> 24) & 0x3f == 0x08
+        && (insn >> 21) & 1 == 0
+        && (insn >> 10) & 0x1f == 0x1f
+        && (insn >> 23) & 1 == 0
+    {
+        let load = (insn >> 22) & 1 == 1;
+        if !load || (insn >> 16) & 0x1f == 0x1f {
+            return Ok(Insn::Exclusive {
+                store: !load,
+                acquire: (insn >> 15) & 1 == 1,
+                size: (insn >> 30) & 3,
+                rs: (insn >> 16) & 0x1f,
+                rn: (insn >> 5) & 0x1f,
+                rt: insn & 0x1f,
+            });
+        }
+    }
+    // CAS / CASP.
+    if (insn >> 24) & 0x3f == 0x08 && (insn >> 21) & 1 == 1 && (insn >> 10) & 0x1f == 0x1f
+    {
+        return Ok(Insn::LseCas {
+            size: (insn >> 30) & 3,
+            pair: (insn >> 23) & 1 == 0,
+            rs: (insn >> 16) & 0x1f,
+            rn: (insn >> 5) & 0x1f,
+            rt: insn & 0x1f,
+        });
+    }
+    // LSE atomic memory operations (LDADD/LDCLR/LDEOR/LDSET/LD{S,U}{MAX,MIN}/SWP).
+    if (insn >> 24) & 0x3f == 0x38 && (insn >> 21) & 1 == 1 && (insn >> 10) & 0x3 == 0 {
+        let op = (insn >> 12) & 0xf;
+        if op <= 8 {
+            return Ok(Insn::LseAtomic {
+                op,
+                size: (insn >> 30) & 3,
+                rs: (insn >> 16) & 0x1f,
+                rn: (insn >> 5) & 0x1f,
+                rt: insn & 0x1f,
+            });
+        }
+    }
+    // MTE memory ops (STG/STZG/ST2G/STZ2G/LDG/STGM/LDGM).
+    if (insn >> 24) & 0xff == 0xd9 && (insn >> 21) & 1 == 1 {
+        let opc = (insn >> 22) & 3;
+        let mode = (insn >> 10) & 3;
+        let op = match (opc, mode) {
+            (0, _) => Some(0u32),
+            (1, 0) => Some(4),
+            (1, _) => Some(1),
+            (2, 0) => Some(5),
+            (2, _) => Some(2),
+            (3, 0) => Some(6),
+            (3, _) => Some(3),
+            _ => None,
+        };
+        if let Some(op) = op {
+            return Ok(Insn::MteMem {
+                op,
+                mode,
+                rt: insn & 0x1f,
+                rn: (insn >> 5) & 0x1f,
+                imm: sign_extend(((insn >> 12) & 0x1ff) as u64, 9) * 16,
+            });
+        }
+    }
+    // BRK.
+    if insn & 0xffe0001f == 0xd4200000 {
+        return Ok(Insn::Brk);
+    }
+    // LDR / STR (register offset). opc 00=STR 01=LDR 10=LDRS*X 11=LDRS*W.
     if insn & 0x3f200c00 == 0x38200800 {
         let opc = (insn >> 22) & 0x3;
-        if opc <= 1 {
+        if !(opc == 3 && (insn >> 30) & 0x3 == 3) {
             return Ok(Insn::LoadStoreReg {
                 store: opc == 0,
+                signed: opc >= 2,
                 size: (insn >> 30) & 0x3,
                 rn: (insn >> 5) & 0x1f,
                 rt: insn & 0x1f,
@@ -2067,13 +3048,76 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             rd: insn & 0x1f,
         });
     }
-    // UDIV / SDIV.
-    if insn & 0x1fe0fc00 == 0x1ac00800 {
-        return Ok(Insn::Div {
+    // EXTR.
+    if (insn >> 23) & 0x3f == 0b100111
+        && (insn >> 29) & 0x3 == 0
+        && (insn >> 21) & 1 == 0
+        && (insn >> 22) & 1 == (insn >> 31) & 1
+    {
+        return Ok(Insn::Extr {
             sf: (insn >> 31) & 1 == 1,
-            signed: (insn >> 30) & 1 == 1,
+            rm: (insn >> 16) & 0x1f,
+            imms: (insn >> 10) & 0x3f,
+            rn: (insn >> 5) & 0x1f,
+            rd: insn & 0x1f,
+        });
+    }
+    // ADC / ADCS / SBC / SBCS.
+    if insn & 0x1fe0fc00 == 0x1a000000 {
+        return Ok(Insn::AdcSbc {
+            sf: (insn >> 31) & 1 == 1,
+            sub: (insn >> 30) & 1 == 1,
+            set_flags: (insn >> 29) & 1 == 1,
             rm: (insn >> 16) & 0x1f,
             rn: (insn >> 5) & 0x1f,
+            rd: insn & 0x1f,
+        });
+    }
+    // CCMP / CCMN.
+    if insn & 0x3fe0_0410 == 0x3a40_0000 {
+        return Ok(Insn::CondCmp {
+            sf: (insn >> 31) & 1 == 1,
+            sub: (insn >> 30) & 1 == 1,
+            reg: (insn >> 11) & 1 == 0,
+            cond: (insn >> 12) & 0xf,
+            rn: (insn >> 5) & 0x1f,
+            op2: (insn >> 16) & 0x1f,
+            nzcv: insn & 0xf,
+        });
+    }
+    // Data-processing (2 source) / (1 source) and MTE GPR helpers.
+    if (insn >> 21) & 0xff == 0xd6 && (insn >> 29) & 1 == 0 {
+        let sf = (insn >> 31) & 1 == 1;
+        let rn = (insn >> 5) & 0x1f;
+        let rd = insn & 0x1f;
+        let rm = (insn >> 16) & 0x1f;
+        let op = (insn >> 10) & 0x3f;
+        if (insn >> 30) & 1 == 1 {
+            // 1-source: RBIT/REV16/REV32/REV/CLZ/CLS.
+            if (insn >> 16) & 0x1f == 0 && op <= 5 {
+                return Ok(Insn::Data1Src { op, sf, rn, rd });
+            }
+        } else {
+            match op {
+                0 => return Ok(Insn::MteGpr { op: 0, rn, rm, rd }), // SUBP
+                4 => return Ok(Insn::MteGpr { op: 2, rn, rm, rd }), // IRG
+                5 => return Ok(Insn::MteGpr { op: 3, rn, rm, rd }), // GMI
+                2 | 3 => {
+                    return Ok(Insn::Div { sf, signed: op == 3, rm, rn, rd });
+                }
+                8..=11 | 16..=23 => return Ok(Insn::Data2Src { op, sf, rm, rn, rd }),
+                _ => {}
+            }
+        }
+    }
+    // SUBPS (MTE, sets flags).
+    if (insn >> 21) & 0xff == 0xd6 && (insn >> 30) & 1 == 0 && (insn >> 29) & 1 == 1
+        && (insn >> 10) & 0x3f == 0
+    {
+        return Ok(Insn::MteGpr {
+            op: 1,
+            rn: (insn >> 5) & 0x1f,
+            rm: (insn >> 16) & 0x1f,
             rd: insn & 0x1f,
         });
     }
@@ -2095,15 +3139,29 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             });
         }
     }
-    // MRS / MSR of the system registers bionic touches.
-    let sys = insn & 0xffff_ffe0;
-    let rt = insn & 0x1f;
-    match sys {
-        0xd53bd040 => return Ok(Insn::SystemReg { msr: false, reg: 0, rt }),
-        0xd51bd040 => return Ok(Insn::SystemReg { msr: true, reg: 0, rt }),
-        0xd53be040 => return Ok(Insn::SystemReg { msr: false, reg: 1, rt }),
-        0xd53be000 => return Ok(Insn::SystemReg { msr: false, reg: 2, rt }),
-        _ => {}
+    // MRS / MSR (system register) plus the system instructions we accept.
+    if insn & 0xffc0_0000 == 0xd500_0000 {
+        let l = (insn >> 21) & 1 == 1;
+        let o0 = (insn >> 19) & 0x3;
+        let op1 = (insn >> 16) & 0x7;
+        let crn = (insn >> 12) & 0xf;
+        let crm = (insn >> 8) & 0xf;
+        let op2 = (insn >> 5) & 0x7;
+        let rt = insn & 0x1f;
+        if o0 == 3 {
+            return Ok(Insn::SystemReg {
+                msr: !l,
+                reg: sysreg_key(op1, crn, crm, op2),
+                rt,
+            });
+        }
+        if !l && o0 == 1 && (op1, crn, crm, op2) == (3, 7, 4, 1) {
+            return Ok(Insn::DcZva { rt });
+        }
+        if !l && o0 == 0 {
+            return Ok(Insn::MsrPstate { imm: rt });
+        }
+        return Ok(Insn::Nop);
     }
     // TBZ / TBNZ
     if insn & 0x7e000000 == 0x36000000 {
@@ -2115,6 +3173,21 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
         });
     }
     // ---- SIMD & FP ----
+    // SIMD&FP load/store (register offset).
+    if insn & 0x3f200c00 == 0x3c200800 {
+        let size = (insn >> 30) & 0x3;
+        let opc = (insn >> 22) & 0x3;
+        let bytes = simd_access_bytes(size, opc)?;
+        return Ok(Insn::SimdLdStReg {
+            store: opc & 1 == 0,
+            bytes,
+            rn: (insn >> 5) & 0x1f,
+            rt: insn & 0x1f,
+            rm: (insn >> 16) & 0x1f,
+            option: (insn >> 13) & 0x7,
+            s: (insn >> 12) & 1 == 1,
+        });
+    }
     // SIMD&FP load/store, unsigned offset (V=1, bit24=1).
     if (insn >> 26) & 1 == 1 && insn & 0x3f000000 == 0x3d000000 {
         let size = (insn >> 30) & 0x3;
@@ -2161,6 +3234,54 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             rt2: (insn >> 10) & 0x1f,
             rn: (insn >> 5) & 0x1f,
         });
+    }
+    // LD1/ST1..LD4/ST4 structure and LD1R..LD4R replicate loads.
+    let struct_mode = (insn >> 23) & 0x7f;
+    if struct_mode == 0x18 || struct_mode == 0x19 || struct_mode == 0x1a {
+        let q = (insn >> 30) & 1 == 1;
+        let size = (insn >> 10) & 0x3;
+        if struct_mode == 0x1a {
+            let opcode = (insn >> 12) & 0xf;
+            let count = match opcode {
+                0xc => 1 + ((insn >> 21) & 1),
+                0xe => 3 + ((insn >> 21) & 1),
+                _ => 0,
+            };
+            if count != 0 {
+                return Ok(Insn::SimdRepl {
+                    q,
+                    size,
+                    count,
+                    rn: (insn >> 5) & 0x1f,
+                    rt: insn & 0x1f,
+                });
+            }
+        } else {
+            let post = struct_mode == 0x19;
+            let opcode = (insn >> 12) & 0xf;
+            let count = match opcode {
+                0x7 => 1u32,
+                0xa => 2,
+                0x6 => 3,
+                0x2 => 4,
+                0x8 => 2,
+                0x4 => 3,
+                0x0 => 4,
+                _ => 0,
+            };
+            if count != 0 {
+                return Ok(Insn::SimdMulti {
+                    store: (insn >> 22) & 1 == 0,
+                    q,
+                    size,
+                    count,
+                    post,
+                    rm: (insn >> 16) & 0x1f,
+                    rn: (insn >> 5) & 0x1f,
+                    rt: insn & 0x1f,
+                });
+            }
+        }
     }
     // SMOV / UMOV (element to general-purpose register).
     let elem_key = insn & 0x3fe0fc00;
@@ -2283,22 +3404,181 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             });
         }
     }
-    // CMEQ Vd.T, Vn.T, #0.
-    if insn & 0x3f3ffc00 == 0x0e209800 {
-        return Ok(Insn::SimdCmeqZero {
+    // XTN/XTN2/SQXTN/UQXTN/SQXTUN narrow family.
+    let narrow_key = insn & 0x3f3ffc00;
+    if narrow_key == 0x0e212800 || narrow_key == 0x0e214800
+        || narrow_key == 0x2e214800 || narrow_key == 0x2e212800
+    {
+        let op = match narrow_key {
+            0x0e212800 => 0u32,
+            0x0e214800 => 1,
+            0x2e214800 => 2,
+            _ => 3,
+        };
+        return Ok(Insn::SimdNarrow {
+            op,
+            q: (insn >> 30) & 1 == 1,
+            size: (insn >> 22) & 0x3,
+            rn: (insn >> 5) & 0x1f,
+            rd: insn & 0x1f,
+        });
+    }
+    // SHRN/SHRN2/RSHRN/RSHRN2. `size` is derived from the imm range rule.
+    let shrn_key = insn & 0x3f80fc00;
+    if shrn_key == 0x0f008400 || shrn_key == 0x0f008c00 {
+        let imm = (insn >> 16) & 0x7f;
+        let mut size = None;
+        for s in 0..3u32 {
+            let esize = 8u32 << s;
+            if imm > esize && imm <= 2 * esize {
+                size = Some(s);
+                break;
+            }
+        }
+        if let Some(size) = size {
+            let esize = 8u32 << size;
+            return Ok(Insn::SimdShiftNarrow {
+                round: shrn_key == 0x0f008c00,
+                q: (insn >> 30) & 1 == 1,
+                size,
+                shift: 2 * esize - imm,
+                rn: (insn >> 5) & 0x1f,
+                rd: insn & 0x1f,
+            });
+        }
+    }
+    // Compare against zero: CMEQ/CMGE/CMGT/CMLE/CMLT.
+    let cz_key = insn & 0x3f3ffc00;
+    let cz_op = match cz_key {
+        0x0e209800 => Some(0u32),
+        0x2e208800 => Some(1),
+        0x0e208800 => Some(2),
+        0x2e209800 => Some(3),
+        0x0e20a800 => Some(4),
+        _ => None,
+    };
+    if let Some(op) = cz_op {
+        return Ok(Insn::SimdCmpZero {
+            op,
             size: (insn >> 22) & 0x3,
             q: (insn >> 30) & 1 == 1,
             rn: (insn >> 5) & 0x1f,
             rd: insn & 0x1f,
         });
     }
-    // Integer three-same: ADD/SUB/CMEQ/MUL.
+    // ADDLP/UADDLP/SADALP/UADALP.
+    let addlp_key = insn & 0x3f3ffc00;
+    let addlp_op = match addlp_key {
+        0x0e202800 => Some(0u32),
+        0x2e202800 => Some(1),
+        0x0e206800 => Some(2),
+        0x2e206800 => Some(3),
+        _ => None,
+    };
+    if let Some(op) = addlp_op {
+        return Ok(Insn::SimdAddlp {
+            op,
+            size: (insn >> 22) & 0x3,
+            q: (insn >> 30) & 1 == 1,
+            rn: (insn >> 5) & 0x1f,
+            rd: insn & 0x1f,
+        });
+    }
+    // Pairwise: ADDP/UMAXP/SMAXP/UMINP/SMINP.
+    let pair_key = insn & 0x3f20fc00;
+    let pair_op = match pair_key {
+        0x0e20bc00 => Some(0u32),
+        0x2e20a400 => Some(1),
+        0x0e20a400 => Some(2),
+        0x2e20ac00 => Some(3),
+        0x0e20ac00 => Some(4),
+        _ => None,
+    };
+    if let Some(op) = pair_op {
+        return Ok(Insn::SimdPairwise {
+            op,
+            size: (insn >> 22) & 0x3,
+            q: (insn >> 30) & 1 == 1,
+            rn: (insn >> 5) & 0x1f,
+            rm: (insn >> 16) & 0x1f,
+            rd: insn & 0x1f,
+        });
+    }
+    // Across lanes: ADDV/UADDLV/SADDLV/UMAXV/SMAXV/UMINV/SMINV.
+    let across_key = insn & 0x3f3ffc00;
+    let across_op = match across_key {
+        0x0e31b800 => Some(0u32),
+        0x2e303800 => Some(1),
+        0x0e303800 => Some(2),
+        0x2e30a800 => Some(3),
+        0x0e30a800 => Some(4),
+        0x2e31a800 => Some(5),
+        0x0e31a800 => Some(6),
+        _ => None,
+    };
+    if let Some(op) = across_op {
+        return Ok(Insn::SimdAcross {
+            op,
+            size: (insn >> 22) & 0x3,
+            q: (insn >> 30) & 1 == 1,
+            rn: (insn >> 5) & 0x1f,
+            rd: insn & 0x1f,
+        });
+    }
+    // USHL / SSHL.
+    let shreg_key = insn & 0x3f20fc00;
+    if shreg_key == 0x2e204400 || shreg_key == 0x0e204400 {
+        return Ok(Insn::SimdShiftReg {
+            signed: shreg_key == 0x0e204400,
+            size: (insn >> 22) & 0x3,
+            q: (insn >> 30) & 1 == 1,
+            rn: (insn >> 5) & 0x1f,
+            rm: (insn >> 16) & 0x1f,
+            rd: insn & 0x1f,
+        });
+    }
+    // TBL / TBX.
+    if (insn >> 21) & 1 == 0
+        && (insn >> 29) & 1 == 0
+        && (insn >> 10) & 0x3 == 0
+        && (insn >> 12) & 0xf <= 6
+    {
+        let len = ((insn >> 13) & 0x3) + 1;
+        return Ok(Insn::SimdTbl {
+            q: (insn >> 30) & 1 == 1,
+            len,
+            tbx: (insn >> 12) & 1 == 1,
+            rn: (insn >> 5) & 0x1f,
+            rm: (insn >> 16) & 0x1f,
+            rd: insn & 0x1f,
+        });
+    }
+    // INS (general): insert a GPR into a vector lane.
+    if insn & 0x3fe0fc00 == 0x0e001c00 {
+        let imm5 = (insn >> 16) & 0x1f;
+        if imm5 != 0 {
+            let size = imm5.trailing_zeros();
+            return Ok(Insn::SimdIns {
+                q: (insn >> 30) & 1 == 1,
+                size,
+                index: imm5 >> (size + 1),
+                rn: (insn >> 5) & 0x1f,
+                rd: insn & 0x1f,
+            });
+        }
+    }
+    // Integer three-same: ADD/SUB/CMEQ/MUL plus the comparison group.
     let three_key = insn & 0x3f20fc00;
     let three_op = match three_key {
         0x0e208400 => 0u32,
         0x2e208400 => 1,
         0x2e208c00 => 6,
         0x0e209c00 => 9,
+        0x0e203400 => 10, // CMGT (signed)
+        0x2e203400 => 7,  // CMHI (unsigned)
+        0x0e203c00 => 11, // CMGE (signed)
+        0x2e203c00 => 8,  // CMHS (unsigned)
+        0x0e208c00 => 12, // CMTST
         _ => 99,
     };
     if three_op != 99 {
@@ -2311,13 +3591,17 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             rd: insn & 0x1f,
         });
     }
-    // Logical three-same: AND/ORR/EOR/BIC.
-    let logic_key = insn & 0x3fa0fc00;
+    // Logical three-same: AND/BIC/ORR/ORN/EOR/BSL/BIT/BIF.
+    let logic_key = insn & 0x3fe0fc00;
     let logic_op = match logic_key {
-        0x0e201c00 => 2u32,
-        0x0ea01c00 => 3,
-        0x2e201c00 => 4,
-        0x2ea01c00 => 5,
+        0x0e201c00 => 2u32, // AND
+        0x0e601c00 => 5,    // BIC
+        0x0ea01c00 => 3,    // ORR
+        0x0ee01c00 => 15,   // ORN
+        0x2e201c00 => 4,    // EOR
+        0x2e601c00 => 14,   // BSL (same function as BIT)
+        0x2ea01c00 => 14,   // BIT
+        0x2ee01c00 => 13,   // BIF (inverted selector)
         _ => 99,
     };
     if logic_op != 99 {
@@ -2330,9 +3614,47 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             rd: insn & 0x1f,
         });
     }
+    // MOVI/MVNI (vector immediate) and FMOV (vector immediate).
+    if insn & 0x9ff8_0000 == 0x0f00_0000 {
+        let q = (insn >> 30) & 1 == 1;
+        let op = (insn >> 29) & 1 == 1;
+        let cmode = (insn >> 12) & 0xf;
+        let o2 = (insn >> 11) & 1 == 1;
+        let imm8 = (((insn >> 16) & 0x7) << 5) | ((insn >> 5) & 0x1f);
+        return Ok(Insn::SimdMovImm { q, op, cmode, o2, imm8, rd: insn & 0x1f });
+    }
     // Scalar FP: FMOV (GP), FMOV (imm), FMOV (reg), conversions.
     let fp_key = insn & 0xffe0fc00;
     let fp2_key = insn & 0xff60fc00;
+    // FCSEL.
+    if insn & 0xffe00c00 == 0x1e200c00 || insn & 0xffe00c00 == 0x1e600c00 {
+        return Ok(Insn::FpSel {
+            sf: insn & 0xffe00c00 == 0x1e600c00,
+            cond: (insn >> 12) & 0xf,
+            rn: (insn >> 5) & 0x1f,
+            rm: (insn >> 16) & 0x1f,
+            rd: insn & 0x1f,
+        });
+    }
+    // FCCMP / FCCMPE.
+    if insn & 0xffe00c00 == 0x1e200400 || insn & 0xffe00c00 == 0x1e600400 {
+        return Ok(Insn::FpCc {
+            sf: insn & 0xffe00c00 == 0x1e600400,
+            rn: (insn >> 5) & 0x1f,
+            rm: (insn >> 16) & 0x1f,
+            nzcv: insn & 0xf,
+        });
+    }
+    // FNMUL (folded into FpBin op 6).
+    if fp2_key == 0x1e208800 || fp2_key == 0x1e608800 {
+        return Ok(Insn::FpBin {
+            op: 6,
+            sf: fp2_key == 0x1e608800,
+            rn: (insn >> 5) & 0x1f,
+            rm: (insn >> 16) & 0x1f,
+            rd: insn & 0x1f,
+        });
+    }
     if fp2_key == 0x1e202800 || fp2_key == 0x1e602800
         || fp2_key == 0x1e203800 || fp2_key == 0x1e603800
         || fp2_key == 0x1e200800 || fp2_key == 0x1e600800

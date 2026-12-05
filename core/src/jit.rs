@@ -61,9 +61,21 @@ pub fn classify(word: u32) -> Option<PassthroughStop> {
         | Insn::LoadStoreReg { .. }
         | Insn::LoadStoreUnscaled { .. }
         | Insn::SimdLdSt { .. }
-        | Insn::SimdLdStPair { .. } => Some(PassthroughStop::Memory),
+        | Insn::SimdLdStPair { .. }
+        | Insn::SimdLdStReg { .. }
+        | Insn::SimdMulti { .. }
+        | Insn::SimdRepl { .. }
+        | Insn::AtomicLdSt { .. }
+        | Insn::Exclusive { .. }
+        | Insn::LseAtomic { .. }
+        | Insn::LseCas { .. }
+        | Insn::MteMem { .. }
+        | Insn::DcZva { .. } => Some(PassthroughStop::Memory),
         Insn::BranchReg { .. } => Some(PassthroughStop::Branch),
-        Insn::LoadLiteral { .. } | Insn::SystemReg { .. } => Some(PassthroughStop::Unknown),
+        Insn::LoadLiteral { .. }
+        | Insn::SystemReg { .. }
+        | Insn::MsrPstate { .. }
+        | Insn::Brk => Some(PassthroughStop::Unknown),
         // ADR/ADRP are PC-relative: copying them verbatim to a different host
         // PC yields a wrong guest address. The old code classified them as
         // native — a false passthrough. Treat them as a boundary here; the
@@ -74,10 +86,17 @@ pub fn classify(word: u32) -> Option<PassthroughStop> {
         | Insn::Bitfield { .. } | Insn::MulAdd { .. }
         | Insn::MulLong { .. } | Insn::MulHigh { .. } | Insn::LogicalImm { .. }
         | Insn::CondSelect { .. } | Insn::Div { .. }
+        | Insn::Extr { .. } | Insn::CondCmp { .. }
+        | Insn::Data2Src { .. } | Insn::Data1Src { .. } | Insn::AdcSbc { .. }
+        | Insn::MteGpr { .. }
         | Insn::SimdToGp { .. } | Insn::SimdDupGp { .. } | Insn::SimdThree { .. }
-        | Insn::SimdCmeqZero { .. } | Insn::SimdShiftImm { .. } | Insn::SimdRev { .. }
+        | Insn::SimdCmpZero { .. } | Insn::SimdShiftImm { .. } | Insn::SimdRev { .. }
         | Insn::SimdExt { .. } | Insn::SimdPerm { .. } | Insn::SimdWidenAdd { .. }
-        | Insn::SimdAddpScalar { .. } | Insn::FpBin { .. } | Insn::FpUnary { .. }
+        | Insn::SimdAddpScalar { .. } | Insn::SimdNarrow { .. } | Insn::SimdShiftNarrow { .. }
+        | Insn::SimdPairwise { .. } | Insn::SimdAddlp { .. } | Insn::SimdAcross { .. }
+        | Insn::SimdShiftReg { .. } | Insn::SimdTbl { .. } | Insn::SimdIns { .. }
+        | Insn::SimdMovImm { .. }
+        | Insn::FpBin { .. } | Insn::FpUnary { .. } | Insn::FpSel { .. } | Insn::FpCc { .. }
         | Insn::FpCmp { .. } | Insn::FpCvtPrec { .. } | Insn::FpCvt { .. }
         | Insn::FpMovImm { .. } | Insn::FpMovReg { .. } | Insn::FpGp { .. } => None,
     }

@@ -100,7 +100,24 @@ impl Page {
 #[derive(Debug, Default)]
 pub struct Memory {
     pages: BTreeMap<u64, Page>,
+    /// Large `MAP_NORESERVE`-style reservations. Each entry covers
+    /// `[start, end)` with a single protection; pages are materialised only
+    /// when touched. This is what lets a guest reserve gigabytes of shadow
+    /// memory (scudo does) without the host paying for it up front.
+    lazy: BTreeMap<u64, LazyRange>,
 }
+
+/// A lazily-backed zero region. `end` is exclusive and page-aligned.
+#[derive(Debug, Clone, Copy)]
+struct LazyRange {
+    end: u64,
+    prot: Prot,
+}
+
+/// Minimum size before `map_zeroed` switches to lazy reservation. Small
+/// mappings (stacks, brk) stay fully materialised so the hot path is a plain
+/// `BTreeMap` lookup.
+const LAZY_MIN: u64 = 8 << 20;
 
 impl Memory {
     pub fn new() -> Self {
@@ -137,7 +154,15 @@ impl Memory {
         if len == 0 {
             return Ok(());
         }
-        self.map_pages(base, len, prot)
+        if len < LAZY_MIN {
+            return self.map_pages(base, len, prot);
+        }
+        let end = base.checked_add(len).ok_or(MemError::InvalidRange)?;
+        if !self.is_range_free(base, len) {
+            return Err(MemError::AlreadyMapped(base));
+        }
+        self.lazy.insert(base, LazyRange { end, prot });
+        Ok(())
     }
 
     /// Reserve the pages covering `[base, base+len)`.
@@ -148,7 +173,7 @@ impl Memory {
 
         let mut page = first;
         while page <= last {
-            if self.pages.contains_key(&page) {
+            if self.pages.contains_key(&page) || self.lazy_covers(page) {
                 return Err(MemError::AlreadyMapped(page));
             }
             page = page.checked_add(GUEST_PAGE).ok_or(MemError::InvalidRange)?;
@@ -160,6 +185,75 @@ impl Memory {
             page = page.checked_add(GUEST_PAGE).ok_or(MemError::InvalidRange)?;
         }
         Ok(())
+    }
+
+    /// Protection of the lazy reservation covering `page`, if any.
+    fn lazy_covers(&self, page: u64) -> bool {
+        self.lazy_prot(page).is_some()
+    }
+
+    fn lazy_prot(&self, page: u64) -> Option<Prot> {
+        let (&start, range) = self.lazy.range(..=page).next_back()?;
+        if page >= start && page < range.end {
+            Some(range.prot)
+        } else {
+            None
+        }
+    }
+
+    /// Clip existing lazy reservations to exclude `[addr, end)`.
+    fn lazy_remove(&mut self, addr: u64, end: u64) {
+        let hits: Vec<(u64, u64, Prot)> = self
+            .lazy
+            .range(..end)
+            .filter(|(s, r)| **s < end && r.end > addr)
+            .map(|(&s, r)| (s, r.end, r.prot))
+            .collect();
+        for (s, e, prot) in hits {
+            self.lazy.remove(&s);
+            if s < addr {
+                self.lazy.insert(s, LazyRange { end: addr, prot });
+            }
+            if e > end {
+                self.lazy.insert(end, LazyRange { end: e, prot });
+            }
+        }
+    }
+
+    /// Apply `prot` to lazy reservations intersecting `[addr, end)`, splitting
+    /// them at the range boundaries.
+    fn lazy_protect(&mut self, addr: u64, end: u64, prot: Prot) {
+        let hits: Vec<(u64, u64, Prot)> = self
+            .lazy
+            .range(..end)
+            .filter(|(s, r)| **s < end && r.end > addr)
+            .map(|(&s, r)| (s, r.end, r.prot))
+            .collect();
+        for (s, e, old) in hits {
+            let lo = s.max(addr);
+            let hi = e.min(end);
+            if lo == s && hi == e {
+                if let Some(r) = self.lazy.get_mut(&s) {
+                    r.prot = prot;
+                }
+                continue;
+            }
+            self.lazy.remove(&s);
+            if s < lo {
+                self.lazy.insert(s, LazyRange { end: lo, prot: old });
+            }
+            self.lazy.insert(lo, LazyRange { end: hi, prot });
+            if hi < e {
+                self.lazy.insert(hi, LazyRange { end: e, prot: old });
+            }
+        }
+    }
+
+    /// Materialise the zero page at `page` that a lazy range covers.
+    fn materialize(&mut self, page: u64) -> Option<Prot> {
+        let prot = self.lazy_prot(page)?;
+        self.pages.insert(page, Page::zeroed(prot));
+        Some(prot)
     }
 
     /// Remove every page in `[addr, addr+len)`.
@@ -175,13 +269,38 @@ impl Memory {
         }
         let end = addr.checked_add(len).ok_or(MemError::InvalidRange)?;
         let last = align_down(end - 1, GUEST_PAGE);
+        self.lazy_remove(addr, last + GUEST_PAGE);
 
-        let mut page = addr;
-        while page <= last {
-            self.pages.remove(&page);
-            page = page.checked_add(GUEST_PAGE).ok_or(MemError::InvalidRange)?;
+        let keys: Vec<u64> = self.pages.range(addr..last + GUEST_PAGE).map(|(&k, _)| k).collect();
+        for k in keys {
+            self.pages.remove(&k);
         }
         Ok(())
+    }
+
+    /// Length of `[start, end)` covered by materialised pages or lazy ranges.
+    fn covered_len(&self, start: u64, end: u64) -> u64 {
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        for (&p, _) in self.pages.range(start..end) {
+            spans.push((p, (p + GUEST_PAGE).min(end)));
+        }
+        for (&s, r) in self.lazy.range(..end) {
+            if s < end && r.end > start {
+                spans.push((s.max(start), r.end.min(end)));
+            }
+        }
+        spans.sort_unstable();
+        let mut total = 0u64;
+        let mut cur = start;
+        for (a, b) in spans {
+            if b <= cur {
+                continue;
+            }
+            let a = a.max(cur);
+            total += b - a;
+            cur = b;
+        }
+        total
     }
 
     /// Apply `prot` to every page in `[addr, addr+len)`.
@@ -195,24 +314,20 @@ impl Memory {
         let end = addr.checked_add(len).ok_or(MemError::InvalidRange)?;
         let first = align_down(addr, GUEST_PAGE);
         let last = align_down(end - 1, GUEST_PAGE);
+        let span_end = last + GUEST_PAGE;
 
-        // Validate the whole range first so an mprotect() over a hole does
-        // not leave a partially-updated permission map.
-        let mut page = first;
-        while page <= last {
-            if !self.pages.contains_key(&page) {
-                return Err(MemError::Unmapped(page));
-            }
-            page = page.checked_add(GUEST_PAGE).ok_or(MemError::InvalidRange)?;
+        if self.covered_len(first, span_end) < span_end - first {
+            // Report the first hole we can find cheaply.
+            return Err(MemError::Unmapped(first));
         }
 
-        let mut page = first;
-        while page <= last {
-            if let Some(entry) = self.pages.get_mut(&page) {
+        let keys: Vec<u64> = self.pages.range(first..span_end).map(|(&k, _)| k).collect();
+        for k in keys {
+            if let Some(entry) = self.pages.get_mut(&k) {
                 entry.prot = prot;
             }
-            page = page.checked_add(GUEST_PAGE).ok_or(MemError::InvalidRange)?;
         }
+        self.lazy_protect(first, span_end, prot);
         Ok(())
     }
 
@@ -224,16 +339,18 @@ impl Memory {
         let Some(end) = addr.checked_add(len) else {
             return false;
         };
-        let mut page = align_down(addr, GUEST_PAGE);
+        let first = align_down(addr, GUEST_PAGE);
         let last = align_down(end - 1, GUEST_PAGE);
-        while page <= last {
-            if self.pages.contains_key(&page) {
-                return false;
-            }
-            let Some(next) = page.checked_add(GUEST_PAGE) else {
-                return false;
-            };
-            page = next;
+        let span_end = last + GUEST_PAGE;
+        if self.pages.range(first..span_end).next().is_some() {
+            return false;
+        }
+        if self
+            .lazy
+            .range(..span_end)
+            .any(|(&s, r)| s < span_end && r.end > first)
+        {
+            return false;
         }
         true
     }
@@ -246,18 +363,10 @@ impl Memory {
         let Some(end) = addr.checked_add(len) else {
             return false;
         };
-        let mut page = align_down(addr, GUEST_PAGE);
+        let first = align_down(addr, GUEST_PAGE);
         let last = align_down(end - 1, GUEST_PAGE);
-        while page <= last {
-            if !self.pages.contains_key(&page) {
-                return false;
-            }
-            let Some(next) = page.checked_add(GUEST_PAGE) else {
-                return false;
-            };
-            page = next;
-        }
-        true
+        let span_end = last + GUEST_PAGE;
+        self.covered_len(first, span_end) >= span_end - first
     }
 
     /// Find a free page-aligned range of `len` bytes at or after `start`.
@@ -272,17 +381,24 @@ impl Memory {
         let len = align_up(len, GUEST_PAGE);
         let mut candidate = align_up(start, align);
 
-        for &page in self.pages.keys() {
-            if page < candidate {
-                if page.saturating_add(GUEST_PAGE) > candidate {
-                    candidate = align_up(page.checked_add(GUEST_PAGE)?, align);
-                }
+        // Build the sorted list of occupied spans from materialised pages and
+        // lazy reservations, then advance past any overlap.
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        for &p in self.pages.keys() {
+            spans.push((p, p.saturating_add(GUEST_PAGE)));
+        }
+        for (&s, r) in &self.lazy {
+            spans.push((s, r.end));
+        }
+        spans.sort_unstable();
+        for (s, e) in spans {
+            if e <= candidate {
                 continue;
             }
-            if page >= candidate.checked_add(len)? {
+            if s >= candidate.checked_add(len)? {
                 break;
             }
-            candidate = align_up(page.checked_add(GUEST_PAGE)?, align);
+            candidate = align_up(e, align);
         }
 
         candidate.checked_add(len)?;
@@ -310,13 +426,21 @@ impl Memory {
 
         while cur < end {
             let page_base = align_down(cur, GUEST_PAGE);
-            let page = self.pages.get(&page_base).ok_or(MemError::Unmapped(cur))?;
-            if !page.prot.contains(required) {
-                return Err(MemError::PermissionDenied(cur));
-            }
             let off = (cur - page_base) as usize;
             let take = (GUEST_PAGE as usize - off).min((end - cur) as usize);
-            out.extend_from_slice(&page.data[off..off + take]);
+            if let Some(page) = self.pages.get(&page_base) {
+                if !page.prot.contains(required) {
+                    return Err(MemError::PermissionDenied(cur));
+                }
+                out.extend_from_slice(&page.data[off..off + take]);
+            } else if let Some(prot) = self.lazy_prot(page_base) {
+                if !prot.contains(required) {
+                    return Err(MemError::PermissionDenied(cur));
+                }
+                out.resize(out.len() + take, 0);
+            } else {
+                return Err(MemError::Unmapped(cur));
+            }
             cur += take as u64;
         }
         Ok(out)
@@ -347,6 +471,12 @@ impl Memory {
 
         while cur < end {
             let page_base = align_down(cur, GUEST_PAGE);
+            if !self.pages.contains_key(&page_base) {
+                // A write to a lazily-reserved zero page materialises it.
+                if self.materialize(page_base).is_none() {
+                    return Err(MemError::Unmapped(cur));
+                }
+            }
             let page = self.pages.get_mut(&page_base).ok_or(MemError::Unmapped(cur))?;
             if check_prot && !page.prot.contains(Prot::WRITE) {
                 return Err(MemError::PermissionDenied(cur));
