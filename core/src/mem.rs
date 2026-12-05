@@ -100,6 +100,21 @@ impl Page {
 #[derive(Debug, Default)]
 pub struct Memory {
     pages: BTreeMap<u64, Page>,
+    /// Lazy `PROT_NONE`/`MAP_NORESERVE` style reservations: `[start, end)` with
+    /// a single protection. Pages are materialised on first write, so a guest
+    /// reserving gigabytes of address space costs only a map entry.
+    reserved: BTreeMap<u64, Reserve>,
+    /// Set while the loader runs IFUNC resolvers: segments are still mapped
+    /// uniformly RW, so code fetch must not demand PROT_EXEC yet.
+    exec_anywhere: bool,
+}
+
+/// A lazily-backed guest range. Never overlaps `pages` or another `Reserve`.
+#[derive(Debug, Clone, Copy)]
+struct Reserve {
+    start: u64,
+    end: u64,
+    prot: Prot,
 }
 
 impl Memory {
@@ -131,13 +146,29 @@ impl Memory {
     /// Map `len` zero bytes at `base` with `prot`. Used for guest stacks,
     /// the initial brk heap, and anonymous `mmap`.
     ///
-    /// Allocates page-by-page instead of materialising a temporary zeroed
-    /// `Vec`, so a large `mmap` does not transiently double its memory use.
+    /// Backed lazily: only the range metadata is recorded, and individual
+    /// pages materialise on first write. `mmap` of an 8 GiB reservation (what
+    /// bionic and ART do at startup) therefore costs one B-tree entry instead
+    /// of two million `Page`s.
     pub fn map_zeroed(&mut self, base: u64, len: u64, prot: Prot) -> Result<(), MemError> {
         if len == 0 {
             return Ok(());
         }
-        self.map_pages(base, len, prot)
+        let end = base.checked_add(len).ok_or(MemError::InvalidRange)?;
+        let first = align_down(base, GUEST_PAGE);
+        let last = align_down(end - 1, GUEST_PAGE) + GUEST_PAGE;
+        if self.range_has_pages(first, last) || self.reserve_overlaps(first, last) {
+            return Err(MemError::AlreadyMapped(first));
+        }
+        self.reserved.insert(
+            first,
+            Reserve {
+                start: first,
+                end: last,
+                prot,
+            },
+        );
+        Ok(())
     }
 
     /// Reserve the pages covering `[base, base+len)`.
@@ -151,6 +182,9 @@ impl Memory {
             if self.pages.contains_key(&page) {
                 return Err(MemError::AlreadyMapped(page));
             }
+            if self.reserve_at(page).is_some() {
+                return Err(MemError::AlreadyMapped(page));
+            }
             page = page.checked_add(GUEST_PAGE).ok_or(MemError::InvalidRange)?;
         }
 
@@ -160,6 +194,81 @@ impl Memory {
             page = page.checked_add(GUEST_PAGE).ok_or(MemError::InvalidRange)?;
         }
         Ok(())
+    }
+
+    /// True when any materialised page starts inside `[start, end)`.
+    fn range_has_pages(&self, start: u64, end: u64) -> bool {
+        self.pages.range(start..end).next().is_some()
+    }
+
+    /// The reservation covering `page`, if any.
+    fn reserve_at(&self, page: u64) -> Option<Reserve> {
+        self.reserved
+            .range(..=page)
+            .next_back()
+            .map(|(_, r)| *r)
+            .filter(|r| r.end > page)
+    }
+
+    fn reserve_overlaps(&self, start: u64, end: u64) -> bool {
+        self.reserved.range(..end).any(|(_, r)| r.end > start)
+    }
+
+    /// Drop `[start, end)` from the reservation map, keeping the parts of any
+    /// straddling reservation outside the hole.
+    fn reserve_remove(&mut self, start: u64, end: u64) {
+        let hits: Vec<Reserve> = self
+            .reserved
+            .range(..end)
+            .filter(|(_, r)| r.end > start)
+            .map(|(_, r)| *r)
+            .collect();
+        for r in hits {
+            self.reserved.remove(&r.start);
+            if r.start < start {
+                self.reserved.insert(
+                    r.start,
+                    Reserve {
+                        start: r.start,
+                        end: start,
+                        prot: r.prot,
+                    },
+                );
+            }
+            if r.end > end {
+                self.reserved.insert(
+                    end,
+                    Reserve {
+                        start: end,
+                        end: r.end,
+                        prot: r.prot,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Replace the reservations covering `[start, end)` with one range.
+    fn reserve_set(&mut self, start: u64, end: u64, prot: Prot) {
+        self.reserve_remove(start, end);
+        self.reserved.insert(
+            start,
+            Reserve {
+                start,
+                end,
+                prot,
+            },
+        );
+    }
+
+    /// Materialise a lazily-reserved page so it can be written.
+    fn realise_page(&mut self, page: u64) -> Option<&mut Page> {
+        if !self.pages.contains_key(&page) {
+            let r = self.reserve_at(page)?;
+            self.reserve_remove(page, page + GUEST_PAGE);
+            self.pages.insert(page, Page::zeroed(r.prot));
+        }
+        self.pages.get_mut(&page)
     }
 
     /// Remove every page in `[addr, addr+len)`.
@@ -181,6 +290,7 @@ impl Memory {
             self.pages.remove(&page);
             page = page.checked_add(GUEST_PAGE).ok_or(MemError::InvalidRange)?;
         }
+        self.reserve_remove(addr, last + GUEST_PAGE);
         Ok(())
     }
 
@@ -200,18 +310,31 @@ impl Memory {
         // not leave a partially-updated permission map.
         let mut page = first;
         while page <= last {
-            if !self.pages.contains_key(&page) {
+            if !self.pages.contains_key(&page) && self.reserve_at(page).is_none() {
                 return Err(MemError::Unmapped(page));
             }
             page = page.checked_add(GUEST_PAGE).ok_or(MemError::InvalidRange)?;
         }
 
+        // Only reserved (not yet materialised) runs get a reservation entry;
+        // materialised pages keep their own prot.
+        let mut run_start: Option<u64> = None;
         let mut page = first;
         while page <= last {
-            if let Some(entry) = self.pages.get_mut(&page) {
-                entry.prot = prot;
+            if self.pages.contains_key(&page) {
+                if let Some(s) = run_start.take() {
+                    self.reserve_set(s, page, prot);
+                }
+                if let Some(entry) = self.pages.get_mut(&page) {
+                    entry.prot = prot;
+                }
+            } else if run_start.is_none() {
+                run_start = Some(page);
             }
             page = page.checked_add(GUEST_PAGE).ok_or(MemError::InvalidRange)?;
+        }
+        if let Some(s) = run_start {
+            self.reserve_set(s, last + GUEST_PAGE, prot);
         }
         Ok(())
     }
@@ -227,7 +350,7 @@ impl Memory {
         let mut page = align_down(addr, GUEST_PAGE);
         let last = align_down(end - 1, GUEST_PAGE);
         while page <= last {
-            if self.pages.contains_key(&page) {
+            if self.pages.contains_key(&page) || self.reserve_at(page).is_some() {
                 return false;
             }
             let Some(next) = page.checked_add(GUEST_PAGE) else {
@@ -249,7 +372,7 @@ impl Memory {
         let mut page = align_down(addr, GUEST_PAGE);
         let last = align_down(end - 1, GUEST_PAGE);
         while page <= last {
-            if !self.pages.contains_key(&page) {
+            if !self.pages.contains_key(&page) && self.reserve_at(page).is_none() {
                 return false;
             }
             let Some(next) = page.checked_add(GUEST_PAGE) else {
@@ -272,21 +395,33 @@ impl Memory {
         let len = align_up(len, GUEST_PAGE);
         let mut candidate = align_up(start, align);
 
-        for &page in self.pages.keys() {
-            if page < candidate {
-                if page.saturating_add(GUEST_PAGE) > candidate {
-                    candidate = align_up(page.checked_add(GUEST_PAGE)?, align);
-                }
+        // Walk occupied intervals in address order: materialised pages are
+        // 4 KB entries, reservations are their whole span.
+        let mut occ: Vec<(u64, u64)> = self
+            .pages
+            .keys()
+            .map(|&p| (p, p.saturating_add(GUEST_PAGE)))
+            .chain(self.reserved.values().map(|r| (r.start, r.end)))
+            .collect();
+        occ.sort_unstable();
+
+        for (s, e) in occ {
+            if e <= candidate {
                 continue;
             }
-            if page >= candidate.checked_add(len)? {
+            if s >= candidate.checked_add(len)? {
                 break;
             }
-            candidate = align_up(page.checked_add(GUEST_PAGE)?, align);
+            candidate = align_up(e, align);
         }
 
         candidate.checked_add(len)?;
         Some(candidate)
+    }
+
+    /// Allow instruction fetch from non-executable pages (loader bootstrapping).
+    pub fn set_exec_anywhere(&mut self, on: bool) {
+        self.exec_anywhere = on;
     }
 
     pub fn read(&self, addr: u64, len: usize) -> Result<Vec<u8>, MemError> {
@@ -310,13 +445,24 @@ impl Memory {
 
         while cur < end {
             let page_base = align_down(cur, GUEST_PAGE);
-            let page = self.pages.get(&page_base).ok_or(MemError::Unmapped(cur))?;
-            if !page.prot.contains(required) {
-                return Err(MemError::PermissionDenied(cur));
-            }
             let off = (cur - page_base) as usize;
             let take = (GUEST_PAGE as usize - off).min((end - cur) as usize);
-            out.extend_from_slice(&page.data[off..off + take]);
+            match self.pages.get(&page_base) {
+                Some(page) => {
+                    if !page.prot.contains(required) {
+                        return Err(MemError::PermissionDenied(cur));
+                    }
+                    out.extend_from_slice(&page.data[off..off + take]);
+                }
+                None => match self.reserve_at(page_base) {
+                    // Lazily reserved: always reads as zero, once readable.
+                    Some(r) if r.prot.contains(required) => {
+                        out.resize(out.len() + take, 0);
+                    }
+                    Some(_) => return Err(MemError::PermissionDenied(cur)),
+                    None => return Err(MemError::Unmapped(cur)),
+                },
+            }
             cur += take as u64;
         }
         Ok(out)
@@ -347,12 +493,25 @@ impl Memory {
 
         while cur < end {
             let page_base = align_down(cur, GUEST_PAGE);
-            let page = self.pages.get_mut(&page_base).ok_or(MemError::Unmapped(cur))?;
+            let off = (cur - page_base) as usize;
+            let take = (GUEST_PAGE as usize - off).min(bytes.len() - written);
+            if !self.pages.contains_key(&page_base) {
+                let prot = match self.reserve_at(page_base) {
+                    Some(r) => r.prot,
+                    None => return Err(MemError::Unmapped(cur)),
+                };
+                if check_prot && !prot.contains(Prot::WRITE) {
+                    return Err(MemError::PermissionDenied(cur));
+                }
+                self.realise_page(page_base).ok_or(MemError::Unmapped(cur))?;
+            }
+            let page = self
+                .pages
+                .get_mut(&page_base)
+                .ok_or(MemError::Unmapped(cur))?;
             if check_prot && !page.prot.contains(Prot::WRITE) {
                 return Err(MemError::PermissionDenied(cur));
             }
-            let off = (cur - page_base) as usize;
-            let take = (GUEST_PAGE as usize - off).min(bytes.len() - written);
             page.data[off..off + take].copy_from_slice(&bytes[written..written + take]);
             cur += take as u64;
             written += take;
@@ -374,7 +533,12 @@ impl Memory {
         if addr % 4 != 0 {
             return Err(MemError::BadAlignment(addr));
         }
-        let b = self.read_with_prot(addr, 4, Prot::READ.union(Prot::EXEC))?;
+        let required = if self.exec_anywhere {
+            Prot::READ
+        } else {
+            Prot::READ.union(Prot::EXEC)
+        };
+        let b = self.read_with_prot(addr, 4, required)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 

@@ -6,6 +6,7 @@
 
 pub mod binder;
 pub mod futex;
+pub mod stubs;
 pub mod syscalls;
 
 pub use crate::guest::PropertyArea;

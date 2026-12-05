@@ -12,6 +12,20 @@ use std::collections::HashMap;
 pub const ET_DYN: u16 = 3;
 pub const EM_AARCH64: u16 = 183;
 pub const PT_LOAD: u32 = 1;
+pub const PT_TLS: u32 = 7;
+
+/// One thread-local storage template (`PT_TLS`).
+///
+/// `filesz` bytes at `offset` are the initialised image (`.tdata`); the rest
+/// up to `memsz` is zero-filled per thread (`.tbss`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TlsSegment {
+    pub offset: u64,
+    pub vaddr: u64,
+    pub filesz: u64,
+    pub memsz: u64,
+    pub align: u64,
+}
 pub const PT_DYNAMIC: u32 = 2;
 pub const DT_NULL: i64 = 0;
 pub const DT_NEEDED: i64 = 1;
@@ -32,6 +46,12 @@ pub const R_AARCH64_ABS64: u32 = 257;
 pub const R_AARCH64_GLOB_DAT: u32 = 1025;
 pub const R_AARCH64_JUMP_SLOT: u32 = 1026;
 pub const R_AARCH64_RELATIVE: u32 = 1027;
+pub const R_AARCH64_TLS_DTPMOD64: u32 = 1028;
+pub const R_AARCH64_TLS_DTPREL64: u32 = 1029;
+pub const R_AARCH64_TLS_TPREL64: u32 = 1030;
+pub const R_AARCH64_TLSDESC: u32 = 1031;
+/// IFUNC resolver: the loader calls `base+addend` and stores the result.
+pub const R_AARCH64_IRELATIVE: u32 = 1032;
 
 /// Parsed ELF header (the 64-byte e_ident + fields we care about).
 #[derive(Debug, Clone, Copy, Default)]
@@ -103,6 +123,7 @@ pub struct ElfImage {
     /// Size of one dynamic symbol entry (DT_SYMENT, normally 24).
     pub syment: Option<u64>,
     /// Virtual address of the RELA relocation table (DT_RELA).
+    pub tls: Option<TlsSegment>,
     pub rela_vaddr: Option<u64>,
     /// Byte size of the RELA table (DT_RELASZ).
     pub rela_size: Option<u64>,
@@ -137,6 +158,11 @@ pub struct DynSymbol {
 impl DynSymbol {
     pub fn is_defined(&self) -> bool {
         self.shndx != 0
+    }
+
+    /// `STB_WEAK`: the reference may resolve to null without error.
+    pub fn is_weak(&self) -> bool {
+        self.bind == 2
     }
 }
 
@@ -199,6 +225,7 @@ impl ElfImage {
         }
 
         let mut loads = Vec::new();
+        let mut tls: Option<TlsSegment> = None;
         // Raw (tag, value) pairs harvested from PT_DYNAMIC.
         let mut dynamic: Vec<(i64, u64)> = Vec::new();
         for i in 0..header.phnum as usize {
@@ -214,6 +241,14 @@ impl ElfImage {
                     filesz: rd64(off + 32),
                     memsz: rd64(off + 40),
                     flags: rd32(off + 4),
+                });
+            } else if p_type == PT_TLS {
+                tls = Some(TlsSegment {
+                    offset: rd64(off + 8),
+                    vaddr: rd64(off + 16),
+                    filesz: rd64(off + 32),
+                    memsz: rd64(off + 40),
+                    align: rd64(off + 48).max(1),
                 });
             } else if p_type == PT_DYNAMIC {
                 let d_off = rd64(off + 8) as usize;
@@ -296,6 +331,7 @@ impl ElfImage {
             strtab_size,
             symtab_vaddr,
             syment,
+            tls,
             rela_vaddr,
             rela_size,
             jmprel_vaddr,
@@ -342,7 +378,16 @@ impl ElfImage {
         let name = if st_name == 0 {
             String::new()
         } else {
-            self.symbol_name(bytes, st_name)?
+            let raw = self.symbol_name(bytes, st_name)?;
+            // Android exports versioned symbols (`memcpy@LIBC`,
+            // `...AndroidUnwinder@@LIBUNWINDSTACK`). The version is an
+            // annotation, not part of the link name: both the definition and
+            // the reference must collapse to the bare symbol, or every
+            // versioned import looks unresolved.
+            match raw.split_once('@') {
+                Some((base, _)) => base.to_string(),
+                None => raw,
+            }
         };
 
         Ok(DynSymbol {

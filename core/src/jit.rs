@@ -75,7 +75,14 @@ pub fn classify(word: u32) -> Option<PassthroughStop> {
         | Insn::MulLong { .. } | Insn::MulHigh { .. } | Insn::LogicalImm { .. }
         | Insn::CondSelect { .. } | Insn::Div { .. }
         | Insn::SimdToGp { .. } | Insn::SimdDupGp { .. } | Insn::SimdThree { .. }
-        | Insn::SimdCmeqZero { .. } | Insn::SimdShiftImm { .. } | Insn::SimdRev { .. }
+        | Insn::SimdCmeqZero { .. } 
+        | Insn::SimdMovi { .. }
+        | Insn::Exclusive { .. } 
+        | Insn::ShiftVar { .. }
+        | Insn::AtomicRmw { .. } | Insn::SimdShiftImm { .. } | Insn::SimdRev { .. }
+        | Insn::OneSrc { .. } | Insn::CondCmp { .. } | Insn::AddSubCarry { .. }
+        | Insn::Extr { .. } | Insn::SimdXtn { .. } | Insn::SimdAddlp { .. } | Insn::SimdPairOp { .. } | Insn::SimdNarrow { .. }
+        | Insn::SimdUshl { .. } | Insn::SimdAddv { .. } | Insn::SimdLdN { .. }
         | Insn::SimdExt { .. } | Insn::SimdPerm { .. } | Insn::SimdWidenAdd { .. }
         | Insn::SimdAddpScalar { .. } | Insn::FpBin { .. } | Insn::FpUnary { .. }
         | Insn::FpCmp { .. } | Insn::FpCvtPrec { .. } | Insn::FpCvt { .. }

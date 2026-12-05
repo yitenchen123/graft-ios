@@ -87,7 +87,7 @@ pub enum ImageError {
     TooSmall(u64),
     /// A field points outside the image. The `&'static str` names the field.
     OutOfBounds(&'static str),
-    BadInode(u16),
+    BadInode(u64),
     NotFound,
     NotDirectory,
     /// The inode uses a data layout this reader does not decode yet.
@@ -107,7 +107,7 @@ pub struct ImageInfo {
     pub magic: u32,
     pub kind: ImageKind,
     pub block_size: u32,
-    pub root_nid: u16,
+    pub root_nid: u64,
     pub inodes: u64,
 }
 
@@ -152,7 +152,7 @@ pub fn validate(superblock: &[u8], total_size: u64) -> Result<ImageInfo, ImageEr
         kind: ImageKind::Erofs,
         block_size: 1 << blkszbits,
         root_nid: if superblock.len() >= SB_ROOT_NID + 2 {
-            rd_u16(superblock, SB_ROOT_NID)
+            rd_u16(superblock, SB_ROOT_NID) as u64
         } else {
             0
         },
@@ -176,7 +176,7 @@ pub fn mount_plan(info: &ImageInfo) -> String {
 /// One inode, decoded from its on-disk form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Inode {
-    pub nid: u16,
+    pub nid: u64,
     pub format: u16,
     pub layout: u8,
     pub mode: u16,
@@ -205,7 +205,7 @@ impl Inode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntry {
     pub name: String,
-    pub nid: u16,
+    pub nid: u64,
     pub file_type: u8,
 }
 
@@ -260,7 +260,7 @@ pub struct Erofs<'a> {
     data: &'a [u8],
     block_size: usize,
     meta_blkaddr: usize,
-    root_nid: u16,
+    root_nid: u64,
     inodes: u64,
 }
 
@@ -296,7 +296,7 @@ impl<'a> Erofs<'a> {
     pub fn block_size(&self) -> usize {
         self.block_size
     }
-    pub fn root_nid(&self) -> u16 {
+    pub fn root_nid(&self) -> u64 {
         self.root_nid
     }
     pub fn inode_count(&self) -> u64 {
@@ -308,7 +308,7 @@ impl<'a> Erofs<'a> {
     /// EROFS `nid`s are block-relative slot indices, not dense inode numbers
     /// (the root's nid can be far larger than `s_inos`), so only the resulting
     /// offset is bounds-checked.
-    fn inode_slot(&self, nid: u16) -> Result<usize, ImageError> {
+    fn inode_slot(&self, nid: u64) -> Result<usize, ImageError> {
         let off = self
             .meta_blkaddr
             .checked_mul(self.block_size)
@@ -321,7 +321,7 @@ impl<'a> Erofs<'a> {
     }
 
     /// Decode an inode by `nid`.
-    pub fn inode(&self, nid: u16) -> Result<Inode, ImageError> {
+    pub fn inode(&self, nid: u64) -> Result<Inode, ImageError> {
         let off = self.inode_slot(nid)?;
         let format = rd_u16(self.data, off);
         let extended = format & 1 == 1;
@@ -850,7 +850,16 @@ impl<'a> Erofs<'a> {
             return Err(ImageError::NotDirectory);
         }
         let data = self.read_data(inode)?;
-        Ok(parse_dir_block(&data))
+        // EROFS lays out each *block* of a directory independently: fixed
+        // 12-byte dirents then names, restarting per block. A directory
+        // larger than one block (e.g. /system/lib64 with 771 entries) must
+        // therefore be parsed block by block, not as one contiguous run.
+        let blk = self.block_size as usize;
+        let mut out = Vec::new();
+        for chunk in data.chunks(blk) {
+            out.extend(parse_dir_block(chunk));
+        }
+        Ok(out)
     }
 
     /// Resolve an absolute path (`/system/bin/init`) to an inode.
@@ -932,7 +941,7 @@ fn parse_dir_block(data: &[u8]) -> Vec<DirEntry> {
             }
             out.push(DirEntry {
                 name: name.to_string(),
-                nid: nid64 as u16,
+                nid: nid64,
                 file_type,
             });
         }
