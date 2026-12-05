@@ -115,7 +115,7 @@ pub fn load_with_resolver(
     vm.heap_limit = heap_end;
     vm.brk = heap_base;
 
-    setup_initial_stack(&mut vm, image.header.entry)?;
+    setup_initial_stack(&mut vm, AuxvInfo::from_image_at(&image, 0))?;
     vm.cpu.pc = image.header.entry;
     Ok(vm)
 }
@@ -148,20 +148,81 @@ pub fn boot_from_erofs(image: std::sync::Arc<[u8]>, path: &str) -> Result<Vm, In
     Ok(vm)
 }
 
+/// Program-header facts a guest can read out of its auxv.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AuxvInfo {
+    pub entry: u64,
+    /// Guest address of the ELF program-header table (0 when unavailable).
+    pub phdr: u64,
+    pub phnum: u64,
+    pub phentsize: u64,
+    /// Load address of the dynamic linker; 0 for a static executable.
+    pub base: u64,
+}
+
+impl AuxvInfo {
+    /// Derive the auxv facts from a parsed image loaded at `base`.
+    pub(crate) fn from_image_at(image: &ElfImage, base: u64) -> Self {
+        let header = &image.header;
+        let phoff = header.phoff;
+        let phdr = image
+            .loads
+            .iter()
+            .find(|s| phoff >= s.offset && phoff < s.offset.saturating_add(s.filesz))
+            .map(|s| base.wrapping_add(s.vaddr).wrapping_add(phoff - s.offset))
+            .unwrap_or(0);
+        Self {
+            entry: base.wrapping_add(header.entry),
+            phdr,
+            phnum: header.phnum as u64,
+            phentsize: header.phentsize as u64,
+            // AT_BASE is the *interpreter's* load address. Graft maps the
+            // executable itself at `base` and has no separate linker image
+            // here, so the kernel-accurate value for a static guest is 0.
+            base: 0,
+        }
+    }
+}
+
 /// Build the initial AArch64 Linux process stack.
 ///
 /// Layout at `sp`:
 /// `argc`, `argv[0..argc]`, NULL, `envp[0..]`, NULL, `auxv` pairs, AT_NULL.
 /// Graft does not know a real program path yet, so it uses the stable name
 /// `graft` rather than pretending argv[0] came from the host.
-pub(crate) fn setup_initial_stack(vm: &mut Vm, entry: u64) -> Result<(), InterpError> {
+pub(crate) fn setup_initial_stack(vm: &mut Vm, aux: AuxvInfo) -> Result<(), InterpError> {
     const AT_NULL: u64 = 0;
+    const AT_PHDR: u64 = 3;
+    const AT_PHENT: u64 = 4;
+    const AT_PHNUM: u64 = 5;
     const AT_PAGESZ: u64 = 6;
+    const AT_BASE: u64 = 7;
+    const AT_FLAGS: u64 = 8;
     const AT_ENTRY: u64 = 9;
     const AT_UID: u64 = 11;
     const AT_EUID: u64 = 12;
     const AT_GID: u64 = 13;
     const AT_EGID: u64 = 14;
+    const AT_PLATFORM: u64 = 15;
+    const AT_HWCAP: u64 = 16;
+    const AT_CLKTCK: u64 = 17;
+    const AT_SECURE: u64 = 23;
+    const AT_HWCAP2: u64 = 26;
+    const AT_RANDOM: u64 = 25;
+    const AT_EXECFN: u64 = 31;
+    const AT_MINSIGSTKSZ: u64 = 51;
+
+    // Only what the interpreter can actually execute: a base ARMv8.0-A core
+    // with Advanced SIMD. Advertising more (LSE atomics, SVE, crypto) would
+    // make a guest take code paths whose instructions we reject.
+    const HWCAP_FP: u64 = 1 << 0;
+    const HWCAP_ASIMD: u64 = 1 << 1;
+    const HWCAP_EVTSTRM: u64 = 1 << 2;
+    const HWCAP_FPHP: u64 = 1 << 9;
+    const HWCAP_ASIMDHP: u64 = 1 << 10;
+    const HWCAP_CPUID: u64 = 1 << 11;
+    const HWCAP: u64 =
+        HWCAP_FP | HWCAP_ASIMD | HWCAP_EVTSTRM | HWCAP_FPHP | HWCAP_ASIMDHP | HWCAP_CPUID;
 
     let stack_base = STACK_TOP - STACK_SIZE;
     vm.mem.map_zeroed(stack_base, STACK_SIZE, Prot::RW)?;
@@ -172,17 +233,53 @@ pub(crate) fn setup_initial_stack(vm: &mut Vm, entry: u64) -> Result<(), InterpE
     vm.mem.write(sp, name)?;
     let argv0 = sp;
 
+    let platform = b"aarch64\0";
+    sp -= platform.len() as u64;
+    vm.mem.write(sp, platform)?;
+    let at_platform = sp;
+
+    // AT_RANDOM: bionic seeds its stack guard and arc4random state from these
+    // 16 bytes, and `__libc_safe_arc4random_buf` *requires* a non-null
+    // pointer. SplitMix64 keeps a boot reproducible; the guest never needs
+    // entropy that is unpredictable to the host.
+    let mut state = aux.entry ^ 0x9e37_79b9_7f4a_7c15;
+    let mut random = [0u8; 16];
+    for chunk in random.chunks_mut(8) {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        chunk.copy_from_slice(&z.to_le_bytes());
+    }
+    sp -= random.len() as u64;
+    vm.mem.write(sp, &random)?;
+    let at_random = sp;
+
     let mut words: Vec<u64> = Vec::new();
     words.push(1); // argc
     words.push(argv0); // argv[0]
     words.push(0); // argv terminator
     words.push(0); // envp terminator
     words.extend_from_slice(&[AT_PAGESZ, GUEST_PAGE]);
-    words.extend_from_slice(&[AT_ENTRY, entry]);
+    words.extend_from_slice(&[AT_PHDR, aux.phdr]);
+    words.extend_from_slice(&[AT_PHENT, aux.phentsize]);
+    words.extend_from_slice(&[AT_PHNUM, aux.phnum]);
+    words.extend_from_slice(&[AT_BASE, aux.base]);
+    words.extend_from_slice(&[AT_FLAGS, 0]);
+    words.extend_from_slice(&[AT_ENTRY, aux.entry]);
     words.extend_from_slice(&[AT_UID, 0]);
     words.extend_from_slice(&[AT_EUID, 0]);
     words.extend_from_slice(&[AT_GID, 0]);
     words.extend_from_slice(&[AT_EGID, 0]);
+    words.extend_from_slice(&[AT_SECURE, 0]);
+    words.extend_from_slice(&[AT_HWCAP, HWCAP]);
+    words.extend_from_slice(&[AT_HWCAP2, 0]);
+    words.extend_from_slice(&[AT_PLATFORM, at_platform]);
+    words.extend_from_slice(&[AT_CLKTCK, 100]);
+    words.extend_from_slice(&[AT_RANDOM, at_random]);
+    words.extend_from_slice(&[AT_EXECFN, argv0]);
+    words.extend_from_slice(&[AT_MINSIGSTKSZ, 5120]);
     words.push(AT_NULL);
     words.push(0);
 

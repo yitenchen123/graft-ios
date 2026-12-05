@@ -168,6 +168,11 @@ pub struct Vm {
     /// Why the running thread is about to be parked (consumed by the switch).
     pub pending_wait_addr: u64,
     pub pending_wait_fd: bool,
+    /// Local exclusive monitor: the address reserved by the last LDXR/LDAXR of
+    /// the running thread. Cleared on every context switch, exactly like the
+    /// hardware monitor is cleared by an exception return, so a preempted
+    /// thread's STXR fails and its atomic loop retries.
+    pub exclusive: Option<u64>,
 }
 
 impl Default for Vm {
@@ -201,6 +206,7 @@ impl Vm {
             restart_syscall: false,
             pending_wait_addr: 0,
             pending_wait_fd: false,
+            exclusive: None,
         }
     }
 
@@ -258,6 +264,9 @@ impl Vm {
         self.current_tid = next.tid;
         self.current_state = next.state;
         self.tls = self.cpu.tls;
+        // A reservation never survives a reschedule: the parked thread must
+        // re-run its LDXR before its STXR can succeed.
+        self.exclusive = None;
         self.threads.push(Thread {
             cpu: prev_cpu,
             tid: prev_tid,
@@ -319,6 +328,7 @@ impl Vm {
                 self.current_tid = next.tid;
                 self.current_state = next.state;
                 self.tls = self.cpu.tls;
+                self.exclusive = None;
                 self.quantum = THREAD_QUANTUM;
             }
             None => self.exited = Some(code),
@@ -354,20 +364,23 @@ impl Vm {
                 };
                 write_xzr(&mut self.cpu, rd as u8, val, sf);
             }
-            Insn::LogicalReg { sf, opc, shift, imm6, rn, rm, rd } => {
+            Insn::LogicalReg { sf, opc, n, shift, imm6, rn, rm, rd } => {
                 // In logical instructions, register 31 is XZR (not SP).
-                // ORR Rd, XZR, Rm is the canonical MOV-register alias.
+                // ORR Rd, XZR, Rm is the canonical MOV-register alias and
+                // ORN Rd, XZR, Rm is MVN.
                 let a = if rn == 31 { 0 } else { read_reg(&self.cpu, rn as u8, sf) };
-                let b = if rm == 31 {
+                let mut b = if rm == 31 {
                     0
                 } else {
                     apply_shift(read_reg(&self.cpu, rm as u8, sf), shift, imm6, sf)
                 };
+                if n {
+                    b = !b;
+                }
                 let val = match opc {
-                    0 => a & b,            // AND
-                    1 => a | b,            // ORR (also the MOV register alias when rn==31)
-                    2 => a ^ b,            // EOR
-                    3 => !(a & b),         // BIC/BICS family
+                    0 | 3 => a & b, // AND / BIC / ANDS / BICS
+                    1 => a | b,     // ORR / ORN
+                    2 => a ^ b,     // EOR / EON
                     _ => unreachable!(),
                 };
                 let val = truncate(val, sf);
@@ -558,6 +571,19 @@ impl Vm {
                     }
                 }
             }
+            Insn::Extr { sf, rn, rm, imms, rd } => {
+                // EXTR Rd, Rn, Rm, #lsb: the concatenation of Rn (high) and
+                // Rm (low) shifted right by lsb. ROR is the Rn == Rm alias.
+                let hi = read_xzr(&self.cpu, rn as u8, sf);
+                let lo = read_xzr(&self.cpu, rm as u8, sf);
+                let val = if sf {
+                    (((hi as u128) << 64) | (lo as u128)) >> imms
+                } else {
+                    ((((hi & 0xffff_ffff) as u128) << 32) | ((lo & 0xffff_ffff) as u128))
+                        >> imms
+                };
+                write_xzr(&mut self.cpu, rd as u8, truncate(val as u64, sf), sf);
+            }
             Insn::CondSelect { sf, op, op2, cond, rm, rn, rd } => {
                 let a = read_xzr(&self.cpu, rn as u8, sf);
                 let b = read_xzr(&self.cpu, rm as u8, sf);
@@ -605,23 +631,175 @@ impl Vm {
                 buf[..raw.len()].copy_from_slice(&raw);
                 write_xzr(&mut self.cpu, rt as u8, u64::from_le_bytes(buf), sf);
             }
-            Insn::SystemReg { msr, reg, rt } => match (msr, reg) {
-                (true, 0) => {
-                    self.cpu.tls = read_xzr(&self.cpu, rt as u8, true);
-                    self.tls = self.cpu.tls;
-                }
-                (false, 0) => {
-                    let tls = self.cpu.tls;
-                    write_xzr(&mut self.cpu, rt as u8, tls, true)
-                }
-                (false, 1) => {
-                    // CNTVCT_EL0: synthetic counter derived from executed steps.
-                    let v = 1_700_000_000u64.wrapping_mul(1_000_000).wrapping_add(self.steps);
+            Insn::SystemReg { msr, reg, rt } => {
+                let key = reg;
+                if msr {
+                    let v = read_xzr(&self.cpu, rt as u8, true);
+                    match key {
+                        SYS_TPIDR_EL0 => {
+                            self.cpu.tls = v;
+                            self.tls = v;
+                        }
+                        SYS_FPCR => self.cpu.fpcr = v,
+                        SYS_FPSR => self.cpu.fpsr = v,
+                        SYS_NZCV => {
+                            self.cpu.n = v & 0b1000 != 0;
+                            self.cpu.z = v & 0b0100 != 0;
+                            self.cpu.c = v & 0b0010 != 0;
+                            self.cpu.v = v & 0b0001 != 0;
+                        }
+                        SYS_SP_EL0 => self.cpu.sp = v,
+                        _ => {}
+                    }
+                } else {
+                    let v = match key {
+                        SYS_TPIDR_EL0 => self.cpu.tls,
+                        SYS_CNTVCT_EL0 | SYS_CNTPCT_EL0 => 1_700_000_000u64
+                            .wrapping_mul(1_000_000)
+                            .wrapping_add(self.steps),
+                        SYS_CNTFRQ_EL0 => 1_000_000,
+                        // DZP (bit 4) set: DC ZVA is not permitted, so guests
+                        // take their portable memset/memcpy path. We still
+                        // implement DC ZVA for code that uses it unconditionally.
+                        SYS_DCZID_EL0 => 0x10,
+                        SYS_CTR_EL0 => 0x0004_4004,
+                        SYS_FPCR => self.cpu.fpcr,
+                        SYS_FPSR => self.cpu.fpsr,
+                        SYS_NZCV => {
+                            ((self.cpu.n as u64) << 3)
+                                | ((self.cpu.z as u64) << 2)
+                                | ((self.cpu.c as u64) << 1)
+                                | (self.cpu.v as u64)
+                        }
+                        SYS_SP_EL0 => self.cpu.sp,
+                        // TPIDRRO_EL0, TPIDR2_EL0, DAIF, MIDR_EL1, the ID_AA64*
+                        // feature registers and anything else: 0 keeps guests on
+                        // the baseline path instead of trapping.
+                        _ => 0,
+                    };
                     write_xzr(&mut self.cpu, rt as u8, v, true);
                 }
-                (false, 2) => write_xzr(&mut self.cpu, rt as u8, 1_000_000, true),
-                _ => {}
-            },
+            }
+            Insn::DcZva { rt } => {
+                let addr = if rt == 31 {
+                    self.cpu.sp
+                } else {
+                    self.cpu.x[rt as usize]
+                };
+                self.mem.write(addr & !63, &[0u8; 64])?;
+            }
+            Insn::MsrPstate { imm } => {
+                self.cpu.n = imm & 0b1000 != 0;
+                self.cpu.z = imm & 0b0100 != 0;
+                self.cpu.c = imm & 0b0010 != 0;
+                self.cpu.v = imm & 0b0001 != 0;
+            }
+            Insn::LseAtomic {
+                op,
+                size,
+                rs,
+                rn,
+                rt,
+            } => {
+                let bytes = 1usize << size;
+                let wide = size >= 2;
+                let base = if rn == 31 {
+                    self.cpu.sp
+                } else {
+                    self.cpu.x[rn as usize]
+                };
+                let mask = size_mask(bytes);
+                let old = self.read_uint(base, bytes)?;
+                let operand = read_xzr(&self.cpu, rs as u8, wide) & mask;
+                let new = match op {
+                    LSE_LDADD => old.wrapping_add(operand),
+                    LSE_LDCLR => old & !operand,
+                    LSE_LDEOR => old ^ operand,
+                    LSE_LDSET => old | operand,
+                    LSE_LDSMAX => {
+                        if signed_value(old, bytes) > signed_value(operand, bytes) {
+                            old
+                        } else {
+                            operand
+                        }
+                    }
+                    LSE_LDSMIN => {
+                        if signed_value(old, bytes) < signed_value(operand, bytes) {
+                            old
+                        } else {
+                            operand
+                        }
+                    }
+                    LSE_LDUMAX => {
+                        if old > operand {
+                            old
+                        } else {
+                            operand
+                        }
+                    }
+                    LSE_LDUMIN => {
+                        if old < operand {
+                            old
+                        } else {
+                            operand
+                        }
+                    }
+                    // LSE_SWP
+                    _ => operand,
+                } & mask;
+                self.write_uint(base, new, bytes)?;
+                write_xzr(&mut self.cpu, rt as u8, old, wide);
+            }
+            Insn::LseCas {
+                size,
+                pair,
+                rs,
+                rn,
+                rt,
+            } => {
+                let base = if rn == 31 {
+                    self.cpu.sp
+                } else {
+                    self.cpu.x[rn as usize]
+                };
+                // CASP works on a pair of 32-bit (size 0) or 64-bit (size 1)
+                // elements; CAS uses the plain access width.
+                let elem = if pair {
+                    match size {
+                        0 => 4usize,
+                        1 => 8usize,
+                        _ => return Err(InterpError::Unsupported("CASP with 128-bit elements")),
+                    }
+                } else {
+                    1usize << size
+                };
+                let wide = elem >= 4;
+                let mask = size_mask(elem);
+                let want_lo = read_xzr(&self.cpu, rs as u8, wide) & mask;
+                let want_hi = if pair {
+                    read_xzr(&self.cpu, (rs + 1) as u8, wide) & mask
+                } else {
+                    0
+                };
+                let old_lo = self.read_uint(base, elem)?;
+                let old_hi = if pair {
+                    self.read_uint(base.wrapping_add(elem as u64), elem)?
+                } else {
+                    0
+                };
+                if old_lo == want_lo && old_hi == want_hi {
+                    let new_lo = read_xzr(&self.cpu, rt as u8, wide) & mask;
+                    self.write_uint(base, new_lo, elem)?;
+                    if pair {
+                        let new_hi = read_xzr(&self.cpu, (rt + 1) as u8, wide) & mask;
+                        self.write_uint(base.wrapping_add(elem as u64), new_hi, elem)?;
+                    }
+                }
+                write_xzr(&mut self.cpu, rs as u8, old_lo, wide);
+                if pair {
+                    write_xzr(&mut self.cpu, (rs + 1) as u8, old_hi, wide);
+                }
+            }
             Insn::Svc(imm) => {
                 if imm != 0 {
                     return Err(InterpError::Unsupported("svc with imm != 0"));
@@ -680,6 +858,85 @@ impl Vm {
                         self.cpu.x[rn as usize] = nb;
                     }
                 }
+            }
+            Insn::CondCmp { sf, sub, reg, cond, rn, op2, nzcv } => {
+                if condition(&self.cpu, cond) {
+                    let a = read_xzr(&self.cpu, rn as u8, sf);
+                    let b = if reg {
+                        read_xzr(&self.cpu, op2 as u8, sf)
+                    } else {
+                        op2 as u64
+                    };
+                    let result = truncate(if sub { a.wrapping_sub(b) } else { a.wrapping_add(b) }, sf);
+                    set_add_sub_flags(&mut self.cpu, a, b, result, sub, sf);
+                } else {
+                    // The condition failed: the flags come from the encoded
+                    // nzcv field instead of the comparison.
+                    self.cpu.n = nzcv & 0b1000 != 0;
+                    self.cpu.z = nzcv & 0b0100 != 0;
+                    self.cpu.c = nzcv & 0b0010 != 0;
+                    self.cpu.v = nzcv & 0b0001 != 0;
+                }
+            }
+            Insn::AtomicLdSt { store, size, rn, rt } => {
+                // Acquire/release ordering is a no-op here: only one guest thread
+                // ever runs at a time and the monitor below serialises the
+                // exclusive forms, so the observable result is the plain access.
+                let scale = 1usize << size;
+                let base = if rn == 31 { self.cpu.sp } else { self.cpu.x[rn as usize] };
+                if store {
+                    let val = read_xzr(&self.cpu, rt as u8, size == 3);
+                    self.mem.write(base, &val.to_le_bytes()[..scale])?;
+                } else {
+                    let bytes = self.mem.read(base, scale)?;
+                    let mut buf = [0u8; 8];
+                    buf[..scale].copy_from_slice(&bytes);
+                    write_xzr(&mut self.cpu, rt as u8, u64::from_le_bytes(buf), size == 3);
+                }
+            }
+            Insn::Exclusive { store, acquire: _, size, rs, rn, rt } => {
+                let scale = 1usize << size;
+                let base = if rn == 31 { self.cpu.sp } else { self.cpu.x[rn as usize] };
+                if store {
+                    // The store only lands when the monitor still holds this
+                    // exact address; otherwise it is dropped and Ws reports 1,
+                    // which is what makes the guest's compare-and-swap loop
+                    // retry instead of corrupting memory.
+                    let held = self.exclusive == Some(base);
+                    if held {
+                        let val = read_xzr(&self.cpu, rt as u8, size == 3);
+                        self.mem.write(base, &val.to_le_bytes()[..scale])?;
+                    }
+                    self.exclusive = None;
+                    write_xzr(&mut self.cpu, rs as u8, if held { 0 } else { 1 }, false);
+                } else {
+                    let bytes = self.mem.read(base, scale)?;
+                    let mut buf = [0u8; 8];
+                    buf[..scale].copy_from_slice(&bytes);
+                    write_xzr(&mut self.cpu, rt as u8, u64::from_le_bytes(buf), size == 3);
+                    self.exclusive = Some(base);
+                }
+            }
+            Insn::SimdMovImm { q, op, cmode, o2, imm8, rd } => {
+                let (kind, elem, value) = simd_modified_imm(q, op, cmode, o2, imm8)
+                    .ok_or(InterpError::InvalidInstruction(0))?;
+                let used = if q { 16 } else { 8 };
+                let lanes = used / elem;
+                let current = self.cpu.q[rd as usize].to_le_bytes();
+                let imm = value.to_le_bytes();
+                let mut out = [0u8; 16];
+                for lane in 0..lanes {
+                    let at = lane * elem;
+                    for byte in 0..elem {
+                        out[at + byte] = match kind {
+                            SimdImmKind::Movi | SimdImmKind::Fmov => imm[byte],
+                            SimdImmKind::Mvni => !imm[byte],
+                            SimdImmKind::Orr => current[at + byte] | imm[byte],
+                            SimdImmKind::Bic => current[at + byte] & !imm[byte],
+                        };
+                    }
+                }
+                self.cpu.q[rd as usize] = u128::from_le_bytes(out);
             }
             Insn::SimdLdStPair { store, bytes, pre, post, imm, rt, rt2, rn } => {
                 let base = if rn == 31 { self.cpu.sp } else { self.cpu.x[rn as usize] };
@@ -1612,6 +1869,19 @@ impl Vm {
         Ok(())
     }
 
+    /// Read a little-endian unsigned integer of `bytes` (1, 2, 4 or 8) bytes.
+    fn read_uint(&self, addr: u64, bytes: usize) -> Result<u64, InterpError> {
+        let raw = self.mem.read(addr, bytes)?;
+        let mut buf = [0u8; 8];
+        buf[..raw.len()].copy_from_slice(&raw);
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    /// Write the low `bytes` bytes of `val` little-endian.
+    fn write_uint(&mut self, addr: u64, val: u64, bytes: usize) -> Result<(), InterpError> {
+        Ok(self.mem.write(addr, &val.to_le_bytes()[..bytes])?)
+    }
+
     /// Read a NUL-terminated string from guest memory.
     fn read_cstring(&self, addr: u64) -> Result<String, InterpError> {
         let mut out = Vec::new();
@@ -1636,7 +1906,7 @@ impl Vm {
 pub enum Insn {
     Mov { sf: bool, opc: u32, hw: u32, rd: u32, imm16: u32 },
     /// Logical (shifted register) op — ORR with Rn==31 is the MOV register alias.
-    LogicalReg { sf: bool, opc: u32, shift: u32, imm6: u32, rn: u32, rm: u32, rd: u32 },
+    LogicalReg { sf: bool, opc: u32, n: bool, shift: u32, imm6: u32, rn: u32, rm: u32, rd: u32 },
     Adr { adrp: bool, rd: u32, imm: i64 },
     AddSub { sf: bool, sub: bool, set_flags: bool, imm12: u32, shift: u32, rn: u32, rd: u32 },
     /// ADD/SUB (shifted register) — required by virtually every real guest.
@@ -1659,6 +1929,8 @@ pub enum Insn {
     LogicalImm { sf: bool, opc: u32, n: u32, immr: u32, imms: u32, rn: u32, rd: u32 },
     /// LDUR/STUR and pre/post-index single load/store (imm9).
     LoadStoreUnscaled { store: bool, signed: bool, size: u32, pre: bool, post: bool, imm: i64, rn: u32, rt: u32 },
+    /// EXTR / ROR (shifted register).
+    Extr { sf: bool, rn: u32, rm: u32, imms: u32, rd: u32 },
     /// CSEL/CSINC/CSINV/CSNEG.
     CondSelect { sf: bool, op: u32, op2: u32, cond: u32, rm: u32, rn: u32, rd: u32 },
     /// UDIV/SDIV.
@@ -1674,20 +1946,45 @@ pub enum Insn {
     BranchCond { cond: u32, imm: i64 },
     Cb { nonzero: bool, rt: u32, imm: i64 },
     LoadStore { store: bool, signed: bool, size: u32, imm12: u32, rn: u32, rt: u32 },
-    /// MRS/MSR of the system registers bionic touches (TPIDR_EL0, counters).
+    /// MRS/MSR of an AArch64 system register. `reg` is the packed
+    /// `op1:CRn:CRm:op2` key built by [`sysreg_key`].
     SystemReg { msr: bool, reg: u32, rt: u32 },
+    /// DC ZVA: zero one cache line (64 bytes) at the address in Xt.
+    DcZva { rt: u32 },
+    /// MSR <pstate>, #imm4. Only the NZCV field has an observable effect.
+    MsrPstate { imm: u32 },
+    /// LSE atomic memory operation (LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/
+    /// LDUMAX/LDUMIN/SWP). `op` is the `LSE_*` opcode; `size` is the access
+    /// width in bytes (`1 << size`). Acquire/release bits are architectural
+    /// ordering hints only, so they are not decoded.
+    LseAtomic { op: u32, size: u32, rs: u32, rn: u32, rt: u32 },
+    /// LSE compare-and-swap: CAS (`pair == false`) or CASP (`pair == true`).
+    LseCas { size: u32, pair: bool, rs: u32, rn: u32, rt: u32 },
     /// SIMD&FP load/store (unsigned offset / pre/post imm9).
     SimdLdSt { store: bool, bytes: u32, pre: bool, post: bool, imm: i64, rn: u32, rt: u32 },
     /// SIMD&FP LDP/STP.
     SimdLdStPair { store: bool, bytes: u32, pre: bool, post: bool, imm: i64, rt: u32, rt2: u32, rn: u32 },
+    /// CCMP/CCMN (immediate and register): conditional compare. `sub` is true
+    /// for CCMP (Rn - op2) and false for CCMN (Rn + op2); `reg` selects whether
+    /// `op2` is a register index or a 5-bit immediate.
+    CondCmp { sf: bool, sub: bool, reg: bool, cond: u32, rn: u32, op2: u32, nzcv: u32 },
+    /// LDAR/LDARB/LDARH and STLR/STLRB/STLRH: single-register acquire/release
+    /// load/store. `size` is the access width in bytes (`1 << size`).
+    AtomicLdSt { store: bool, size: u32, rn: u32, rt: u32 },
+    /// LDXR/LDAXR and STXR/STLXR: exclusive monitor load/store. `rs` receives
+    /// the store-exclusive status (0 = written, 1 = monitor lost).
+    Exclusive { store: bool, acquire: bool, size: u32, rs: u32, rn: u32, rt: u32 },
+    /// MOVI/MVNI/ORR/BIC/FMOV (vector, immediate).
+    SimdMovImm { q: bool, op: bool, cmode: u32, o2: bool, imm8: u32, rd: u32 },
     /// SMOV/UMOV: copy a vector element into a general-purpose register.
     SimdToGp { signed: bool, wide: bool, size: u32, index: u32, rn: u32, rd: u32 },
     /// DUP Vd.T, Wn/Xn: splat a general register across all lanes.
     SimdDupGp { q: bool, size: u32, rn: u32, rd: u32 },
     /// ADD/SUB/AND/ORR/EOR/BIC/CMEQ/MUL (vector, same width).
     SimdThree { op: u32, size: u32, q: bool, rn: u32, rm: u32, rd: u32 },
-    /// CMEQ Vd.T, Vn.T, #0.
-    SimdCmeqZero { size: u32, q: bool, rn: u32, rd: u32 },
+    /// Compare-against-zero (2-register misc): `op` is
+    /// 0=CMEQ 1=CMGE 2=CMGT 3=CMLE 4=CMLT.
+    SimdCmpZero { op: u32, size: u32, q: bool, rn: u32, rd: u32 },
     /// SHL/USHR (vector, immediate).
     SimdShiftImm { logical_right: bool, size: u32, q: bool, imm: u32, rn: u32, rd: u32 },
     /// REV64/REV32/REV16, CNT (vector).
@@ -1839,6 +2136,144 @@ fn sign_extend(value: u64, bits: u32) -> i64 {
 
 /// Decode one 32-bit AArch64 instruction into the supported subset.
 pub fn decode(insn: u32) -> Result<Insn, InterpError> {
+    // CCMP / CCMN.
+    //
+    //   sf op S 11010010 imm5|Rm cond 1|0 0 Rn 0 nzcv
+    //
+    // Bit 11 selects the operand form (1 = 5-bit immediate, 0 = register) and
+    // bit 30 the operation (1 = CCMP, 0 = CCMN). bionic's `__memset_aarch64`
+    // gates its DC ZVA loop on `ccmp w1, #0, #0, hs`.
+    if insn & 0x3fe0_0410 == 0x3a40_0000 {
+        return Ok(Insn::CondCmp {
+            sf: (insn >> 31) & 1 == 1,
+            sub: (insn >> 30) & 1 == 1,
+            reg: (insn >> 11) & 1 == 0,
+            cond: (insn >> 12) & 0xf,
+            rn: (insn >> 5) & 0x1f,
+            op2: (insn >> 16) & 0x1f,
+            nzcv: insn & 0xf,
+        });
+    }
+    // Load/store exclusive and load-acquire/store-release.
+    //
+    //   size 001000 o2 L  o1 Rs   o0 1 11111 Rn Rt   (LDXR/LDAXR/STXR/STLXR)
+    //   size 001000  1 L  0 11111  1 1 11111 Rn Rt   (LDAR/STLR)
+    //
+    // `bits[29:24] == 0b001000` is unique to this group, so it is matched
+    // first: bionic's `__allocate_temp_bionic_tls` and scudo use LDAR/STLR and
+    // the exclusive pair on every lock acquisition.
+    if (insn >> 24) & 0x3f == 0x08 {
+        let size = (insn >> 30) & 0x3;
+        let rn = (insn >> 5) & 0x1f;
+        let rt = insn & 0x1f;
+        let rs = (insn >> 16) & 0x1f;
+        let low = (insn >> 10) & 0xfff; // bits[21:10]
+        // CAS / CASP: bit21 set with bits[14:10] == 0b11111. bit23 selects the
+        // single-register (CAS) or register-pair (CASP) form.
+        if (insn >> 21) & 1 == 1 && (low & 0x1f) == 0x1f && (insn >> 14) & 1 == 1 {
+            return Ok(Insn::LseCas {
+                size,
+                pair: (insn >> 23) & 1 == 0,
+                rs,
+                rn,
+                rt,
+            });
+        }
+        if (insn >> 23) & 1 == 1 {
+            // Acquire/release forms have no exclusivity and no status register.
+            if low == 0x7ff {
+                return Ok(Insn::AtomicLdSt {
+                    store: (insn >> 22) & 1 == 0,
+                    size,
+                    rn,
+                    rt,
+                });
+            }
+        } else if (insn >> 21) & 1 == 0 && (low & 0x1f) == 0x1f {
+            // Exclusive forms: bit15 distinguishes the acquire/release flavour,
+            // and a load has no Rs field so bits[20:16] must read as 11111.
+            let store = (insn >> 22) & 1 == 0;
+            if !store && rs != 0x1f {
+                return Err(InterpError::InvalidInstruction(insn));
+            }
+            return Ok(Insn::Exclusive {
+                store,
+                acquire: (insn >> 15) & 1 == 1,
+                size,
+                rs,
+                rn,
+                rt,
+            });
+        }
+        return Err(InterpError::InvalidInstruction(insn));
+    }
+    // LSE atomic memory operations.
+    //
+    //   size 111000 A R 1 Rs 0 0 0 opc Rn Rt
+    //
+    // opc (bits[15:12]) selects the operation; the ST* aliases are the same
+    // encoding with Rt == 31. bits[29:24] == 0b111000 is shared with the
+    // unscaled / pre- / post-indexed load-store group (which has bit21 == 0),
+    // so an encoding that does not match here must fall through rather than
+    // fail.
+    if (insn >> 24) & 0x3f == 0x38
+        && (insn >> 21) & 1 == 1
+        && (insn >> 10) & 0x3 == 0
+        && (insn >> 12) & 0xf <= LSE_SWP
+    {
+        return Ok(Insn::LseAtomic {
+            op: (insn >> 12) & 0xf,
+            size: (insn >> 30) & 0x3,
+            rs: (insn >> 16) & 0x1f,
+            rn: (insn >> 5) & 0x1f,
+            rt: insn & 0x1f,
+        });
+    }
+    // The whole system-register group: MRS / MSR / SYS / DC / IC.
+    //
+    //   1101010100 L o0 op1 CRn CRm op2 Rt
+    //
+    // o0 == 3 is a real system register (read with MRS, written with MSR);
+    // o0 == 1 with L == 0 is a cache/TLB maintenance instruction; o0 == 0 with
+    // L == 0 is `MSR <pstate>, #imm4`. Decoding the group generically means a
+    // guest that reads DCZID_EL0, CTR_EL0, MIDR_EL1, FPCR … never has to stop
+    // on an unimplemented register.
+    if insn & 0xffc0_0000 == 0xd500_0000 {
+        let l = (insn >> 21) & 1 == 1;
+        let o0 = (insn >> 19) & 0x3;
+        let op1 = (insn >> 16) & 0x7;
+        let crn = (insn >> 12) & 0xf;
+        let crm = (insn >> 8) & 0xf;
+        let op2 = (insn >> 5) & 0x7;
+        let rt = insn & 0x1f;
+        if o0 == 3 {
+            return Ok(Insn::SystemReg {
+                msr: !l,
+                reg: sysreg_key(op1, crn, crm, op2),
+                rt,
+            });
+        }
+        if !l && o0 == 1 {
+            // DC ZVA is the only cache operation with an architectural effect
+            // on the data a guest can observe.
+            if (op1, crn, crm, op2) == (3, 7, 4, 1) {
+                return Ok(Insn::DcZva { rt });
+            }
+            return Ok(Insn::Nop);
+        }
+        if !l && o0 == 0 {
+            if (op1, crn, crm, op2) == (3, 4, 2, 0) {
+                return Ok(Insn::MsrPstate { imm: rt });
+            }
+            return Ok(Insn::Nop);
+        }
+        return Ok(Insn::Nop);
+    }
+    // PRFM (immediate / register): a prefetch hint with no architectural
+    // effect on the interpreter.
+    if insn & 0xffc0_0000 == 0xf980_0000 || insn & 0xffc0_0000 == 0xf880_0000 {
+        return Ok(Insn::Nop);
+    }
     // MOVZ / MOVN / MOVK: sf opc 100101 hw imm16 Rd
     if (insn >> 23) & 0x3f == 0x25 {
         return Ok(Insn::Mov {
@@ -1850,11 +2285,13 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
         });
     }
     // Logical shifted register: sf 0 opc 01010 shift N Rm imm6 Rn Rd
-    // bit21 (N) must be 0 for AND/ORR/EOR/ANDS; MOV register = ORR with Rn=31.
-    if (insn >> 24) & 0x1f == 0x0a && (insn >> 21) & 1 == 0 {
+    // N (bit21) inverts the second operand: AND/BIC, ORR/ORN, EOR/EON,
+    // ANDS/BICS. `orn Rd, xzr, Rm` is the canonical MVN.
+    if (insn >> 24) & 0x1f == 0x0a {
         return Ok(Insn::LogicalReg {
             sf: (insn >> 31) & 1 == 1,
             opc: (insn >> 29) & 0x3,
+            n: (insn >> 21) & 1 == 1,
             shift: (insn >> 22) & 0x3,
             imm6: (insn >> 10) & 0x3f,
             rn: (insn >> 5) & 0x1f,
@@ -1917,6 +2354,14 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
     }
     if matches!(insn, 0xd503201f | 0xd5033f9f | 0xd5033fbf | 0xd5033fdf) {
         return Ok(Insn::Nop); // NOP / DSB / DMB / ISB
+    }
+    // HINT space: YIELD/WFE/WFI/SEV plus the branch-target (BTI) and
+    // pointer-authentication (PACIA/PACIB/AUTIA/AUTIB/XPACLRI) hints. Graft
+    // neither signs nor authenticates pointers, so every hint is a NOP — which
+    // keeps PAC-signed and unsigned builds consistent. NDK binaries are built
+    // with -mbranch-protection=standard and literally start with `bti j`.
+    if insn & 0xfffff01f == 0xd503201f {
+        return Ok(Insn::Nop);
     }
     // RET
     if insn & 0xfffffc1f == 0xd65f0000 {
@@ -2055,6 +2500,21 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             });
         }
     }
+    // EXTR (and its ROR alias when Rn == Rm): sf 00 100111 N 0 Rm imms Rn Rd.
+    // N must equal sf, otherwise the encoding is unallocated.
+    if (insn >> 23) & 0x3f == 0b100111
+        && (insn >> 29) & 0x3 == 0
+        && (insn >> 21) & 1 == 0
+        && (insn >> 22) & 1 == (insn >> 31) & 1
+    {
+        return Ok(Insn::Extr {
+            sf: (insn >> 31) & 1 == 1,
+            rm: (insn >> 16) & 0x1f,
+            imms: (insn >> 10) & 0x3f,
+            rn: (insn >> 5) & 0x1f,
+            rd: insn & 0x1f,
+        });
+    }
     // CSEL / CSINC / CSINV / CSNEG.
     if insn & 0x3fe00000 == 0x1a800000 {
         return Ok(Insn::CondSelect {
@@ -2094,16 +2554,6 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
                 rt: insn & 0x1f,
             });
         }
-    }
-    // MRS / MSR of the system registers bionic touches.
-    let sys = insn & 0xffff_ffe0;
-    let rt = insn & 0x1f;
-    match sys {
-        0xd53bd040 => return Ok(Insn::SystemReg { msr: false, reg: 0, rt }),
-        0xd51bd040 => return Ok(Insn::SystemReg { msr: true, reg: 0, rt }),
-        0xd53be040 => return Ok(Insn::SystemReg { msr: false, reg: 1, rt }),
-        0xd53be000 => return Ok(Insn::SystemReg { msr: false, reg: 2, rt }),
-        _ => {}
     }
     // TBZ / TBNZ
     if insn & 0x7e000000 == 0x36000000 {
@@ -2462,7 +2912,134 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             rd: insn & 0x1f,
         });
     }
+    // Advanced SIMD modified immediate: MOVI / MVNI / ORR / BIC / FMOV (vector).
+    //
+    //   31 30 29 28..24 23..19 18..16 15..12 11 10 9..5 4..0
+    //    0  Q op 01111 00000  abc    cmode  o2  1 defgh  Rd
+    if insn & 0x9ff80400 == 0x0f000400 {
+        let q = (insn >> 30) & 1 == 1;
+        let op = (insn >> 29) & 1 == 1;
+        let cmode = (insn >> 12) & 0xf;
+        let o2 = (insn >> 11) & 1 == 1;
+        let imm8 = (((insn >> 16) & 0x7) << 5) | ((insn >> 5) & 0x1f);
+        // Unallocated member of the group (e.g. o2 set outside FMOV).
+        if simd_modified_imm(q, op, cmode, o2, imm8).is_none() {
+            return Err(InterpError::InvalidInstruction(insn));
+        }
+        return Ok(Insn::SimdMovImm { q, op, cmode, o2, imm8, rd: insn & 0x1f });
+    }
     Err(InterpError::InvalidInstruction(insn))
+}
+
+/// What a modified-immediate vector instruction does with the expanded value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SimdImmKind {
+    Movi,
+    Mvni,
+    Orr,
+    Bic,
+    Fmov,
+}
+
+/// Expand the 8-bit modified immediate of the vector group above.
+///
+/// Returns the operation, the element size in bytes, and the per-element value.
+/// `None` means the encoding is unallocated (the caller turns that into
+/// `InvalidInstruction`, which is what a real decoder does).
+fn simd_modified_imm(
+    q: bool,
+    op: bool,
+    cmode: u32,
+    o2: bool,
+    imm8: u32,
+) -> Option<(SimdImmKind, usize, u64)> {
+    let imm = imm8 as u64;
+    let logical = |is_orr: bool| {
+        if is_orr {
+            if op {
+                SimdImmKind::Bic
+            } else {
+                SimdImmKind::Orr
+            }
+        } else if op {
+            SimdImmKind::Mvni
+        } else {
+            SimdImmKind::Movi
+        }
+    };
+    match cmode {
+        // 32-bit elements, LSL #(cmode<2:1> * 8); cmode<0> selects ORR/BIC.
+        0x0..=0x7 => {
+            if o2 {
+                return None;
+            }
+            let shift = ((cmode >> 1) & 0x3) * 8;
+            Some((logical(cmode & 1 == 1), 4, (imm << shift) & 0xffff_ffff))
+        }
+        // 16-bit elements, LSL #(cmode<1> * 8).
+        0x8..=0xb => {
+            if o2 {
+                return None;
+            }
+            let shift = ((cmode >> 1) & 0x1) * 8;
+            Some((logical(cmode & 1 == 1), 2, (imm << shift) & 0xffff))
+        }
+        // 32-bit elements with the low bits set (MSL #8 / MSL #16).
+        0xc | 0xd => {
+            if o2 {
+                return None;
+            }
+            let value = if cmode == 0xc {
+                (imm << 8) | 0xff
+            } else {
+                (imm << 16) | 0xffff
+            };
+            Some((logical(false), 4, value & 0xffff_ffff))
+        }
+        // Byte replicate (8B/16B) or the 64-bit byte mask (2D).
+        0xe => {
+            if o2 {
+                return None;
+            }
+            if op {
+                if !q {
+                    return None;
+                }
+                let mut value = 0u64;
+                for byte in 0..8 {
+                    if (imm >> byte) & 1 == 1 {
+                        value |= 0xffu64 << (byte * 8);
+                    }
+                }
+                Some((SimdImmKind::Movi, 8, value))
+            } else {
+                Some((SimdImmKind::Movi, 1, imm & 0xff))
+            }
+        }
+        // FMOV (vector, immediate): o2 and op pick the element width.
+        0xf => match (op, o2) {
+            (false, false) => Some((SimdImmKind::Fmov, 4, vfp_expand_imm(imm8, false))),
+            (false, true) => Some((SimdImmKind::Fmov, 2, fmov_expand_half(imm8))),
+            (true, false) => {
+                if q {
+                    Some((SimdImmKind::Fmov, 8, vfp_expand_imm(imm8, true)))
+                } else {
+                    None
+                }
+            }
+            (true, true) => None,
+        },
+        _ => None,
+    }
+}
+
+/// `VFPExpandImm` for 16-bit (half precision) elements.
+fn fmov_expand_half(imm8: u32) -> u64 {
+    let sign = ((imm8 >> 7) & 1) as u64;
+    let b6 = (imm8 >> 6) & 1;
+    let exp = ((!b6 & 1) << 4) | (b6 << 3) | (b6 << 2) | ((imm8 >> 5) & 1) << 1 | ((imm8 >> 4) & 1);
+    let mantissa = ((imm8 & 0xf) as u64) << 6;
+    (sign << 15) | ((exp as u64) << 10) | mantissa
 }
 
 fn simd_access_bytes(size: u32, opc: u32) -> Result<u32, InterpError> {
@@ -2484,6 +3061,51 @@ fn width_mask(sf: bool) -> u64 {
         0xffff_ffff
     }
 }
+
+/// Mask for an access of `bytes` bytes (1, 2, 4 or 8).
+fn size_mask(bytes: usize) -> u64 {
+    if bytes >= 8 {
+        u64::MAX
+    } else {
+        (1u64 << (bytes * 8)) - 1
+    }
+}
+
+/// Sign-extend the low `bytes` bytes of `v` to a 64-bit signed value.
+fn signed_value(v: u64, bytes: usize) -> i64 {
+    let bits = bytes * 8;
+    let shift = 64 - bits;
+    ((v << shift) as i64) >> shift
+}
+
+/// Pack a system-register address (`op1:CRn:CRm:op2`) into one key.
+pub const fn sysreg_key(op1: u32, crn: u32, crm: u32, op2: u32) -> u32 {
+    (op1 << 11) | (crn << 7) | (crm << 3) | op2
+}
+
+pub const SYS_TPIDR_EL0: u32 = sysreg_key(3, 13, 0, 2);
+pub const SYS_TPIDRRO_EL0: u32 = sysreg_key(3, 13, 0, 3);
+pub const SYS_CNTVCT_EL0: u32 = sysreg_key(3, 14, 0, 2);
+pub const SYS_CNTPCT_EL0: u32 = sysreg_key(3, 14, 0, 1);
+pub const SYS_CNTFRQ_EL0: u32 = sysreg_key(3, 14, 0, 0);
+pub const SYS_DCZID_EL0: u32 = sysreg_key(3, 0, 4, 2);
+pub const SYS_CTR_EL0: u32 = sysreg_key(3, 0, 0, 1);
+pub const SYS_FPCR: u32 = sysreg_key(3, 4, 4, 0);
+pub const SYS_FPSR: u32 = sysreg_key(3, 4, 4, 1);
+pub const SYS_NZCV: u32 = sysreg_key(3, 4, 2, 0);
+pub const SYS_DAIF: u32 = sysreg_key(3, 4, 2, 1);
+pub const SYS_SP_EL0: u32 = sysreg_key(3, 4, 1, 0);
+
+/// LSE atomic opcodes, in `opc` (bits[15:12]) order.
+pub const LSE_LDADD: u32 = 0;
+pub const LSE_LDCLR: u32 = 1;
+pub const LSE_LDEOR: u32 = 2;
+pub const LSE_LDSET: u32 = 3;
+pub const LSE_LDSMAX: u32 = 4;
+pub const LSE_LDSMIN: u32 = 5;
+pub const LSE_LDUMAX: u32 = 6;
+pub const LSE_LDUMIN: u32 = 7;
+pub const LSE_SWP: u32 = 8;
 
 fn truncate(v: u64, sf: bool) -> u64 {
     v & width_mask(sf)
@@ -2969,5 +3591,145 @@ mod tests {
         for nr in [SYS_PRCTL, SYS_MADVISE, SYS_SET_ROBUST_LIST, SYS_IOCTL] {
             assert_eq!(syscall(&mut vm, nr, [0; 6]), 0);
         }
+    }
+
+    /// Run one instruction placed at 0x1000 with `x9 = 0x2000`.
+    fn run_one(vm: &mut Vm, word: u32) {
+        vm.mem.map(0x1000, word.to_le_bytes().to_vec()).unwrap();
+        vm.cpu.x[9] = 0x2000;
+        vm.cpu.pc = 0x1000;
+        vm.step().unwrap();
+    }
+
+    #[test]
+    fn load_acquire_and_store_release_are_plain_accesses() {
+        // bionic's `__allocate_temp_bionic_tls` takes its lock with LDARB.
+        let mut vm = Vm::new();
+        vm.mem.map(0x2000, vec![0x5a, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        run_one(&mut vm, 0x08df_fd2a); // ldarb w10, [x9]
+        assert_eq!(vm.cpu.x[10], 0x5a);
+
+        let mut vm = Vm::new();
+        vm.mem.map(0x2000, vec![0; 8]).unwrap();
+        vm.cpu.x[11] = 0x7f;
+        run_one(&mut vm, 0x089f_fd2b); // stlrb w11, [x9]
+        assert_eq!(vm.mem.read(0x2000, 1).unwrap()[0], 0x7f);
+
+        // 64-bit forms keep the full register width.
+        let mut vm = Vm::new();
+        vm.mem.map(0x2000, vec![0; 8]).unwrap();
+        vm.mem.write(0x2000, &0x0123_4567_89ab_cdefu64.to_le_bytes()).unwrap();
+        run_one(&mut vm, 0xc8df_fd2a); // ldar x10, [x9]
+        assert_eq!(vm.cpu.x[10], 0x0123_4567_89ab_cdef);
+
+        let mut vm = Vm::new();
+        vm.mem.map(0x2000, vec![0; 8]).unwrap();
+        vm.cpu.x[11] = 0xfedc_ba98_7654_3210;
+        run_one(&mut vm, 0xc89f_fd2b); // stlr x11, [x9]
+        assert_eq!(vm.mem.read_u64(0x2000).unwrap(), 0xfedc_ba98_7654_3210);
+    }
+
+    #[test]
+    fn exclusive_store_requires_a_matching_reservation() {
+        let mut vm = Vm::new();
+        vm.mem.map(0x2000, vec![0; 8]).unwrap();
+        vm.mem
+            .map(
+                0x1000,
+                vec![
+                    0x2a, 0x7d, 0x5f, 0x88, // ldxr  w10, [x9]
+                    0x2c, 0x7d, 0x0b, 0x88, // stxr  w11, w12, [x9]
+                    0x2c, 0x7d, 0x0d, 0x88, // stxr  w13, w12, [x9]
+                ],
+            )
+            .unwrap();
+        vm.cpu.x[9] = 0x2000;
+        vm.cpu.x[12] = 0x1122_3344;
+        vm.cpu.pc = 0x1000;
+
+        vm.step().unwrap();
+        assert_eq!(vm.cpu.x[10], 0);
+        assert_eq!(vm.exclusive, Some(0x2000));
+
+        vm.step().unwrap();
+        assert_eq!(vm.cpu.x[11], 0, "reservation held, so the store lands");
+        assert_eq!(vm.mem.read_u32(0x2000).unwrap(), 0x1122_3344);
+
+        // The monitor was consumed: the second store-exclusive must fail
+        // without touching memory, which is what makes the guest retry.
+        vm.step().unwrap();
+        assert_eq!(vm.cpu.x[13], 1);
+        assert_eq!(vm.mem.read_u32(0x2000).unwrap(), 0x1122_3344);
+    }
+
+    #[test]
+    fn unallocated_atomic_encodings_are_rejected() {
+        // o2 set outside the FMOV member of the modified-immediate group.
+        assert!(matches!(
+            decode(0x4f00_0c00),
+            Err(InterpError::InvalidInstruction(0x4f00_0c00))
+        ));
+        // An exclusive load has no Rs field, so bits[20:16] must read 11111.
+        assert!(matches!(
+            decode(0x884f_7d2a),
+            Err(InterpError::InvalidInstruction(0x884f_7d2a))
+        ));
+    }
+
+    #[test]
+    fn simd_modified_immediate_covers_every_member() {
+        // MOVI v0.2d, #0 zeroes the whole register, upper half included.
+        let mut vm = Vm::new();
+        vm.mem.map(0x2000, vec![0; 8]).unwrap();
+        vm.cpu.q[0] = u128::MAX;
+        run_one(&mut vm, 0x6f00_e400);
+        assert_eq!(vm.cpu.q[0], 0);
+
+        // MOVI v0.16b, #0xff replicates the byte across all 16 lanes.
+        let mut vm = Vm::new();
+        vm.mem.map(0x2000, vec![0; 8]).unwrap();
+        run_one(&mut vm, 0x4f07_e7e0);
+        assert_eq!(vm.cpu.q[0], u128::MAX);
+
+        // MVNI v0.4s, #0x12 inverts each 32-bit lane.
+        let mut vm = Vm::new();
+        vm.mem.map(0x2000, vec![0; 8]).unwrap();
+        run_one(&mut vm, 0x6f00_0640);
+        assert_eq!(vm.cpu.q[0], 0xffff_ffed_ffff_ffed_ffff_ffed_ffff_ffed);
+
+        // ORR / BIC (vector, immediate) read the destination register.
+        let mut vm = Vm::new();
+        vm.mem.map(0x2000, vec![0; 8]).unwrap();
+        run_one(&mut vm, 0x4f05_1560); // orr v0.4s, #0xab
+        assert_eq!(vm.cpu.q[0], 0x0000_00ab_0000_00ab_0000_00ab_0000_00ab);
+
+        let mut vm = Vm::new();
+        vm.mem.map(0x2000, vec![0; 8]).unwrap();
+        vm.cpu.q[0] = u128::MAX;
+        run_one(&mut vm, 0x6f05_1560); // bic v0.4s, #0xab
+        assert_eq!(vm.cpu.q[0], 0xffff_ff54_ffff_ff54_ffff_ff54_ffff_ff54);
+
+        // FMOV (vector, immediate) expands the 8-bit float pattern.
+        let mut vm = Vm::new();
+        vm.mem.map(0x2000, vec![0; 8]).unwrap();
+        run_one(&mut vm, 0x4f03_f600); // fmov v0.4s, #1.0
+        assert_eq!(vm.cpu.q[0], 0x3f80_0000_3f80_0000_3f80_0000_3f80_0000);
+
+        let mut vm = Vm::new();
+        vm.mem.map(0x2000, vec![0; 8]).unwrap();
+        run_one(&mut vm, 0x4f03_fe00); // fmov v0.8h, #1.0
+        assert_eq!(vm.cpu.q[0], 0x3c00_3c00_3c00_3c00_3c00_3c00_3c00_3c00);
+
+        let mut vm = Vm::new();
+        vm.mem.map(0x2000, vec![0; 8]).unwrap();
+        run_one(&mut vm, 0x6f03_f600); // fmov v0.2d, #1.0
+        assert_eq!(vm.cpu.q[0], 0x3ff0_0000_0000_0000_3ff0_0000_0000_0000);
+
+        // The 2D byte-mask form turns imm8 into a per-byte 0x00/0xff mask,
+        // replicated into both 64-bit elements.
+        let mut vm = Vm::new();
+        vm.mem.map(0x2000, vec![0; 8]).unwrap();
+        run_one(&mut vm, 0x6f00_e420); // movi v0.2d, #0xff
+        assert_eq!(vm.cpu.q[0], 0x0000_0000_0000_00ff_0000_0000_0000_00ff);
     }
 }

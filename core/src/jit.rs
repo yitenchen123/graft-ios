@@ -61,9 +61,16 @@ pub fn classify(word: u32) -> Option<PassthroughStop> {
         | Insn::LoadStoreReg { .. }
         | Insn::LoadStoreUnscaled { .. }
         | Insn::SimdLdSt { .. }
-        | Insn::SimdLdStPair { .. } => Some(PassthroughStop::Memory),
+        | Insn::SimdLdStPair { .. }
+        | Insn::AtomicLdSt { .. }
+        | Insn::Exclusive { .. }
+        | Insn::LseAtomic { .. }
+        | Insn::LseCas { .. }
+        | Insn::DcZva { .. } => Some(PassthroughStop::Memory),
         Insn::BranchReg { .. } => Some(PassthroughStop::Branch),
-        Insn::LoadLiteral { .. } | Insn::SystemReg { .. } => Some(PassthroughStop::Unknown),
+        Insn::LoadLiteral { .. }
+        | Insn::SystemReg { .. }
+        | Insn::MsrPstate { .. } => Some(PassthroughStop::Unknown),
         // ADR/ADRP are PC-relative: copying them verbatim to a different host
         // PC yields a wrong guest address. The old code classified them as
         // native — a false passthrough. Treat them as a boundary here; the
@@ -74,7 +81,10 @@ pub fn classify(word: u32) -> Option<PassthroughStop> {
         | Insn::Bitfield { .. } | Insn::MulAdd { .. }
         | Insn::MulLong { .. } | Insn::MulHigh { .. } | Insn::LogicalImm { .. }
         | Insn::CondSelect { .. } | Insn::Div { .. }
+        | Insn::Extr { .. }
+        | Insn::CondCmp { .. }
         | Insn::SimdToGp { .. } | Insn::SimdDupGp { .. } | Insn::SimdThree { .. }
+        | Insn::SimdMovImm { .. }
         | Insn::SimdCmeqZero { .. } | Insn::SimdShiftImm { .. } | Insn::SimdRev { .. }
         | Insn::SimdExt { .. } | Insn::SimdPerm { .. } | Insn::SimdWidenAdd { .. }
         | Insn::SimdAddpScalar { .. } | Insn::FpBin { .. } | Insn::FpUnary { .. }

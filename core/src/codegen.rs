@@ -151,7 +151,12 @@ pub fn native_kind_in(word: u32, mode: AddressMode) -> NativeKind {
         | Ok(Insn::LoadStoreReg { .. })
         | Ok(Insn::LoadStoreUnscaled { .. })
         | Ok(Insn::SimdLdSt { .. })
-        | Ok(Insn::SimdLdStPair { .. }) => match mode {
+        | Ok(Insn::SimdLdStPair { .. })
+        | Ok(Insn::AtomicLdSt { .. })
+        | Ok(Insn::Exclusive { .. })
+        | Ok(Insn::LseAtomic { .. })
+        | Ok(Insn::LseCas { .. })
+        | Ok(Insn::DcZva { .. }) => match mode {
             AddressMode::FixedWindow => NativeKind::Verbatim,
             AddressMode::Relocated => NativeKind::Boundary,
         },
@@ -162,7 +167,7 @@ pub fn native_kind_in(word: u32, mode: AddressMode) -> NativeKind {
         // Indirect calls/branches write LR or jump through a register; keep
         // them as boundaries so the engine regains control.
         Ok(Insn::BranchReg { .. }) => NativeKind::Boundary,
-        Ok(Insn::SystemReg { .. }) => NativeKind::Boundary,
+        Ok(Insn::SystemReg { .. }) | Ok(Insn::MsrPstate { .. }) => NativeKind::Boundary,
         Ok(Insn::Adr { .. }) => match mode {
             // In a fixed window guest_pc == host_pc, so the immediate already
             // computes the right address — verbatim is correct and faster.
@@ -189,10 +194,13 @@ pub fn native_kind_in(word: u32, mode: AddressMode) -> NativeKind {
         | Ok(Insn::MulHigh { .. })
         | Ok(Insn::LogicalImm { .. })
         | Ok(Insn::CondSelect { .. })
+        | Ok(Insn::Extr { .. })
+        | Ok(Insn::CondCmp { .. })
         | Ok(Insn::Div { .. })
         | Ok(Insn::SimdToGp { .. })
         | Ok(Insn::SimdDupGp { .. })
         | Ok(Insn::SimdThree { .. })
+        | Ok(Insn::SimdMovImm { .. })
         | Ok(Insn::SimdCmeqZero { .. })
         | Ok(Insn::SimdShiftImm { .. })
         | Ok(Insn::SimdRev { .. })
