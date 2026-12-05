@@ -975,7 +975,7 @@ impl Vm {
                     // `signed` covers LDRSB/LDRSH/LDRSW: the loaded value is
                     // sign-extended to the full 64-bit register.
                     let val = if signed && scale < 8 {
-                        sign_extend(val & ((1u64 << (scale * 8)) - 1), scale * 8) as u64
+                        sign_extend(val & ((1u64 << (scale * 8)) - 1), scale as u32 * 8) as u64
                     } else {
                         val
                     };
@@ -1041,9 +1041,6 @@ impl Vm {
         let a3 = self.cpu.x[3];
         let a4 = self.cpu.x[4];
         let a5 = self.cpu.x[5];
-        if std::env::var("GRAFT_TRACE").is_ok() {
-            eprintln!("[tid {} pc {:#x}] sys {} a0={:#x} a1={:#x} a2={:#x}", self.current_tid, self.cpu.pc, nr, a0, a1, a2);
-        }
         match nr {
             SYS_WRITE => {
                 // write(fd, buf, len)
@@ -1675,7 +1672,7 @@ pub enum Insn {
     Branch { link: bool, imm: i64 },
     BranchCond { cond: u32, imm: i64 },
     Cb { nonzero: bool, rt: u32, imm: i64 },
-    LoadStore { store: bool, size: u32, imm12: u32, rn: u32, rt: u32 },
+    LoadStore { store: bool, signed: bool, size: u32, imm12: u32, rn: u32, rt: u32 },
     /// MRS/MSR of the system registers bionic touches (TPIDR_EL0, counters).
     SystemReg { msr: bool, reg: u32, rt: u32 },
     /// SIMD&FP load/store (unsigned offset / pre/post imm9).
@@ -1946,10 +1943,13 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             imm: sign_extend(((insn >> 5) & 0x7ffff) as u64, 19) * 4,
         });
     }
-    // LDR / STR (unsigned immediate)
+    // LDR / STR (unsigned immediate). opc (bits 23:22) selects store / load /
+    // sign-extending load: 00 = STR, 01 = LDR, 10 = LDRSB/LDRSH/LDRSW.
     if insn & 0x3b000000 == 0x39000000 && (insn >> 26) & 1 == 0 {
+        let opc = (insn >> 22) & 0x3;
         return Ok(Insn::LoadStore {
-            store: (insn >> 22) & 1 == 0,
+            store: opc == 0,
+            signed: opc == 2,
             size: (insn >> 30) & 0x3,
             imm12: (insn >> 10) & 0xfff,
             rn: (insn >> 5) & 0x1f,
@@ -2685,6 +2685,20 @@ mod tests {
         vm.cpu.pc = 0x1000;
         // write with unmapped buffer fails as expected
         assert!(vm.run(10).is_err());
+    }
+
+    #[test]
+    fn sign_extending_loads_are_loads_not_stores() {
+        // LDRSW x0, [x1] with x1 -> 0x2000 holding 0xffff_ffff (-1).
+        let mut vm = Vm::new();
+        vm.mem.map(0x2000, vec![0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]).unwrap();
+        vm.mem.map(0x1000, vec![0x20, 0x00, 0x80, 0xb9]).unwrap(); // ldrsw x0, [x1]
+        vm.cpu.x[1] = 0x2000;
+        vm.cpu.pc = 0x1000;
+        vm.step().unwrap();
+        assert_eq!(vm.cpu.x[0] as i64, -1);
+        // The load must not have written anything back over the source word.
+        assert_eq!(vm.mem.read_u32(0x2000).unwrap(), 0xffff_ffff);
     }
 
     // --- M4: memory syscalls ------------------------------------------------
