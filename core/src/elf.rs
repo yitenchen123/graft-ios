@@ -23,6 +23,8 @@ pub const DT_RELASZ: i64 = 8;
 pub const DT_STRSZ: i64 = 10;
 pub const DT_SYMENT: i64 = 11;
 pub const DT_JMPREL: i64 = 23;
+pub const DT_HASH: i64 = 4;
+pub const DT_GNU_HASH: i64 = 0x6fff_fef5;
 
 // AArch64 dynamic relocation types used by Android `arm64-v8a` libraries.
 pub const R_AARCH64_NONE: u32 = 0;
@@ -108,6 +110,12 @@ pub struct ElfImage {
     pub jmprel_vaddr: Option<u64>,
     /// Byte size of the PLT RELA table (DT_PLTRELSZ).
     pub jmprel_size: Option<u64>,
+    /// Virtual address of the SysV hash table (DT_HASH); its `nchain` field is
+    /// the exact dynamic-symbol count.
+    pub hash_vaddr: Option<u64>,
+    /// Virtual address of the GNU hash table (DT_GNU_HASH), used when no SysV
+    /// hash is present (modern Android libraries).
+    pub gnu_hash_vaddr: Option<u64>,
 }
 
 /// One entry from the dynamic symbol table (`.dynsym`).
@@ -238,6 +246,8 @@ impl ElfImage {
         let mut rela_size = None;
         let mut jmprel_vaddr = None;
         let mut jmprel_size = None;
+        let mut hash_vaddr = None;
+        let mut gnu_hash_vaddr = None;
         let mut needed_offsets = Vec::new();
 
         for (tag, val) in &dynamic {
@@ -251,6 +261,8 @@ impl ElfImage {
                 DT_RELASZ => rela_size = Some(*val),
                 DT_JMPREL => jmprel_vaddr = Some(*val),
                 DT_PLTRELSZ => jmprel_size = Some(*val),
+                DT_HASH => hash_vaddr = Some(*val),
+                DT_GNU_HASH => gnu_hash_vaddr = Some(*val),
                 _ => {}
             }
         }
@@ -288,6 +300,8 @@ impl ElfImage {
             rela_size,
             jmprel_vaddr,
             jmprel_size,
+            hash_vaddr,
+            gnu_hash_vaddr,
         })
     }
 
@@ -369,6 +383,30 @@ impl ElfImage {
             .map_err(|_| ElfError::BadSymbol)
     }
 
+    /// Number of dynamic symbols, from DT_HASH (`nchain`) or DT_GNU_HASH.
+    pub fn symbol_count(&self, bytes: &[u8]) -> Result<usize, ElfError> {
+        if let Some(v) = self.hash_vaddr {
+            let off = self.vaddr_to_offset(v).ok_or(ElfError::BadProgramHeader)?;
+            return sysv_hash_count(bytes, off);
+        }
+        if let Some(v) = self.gnu_hash_vaddr {
+            let off = self.vaddr_to_offset(v).ok_or(ElfError::BadProgramHeader)?;
+            return gnu_hash_count(bytes, off);
+        }
+        Ok(0)
+    }
+
+    /// Decode every dynamic symbol. Needed to build the global symbol table
+    /// when linking a dependency graph.
+    pub fn symbols(&self, bytes: &[u8]) -> Result<Vec<DynSymbol>, ElfError> {
+        let count = self.symbol_count(bytes)?;
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            out.push(self.symbol_at(bytes, i as u32)?);
+        }
+        Ok(out)
+    }
+
     /// Parse the `.rela.dyn` relocation table (DT_RELA / DT_RELASZ).
     pub fn relocations(&self, bytes: &[u8]) -> Result<Vec<Rela>, ElfError> {
         match (self.rela_vaddr, self.rela_size) {
@@ -431,6 +469,58 @@ impl ElfImage {
     }
 }
 
+fn rd_u32_at(bytes: &[u8], off: usize) -> Result<u32, ElfError> {
+    bytes
+        .get(off..off + 4)
+        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        .ok_or(ElfError::BadProgramHeader)
+}
+
+/// `nchain` from a SysV hash table is the exact dynamic-symbol count.
+fn sysv_hash_count(bytes: &[u8], off: usize) -> Result<usize, ElfError> {
+    let _nbucket = rd_u32_at(bytes, off)?;
+    Ok(rd_u32_at(bytes, off + 4)? as usize)
+}
+
+/// Walk a GNU hash table to find the highest symbol index. `symoffset` is the
+/// first symbol covered by the buckets; every bucket chain ends with a word
+/// whose low bit is set.
+fn gnu_hash_count(bytes: &[u8], off: usize) -> Result<usize, ElfError> {
+    let nbuckets = rd_u32_at(bytes, off)? as usize;
+    let symoffset = rd_u32_at(bytes, off + 4)? as usize;
+    let bloom_size = rd_u32_at(bytes, off + 8)? as usize;
+    let buckets_off = off
+        .checked_add(16)
+        .and_then(|x| x.checked_add(bloom_size.checked_mul(8)?))
+        .ok_or(ElfError::BadProgramHeader)?;
+    let chain_off = buckets_off
+        .checked_add(nbuckets.checked_mul(4).ok_or(ElfError::BadProgramHeader)?)
+        .ok_or(ElfError::BadProgramHeader)?;
+    // No bucket can reference more than one symbol per 4-byte chain word.
+    let cap = bytes.len() / 4 + 1;
+    let mut count = symoffset;
+    for i in 0..nbuckets {
+        let mut idx = rd_u32_at(bytes, buckets_off + i * 4)? as usize;
+        if idx == 0 || idx < symoffset {
+            continue;
+        }
+        loop {
+            if idx >= cap || idx < symoffset {
+                return Err(ElfError::BadSymbol);
+            }
+            let chain = rd_u32_at(bytes, chain_off + (idx - symoffset) * 4)?;
+            if idx + 1 > count {
+                count = idx + 1;
+            }
+            if chain & 1 == 1 {
+                break;
+            }
+            idx += 1;
+        }
+    }
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,5 +573,28 @@ mod tests {
         assert!(img.needed.is_empty());
         assert!(img.strtab_vaddr.is_none());
         assert!(img.relocations(&minimal_elf()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sysv_hash_count_is_nchain() {
+        let mut b = vec![0u8; 16];
+        b[4..8].copy_from_slice(&7u32.to_le_bytes());
+        assert_eq!(sysv_hash_count(&b, 0).unwrap(), 7);
+    }
+
+    #[test]
+    fn gnu_hash_count_walks_chains() {
+        // nbuckets=2, symoffset=3, bloom_size=0 → buckets at 16, chains at 24.
+        // bucket0 → 3 (terminates), bucket1 → 5→6→7 (terminates at 7).
+        let mut b = vec![0u8; 64];
+        b[0..4].copy_from_slice(&2u32.to_le_bytes());
+        b[4..8].copy_from_slice(&3u32.to_le_bytes());
+        b[16..20].copy_from_slice(&3u32.to_le_bytes());
+        b[20..24].copy_from_slice(&5u32.to_le_bytes());
+        b[24..28].copy_from_slice(&1u32.to_le_bytes()); // idx 3 end
+        b[32..36].copy_from_slice(&0u32.to_le_bytes()); // idx 5 continue
+        b[36..40].copy_from_slice(&0u32.to_le_bytes()); // idx 6 continue
+        b[40..44].copy_from_slice(&1u32.to_le_bytes()); // idx 7 end
+        assert_eq!(gnu_hash_count(&b, 0).unwrap(), 8);
     }
 }

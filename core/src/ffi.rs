@@ -351,7 +351,7 @@ pub unsafe extern "C" fn graft_boot_guest(
     use std::ffi::CStr;
     let mut program = String::new();
     let mut entry = 0u64;
-    let result = (|| -> Result<crate::interp::Vm, (c_int, String)> {
+    let result = (|| -> Result<(crate::interp::Vm, Vec<String>), (c_int, String)> {
         if image_path.is_null() {
             return Err((-1, "null path".into()));
         }
@@ -368,14 +368,23 @@ pub unsafe extern "C" fn graft_boot_guest(
         let elf = fs
             .read_path(chosen)
             .map_err(|e| (-4, image_error_label(&e)))?;
-        let mut vm = loader::load(&elf).map_err(|e| (-5, format!("ELF 装载失败: {e:?}")))?;
-        entry = vm.cpu.pc;
-        vm.run(max_steps).map_err(|e| (-6, format!("执行失败: {e:?}")))?;
-        Ok(vm)
+        // Link the DT_NEEDED graph against libraries read from the same image,
+        // so a real dynamically linked Android init is not rejected as
+        // "unresolved symbol".
+        let provider = crate::link::ErofsProvider(&fs);
+        let mut linked = crate::link::link(&elf, &provider)
+            .map_err(|e| (-5, format!("链接/装载失败: {e:?}")))?;
+        entry = linked.vm.cpu.pc;
+        linked
+            .vm
+            .run(max_steps)
+            .map_err(|e| (-6, format!("执行失败: {e:?}")))?;
+        let libraries = linked.libraries.iter().map(|l| l.soname.clone()).collect();
+        Ok((linked.vm, libraries))
     })();
 
     let json = match result {
-        Ok(vm) => {
+        Ok((vm, libraries)) => {
             if !exit_code.is_null() {
                 *exit_code = vm.exited.unwrap_or(0);
             }
@@ -386,12 +395,18 @@ pub unsafe extern "C" fn graft_boot_guest(
             if out.len() > 4096 {
                 out.truncate(4096);
             }
+            let libs = libraries
+                .iter()
+                .map(|n| format!("\"{}\"", json_escape(n)))
+                .collect::<Vec<_>>()
+                .join(",");
             format!(
-                "{{\"ok\":true,\"program\":\"{}\",\"entry\":{},\"steps\":{},\"exit\":{},\"output\":\"{}\"}}",
+                "{{\"ok\":true,\"program\":\"{}\",\"entry\":{},\"steps\":{},\"exit\":{},\"libraries\":[{}],\"output\":\"{}\"}}",
                 json_escape(&program),
                 entry,
                 vm.steps,
                 vm.exited.unwrap_or(0),
+                libs,
                 json_escape(&out)
             )
         }

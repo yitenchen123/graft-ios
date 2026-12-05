@@ -127,7 +127,7 @@ pub fn load_with_resolver(
 /// `argc`, `argv[0..argc]`, NULL, `envp[0..]`, NULL, `auxv` pairs, AT_NULL.
 /// Graft does not know a real program path yet, so it uses the stable name
 /// `graft` rather than pretending argv[0] came from the host.
-fn setup_initial_stack(vm: &mut Vm, entry: u64) -> Result<(), InterpError> {
+pub(crate) fn setup_initial_stack(vm: &mut Vm, entry: u64) -> Result<(), InterpError> {
     const AT_NULL: u64 = 0;
     const AT_PAGESZ: u64 = 6;
     const AT_ENTRY: u64 = 9;

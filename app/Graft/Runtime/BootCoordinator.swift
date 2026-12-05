@@ -229,8 +229,10 @@ final class BootCoordinator: ObservableObject {
         if report.ok {
             let out = (report.output ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let steps = report.steps ?? 0
+            let libs = report.libraries ?? []
+            let link = libs.count > 1 ? " · 链接 \(libs.count) 个库" : ""
             set(.guest, .done(
-                "已执行 \(report.program) · \(steps) 步 · 输出「\(out)」"))
+                "已执行 \(report.program)\(link) · \(steps) 步 · 输出「\(out)」"))
             // Guest code genuinely ran, but Android's service layer is not
             // orchestrated yet. Report that gap instead of implying a desktop.
             finish("客体进程已从 system.erofs 执行；Android 17 服务编排（zygote/ART/SurfaceFlinger）尚未接入")

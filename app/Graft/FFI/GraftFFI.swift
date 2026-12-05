@@ -233,6 +233,7 @@ enum GraftFFI {
         let entry: UInt64?
         let steps: UInt64?
         let exit: Int32?
+        let libraries: [String]?
         let output: String?
         let error: String?
     }
