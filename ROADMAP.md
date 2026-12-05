@@ -48,7 +48,7 @@
 - [x] 三设备授权路径建模（越狱 / 调试器 bless / iOS 27 自配对）
 - [x] 原生直通覆盖分析（`codegen.rs` + `graft_jit_coverage()`）
 - [x] bionic→Darwin 符号分派（`symbols.rs`）：Direct / Wrap / Data，无静默回落
-- [x] 75 单测 + 3 doc 测试全过
+- [x] 97 单测 + 3 doc 测试（CI 复跑）
 
 ### M3 — 图形栈与 App 宿主 ✅
 - [x] Mesa `MesaEGL` + `MesaGallium`(Zink) 真实二进制随包，min iOS 16.0
@@ -64,12 +64,18 @@
 
 ### M4 — 指令集与 ABI 补齐 🔨（当前主线）
 - [ ] 解释器补齐：浮点 / SIMD / 原子 / 扩展寄存器
-- [ ] 更多 syscall：mmap / mprotect / clone / futex / ioctl / epoll / signal
-- [ ] 动态段**重定位实际应用**与符号绑定（当前仅解析）
+- [x] 页级 GuestMemory：4 KB 页、per-page `Prot`、RW/RX 隔离、段映射后 seal
+- [x] 真实栈与 brk 堆：初始 `argc/argv/envp/auxv` 帧、按需增长、越界拒绝
+- [x] mmap（匿名私有）/ munmap / mprotect / readv / writev / lseek
+- [ ] 文件后端 mmap（当前明确返回 `ENODEV`，不伪造文件映射）
+- [ ] clone / futex / ioctl / epoll / signal
+- [x] 动态 RELA 实际应用：RELATIVE / ABS64 / GLOB_DAT / JUMP_SLOT；`.rela.dyn` 与 `.rela.plt` 分开处理
+- [x] 动态符号表解析（DT_SYMTAB / DT_SYMENT / DT_STRSZ）与 `SymbolResolver` 注入点
+- [ ] bionic→Darwin 符号解析器接入（当前默认 `NoSymbols`，未定义符号 fail-closed）
 - [ ] Binder 实际 IPC 实现（当前为数据结构与分派框架）
 - [ ] property 区域真实内存布局（`prop_area` / `prop_bt` Trie 只读映射）
 - [ ] futex 优先级继承映射到 Darwin pthread condvar
-- [ ] 4 KB 客体页 ↔ 16 KB 宿主页错位的软件 TLB
+- [ ] 4 KB 客体页 ↔ 16 KB 宿主页错位的软件 TLB（当前 `SoftwareTlb` 仍是模型，未接入解释器）
 
 ### M5 — Android 用户态编排 ⬜
 - [ ] EROFS 只读挂载 + `/data` overlay
@@ -110,7 +116,7 @@
 
 | 层 | 怎么验 |
 |---|---|
-| Rust core | `cd core && cargo test`（75 + 3 全过） |
+| Rust core | `cd core && cargo test`（97 + 3，CI 复跑） |
 | iOS 交叉编译 | `cargo build --release --target aarch64-apple-ios` |
 | 图形库 | App「图形」页 `dlopen()` 实测 + Mach-O min iOS 读取；CI 校验进包且 Vulkan 只走 MoltenVK |
 | 执行链 | App「实验室」页跑 `hello.elf` / `syscalls.elf`，看 stdout / 块命中 / 覆盖率 |

@@ -3,8 +3,15 @@
     .section .rodata
 path:
     .asciz "/hello"
+
+    // The read() destination must live in a writable segment. Keeping it in
+    // .rodata (inside the RX PT_LOAD) made the fixture pass only because the
+    // old memory model ignored page permissions.
+    .section .bss
+    .align 4
 buf:
     .space 16
+
     .section .text
     .global _start
 _start:

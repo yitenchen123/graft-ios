@@ -27,6 +27,7 @@ pub const SYS_GETTID: u64 = 186;
 pub const SYS_BRK: u64 = 214;
 pub const SYS_MUNMAP: u64 = 215;
 pub const SYS_MMAP: u64 = 222;
+pub const SYS_MPROTECT: u64 = 226;
 pub const SYS_CLOCK_GETTIME: u64 = 228;
 pub const SYS_GETRANDOM: u64 = 278;
 pub const SYS_SET_TID_ADDRESS: u64 = 218;
@@ -34,7 +35,11 @@ pub const SYS_SET_TID_ADDRESS: u64 = 218;
 // Linux errno magnitudes (returned negated to the guest).
 pub const ENOENT: i64 = -2;
 pub const EBADF: i64 = -9;
+pub const ENOMEM: i64 = -12;
+pub const EEXIST: i64 = -17;
+pub const ENODEV: i64 = -19;
 pub const EINVAL: i64 = -22;
+pub const ESPIPE: i64 = -29;
 pub const ENOSYS: i64 = -38;
 
 /// A guest file descriptor.
@@ -102,19 +107,53 @@ impl GuestFs {
     pub fn read(&mut self, fd: u64, count: usize) -> Result<Vec<u8>, i64> {
         match self.fds.get_mut(&fd) {
             Some(Fd::In { data, cursor }) => {
-                let end = (*cursor + count).min(data.len());
-                let out = data[*cursor..end].to_vec();
+                if *cursor >= data.len() {
+                    return Ok(Vec::new());
+                }
+                let start = *cursor;
+                let end = start.saturating_add(count).min(data.len());
+                let out = data[start..end].to_vec();
                 *cursor = end;
                 Ok(out)
             }
             Some(Fd::File { data, cursor }) => {
-                let end = (*cursor + count).min(data.len());
-                let out = data[*cursor..end].to_vec();
+                if *cursor >= data.len() {
+                    return Ok(Vec::new());
+                }
+                let start = *cursor;
+                let end = start.saturating_add(count).min(data.len());
+                let out = data[start..end].to_vec();
                 *cursor = end;
                 Ok(out)
             }
             Some(Fd::Out) | None => Err(EBADF),
         }
+    }
+
+    /// lseek(fd, offset, whence) — only seekable in-memory descriptors.
+    pub fn lseek(&mut self, fd: u64, offset: i64, whence: u32) -> i64 {
+        let entry = match self.fds.get_mut(&fd) {
+            Some(entry) => entry,
+            None => return EBADF,
+        };
+        let (data_len, cursor) = match entry {
+            Fd::In { data, cursor } | Fd::File { data, cursor } => (data.len(), cursor),
+            Fd::Out => return ESPIPE,
+        };
+        let base = match whence {
+            0 => 0i64,             // SEEK_SET
+            1 => *cursor as i64,   // SEEK_CUR
+            2 => data_len as i64,  // SEEK_END
+            _ => return EINVAL,
+        };
+        let Some(new_pos) = base.checked_add(offset) else {
+            return EINVAL;
+        };
+        if new_pos < 0 {
+            return EINVAL;
+        }
+        *cursor = new_pos as usize;
+        new_pos
     }
 
     /// write(fd, data) — returns number of bytes accepted; Out appends to
@@ -125,7 +164,24 @@ impl GuestFs {
                 sink.extend_from_slice(data);
                 data.len() as i64
             }
-            Some(Fd::File { .. }) => data.len() as i64,
+            Some(Fd::File { data: file, cursor }) => {
+                if data.is_empty() {
+                    return 0;
+                }
+                let start = *cursor;
+                let Some(end) = start.checked_add(data.len()) else {
+                    return EINVAL;
+                };
+                if start > file.len() {
+                    file.resize(start, 0);
+                }
+                if file.len() < end {
+                    file.resize(end, 0);
+                }
+                file[start..end].copy_from_slice(data);
+                *cursor = end;
+                data.len() as i64
+            }
             Some(Fd::In { .. }) | None => EBADF,
         }
     }
@@ -156,5 +212,35 @@ mod tests {
         assert_eq!(data, b"ld");
         assert_eq!(fs.close(fd as u64), 0);
         assert_eq!(fs.open("/missing"), ENOENT);
+    }
+
+    #[test]
+    fn writes_regular_files_at_the_cursor() {
+        let mut fs = GuestFs::new();
+        fs.add_file("/w", b"0123456789".to_vec());
+        let fd = fs.open("/w") as u64;
+        assert_eq!(fs.lseek(fd, 2, 0), 2);
+        let mut sink = Vec::new();
+        assert_eq!(fs.write(fd, b"AB", &mut sink), 2);
+        assert_eq!(fs.lseek(fd, 0, 0), 0);
+        assert_eq!(fs.read(fd, 10).unwrap(), b"01AB456789");
+    }
+
+    #[test]
+    fn lseek_seeks_regular_files() {
+        let mut fs = GuestFs::new();
+        fs.add_file("/hello", b"world".to_vec());
+        let fd = fs.open("/hello") as u64;
+        assert_eq!(fs.lseek(fd, 2, 0), 2); // SEEK_SET
+        assert_eq!(fs.read(fd, 2).unwrap(), b"rl");
+        assert_eq!(fs.lseek(fd, -1, 1), 3); // SEEK_CUR
+        assert_eq!(fs.read(fd, 2).unwrap(), b"ld");
+        assert_eq!(fs.lseek(fd, 0, 2), 5); // SEEK_END
+        // Seeking past EOF then reading returns empty, not a panic/UB.
+        assert_eq!(fs.lseek(fd, 10, 0), 10);
+        assert_eq!(fs.read(fd, 3).unwrap(), b"");
+        assert_eq!(fs.lseek(fd, -10, 0), EINVAL);
+        assert_eq!(fs.lseek(1, 0, 0), ESPIPE);
+        assert_eq!(fs.lseek(99, 0, 0), EBADF);
     }
 }

@@ -9,9 +9,14 @@
 //! code generator.
 //!
 //! M1 scope: enough of the ISA to run a static ELF that calls
-//! `write(1, "hello\n", 6)` then `exit(0)`. Designed to be extended.
+//! `write(1, "hello\n", 6)` then `exit(0)`. M4 adds page-granular guest memory
+//! plus the core Linux memory/filesystem syscalls (`mmap`, `munmap`,
+//! `mprotect`, `brk`, `readv`, `writev`, `lseek`).
 
 use crate::elf::ElfError;
+use crate::mem::{align_down, align_up, MemError, Prot, GUEST_PAGE, HEAP_INITIAL};
+
+pub use crate::mem::Memory;
 
 /// Interpreter / loader errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +24,8 @@ pub enum InterpError {
     Elf(ElfError),
     Unmapped(u64),
     BadAlignment(u64),
+    PermissionDenied(u64),
+    AlreadyMapped(u64),
     InvalidInstruction(u32),
     Unsupported(&'static str),
     StepLimit,
@@ -28,6 +35,18 @@ pub enum InterpError {
 impl From<ElfError> for InterpError {
     fn from(e: ElfError) -> Self {
         InterpError::Elf(e)
+    }
+}
+
+impl From<MemError> for InterpError {
+    fn from(e: MemError) -> Self {
+        match e {
+            MemError::Unmapped(a) => InterpError::Unmapped(a),
+            MemError::PermissionDenied(a) => InterpError::PermissionDenied(a),
+            MemError::BadAlignment(a) => InterpError::BadAlignment(a),
+            MemError::AlreadyMapped(a) => InterpError::AlreadyMapped(a),
+            MemError::InvalidRange => InterpError::Unsupported("invalid memory range"),
+        }
     }
 }
 
@@ -57,74 +76,14 @@ impl Default for Cpu {
     }
 }
 
-/// Flat guest memory: a list of mapped (base, bytes) regions.
-#[derive(Debug, Default)]
-pub struct Memory {
-    regions: Vec<(u64, Vec<u8>)>,
-}
-
-impl Memory {
-    pub fn new() -> Self {
-        Self { regions: Vec::new() }
-    }
-
-    /// Map `data` at guest address `base`.
-    pub fn map(&mut self, base: u64, data: Vec<u8>) -> Result<(), InterpError> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        self.regions.push((base, data));
-        // Keep lookups deterministic: later maps win.
-        self.regions.sort_by_key(|(b, _)| *b);
-        Ok(())
-    }
-
-    fn region(&self, addr: u64) -> Option<&(u64, Vec<u8>)> {
-        self.regions
-            .iter()
-            .rev()
-            .find(|(base, data)| addr >= *base && addr < *base + data.len() as u64)
-    }
-
-    fn region_mut(&mut self, addr: u64) -> Option<&mut (u64, Vec<u8>)> {
-        self.regions
-            .iter_mut()
-            .rev()
-            .find(|(base, data)| addr >= *base && addr < *base + data.len() as u64)
-    }
-
-    pub fn read(&self, addr: u64, len: usize) -> Result<Vec<u8>, InterpError> {
-        let (base, data) = self.region(addr).ok_or(InterpError::Unmapped(addr))?;
-        let off = (addr - *base) as usize;
-        let end = off.checked_add(len).ok_or(InterpError::Unmapped(addr))?;
-        if end > data.len() {
-            return Err(InterpError::Unmapped(addr.wrapping_add(len as u64)));
-        }
-        Ok(data[off..end].to_vec())
-    }
-
-    pub fn write(&mut self, addr: u64, bytes: &[u8]) -> Result<(), InterpError> {
-        let (base, data) = self.region_mut(addr).ok_or(InterpError::Unmapped(addr))?;
-        let off = (addr - *base) as usize;
-        let end = off.checked_add(bytes.len()).ok_or(InterpError::Unmapped(addr))?;
-        if end > data.len() {
-            return Err(InterpError::Unmapped(addr.wrapping_add(bytes.len() as u64)));
-        }
-        data[off..end].copy_from_slice(bytes);
-        Ok(())
-    }
-
-    pub fn read_u32(&self, addr: u64) -> Result<u32, InterpError> {
-        if addr % 4 != 0 {
-            return Err(InterpError::BadAlignment(addr));
-        }
-        let b = self.read(addr, 4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-}
+/// Fallback heap placement for a bare `Vm` that was not created by the ELF
+/// loader. The loader overrides this with an address computed from PT_LOAD.
+const DEFAULT_HEAP_BASE: u64 = 0x0000_7fff_0000_0000;
+/// Anonymous `mmap` cursor. Sits between the loaded image/heap and the stack.
+const MMAP_BASE: u64 = 0x0000_2000_0000_0000;
 
 /// Guest VM state: CPU, memory, syscall output, fd table, and brk heap.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Vm {
     pub cpu: Cpu,
     pub mem: Memory,
@@ -136,6 +95,18 @@ pub struct Vm {
     pub fs: crate::abi::syscalls::GuestFs,
     /// Program break for the guest heap (brk syscall).
     pub brk: u64,
+    /// First byte of the brk heap; 0 until lazily initialised.
+    pub heap_base: u64,
+    /// End of the currently mapped brk heap (not the current break).
+    pub heap_limit: u64,
+    /// Next address considered by anonymous `mmap`.
+    pub mmap_cursor: u64,
+}
+
+impl Default for Vm {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Vm {
@@ -147,6 +118,9 @@ impl Vm {
             exited: None,
             fs: crate::abi::syscalls::GuestFs::new(),
             brk: 0,
+            heap_base: 0,
+            heap_limit: 0,
+            mmap_cursor: MMAP_BASE,
         }
     }
 
@@ -166,7 +140,7 @@ impl Vm {
     /// Execute exactly one instruction (fetch + decode + execute).
     pub fn step(&mut self) -> Result<(), InterpError> {
         let pc = self.cpu.pc;
-        let insn = self.mem.read_u32(pc)?;
+        let insn = self.mem.fetch_u32(pc)?;
         let decoded = decode(insn)?;
         self.exec_one(decoded, pc)
     }
@@ -178,7 +152,7 @@ impl Vm {
     /// and block engine can never drift in semantics. `insn_word` is only used
     /// for diagnostics on invalid encodings.
     pub fn exec_one(&mut self, decoded: Insn, pc: u64) -> Result<(), InterpError> {
-        let insn_word = self.mem.read_u32(pc).unwrap_or(0);
+        let insn_word = self.mem.fetch_u32(pc).unwrap_or(0);
         // Default: sequential flow. Branch instructions override `next`.
         let mut next = pc.wrapping_add(4);
         match decoded {
@@ -302,6 +276,9 @@ impl Vm {
         let a0 = self.cpu.x[0];
         let a1 = self.cpu.x[1];
         let a2 = self.cpu.x[2];
+        let a3 = self.cpu.x[3];
+        let a4 = self.cpu.x[4];
+        let a5 = self.cpu.x[5];
         match nr {
             SYS_WRITE => {
                 // write(fd, buf, len)
@@ -320,6 +297,15 @@ impl Vm {
                     Err(e) => self.cpu.x[0] = e as u64,
                 }
             }
+            SYS_WRITEV => {
+                self.cpu.x[0] = self.sys_writev(a0, a1, a2)? as u64;
+            }
+            SYS_READV => {
+                self.cpu.x[0] = self.sys_readv(a0, a1, a2)? as u64;
+            }
+            SYS_LSEEK => {
+                self.cpu.x[0] = self.fs.lseek(a0, a1 as i64, a2 as u32) as u64;
+            }
             SYS_OPENAT => {
                 // openat(dirfd, pathname, flags, mode) — decode NUL-terminated path.
                 let path = self.read_cstring(a1)?;
@@ -334,16 +320,17 @@ impl Vm {
             SYS_GETPID | SYS_GETTID => {
                 self.cpu.x[0] = 1;
             }
+            SYS_MMAP => {
+                self.cpu.x[0] = self.sys_mmap(a0, a1, a2, a3, a4, a5) as u64;
+            }
+            SYS_MUNMAP => {
+                self.cpu.x[0] = self.sys_munmap(a0, a1) as u64;
+            }
+            SYS_MPROTECT => {
+                self.cpu.x[0] = self.sys_mprotect(a0, a1, a2) as u64;
+            }
             SYS_BRK => {
-                // brk(0) queries, brk(addr) extends. Heap starts at a fixed
-                // guest address; we only track the break, not real pages.
-                const HEAP_BASE: u64 = 0x0000_7fff_0000_0000;
-                if a0 == 0 {
-                    self.cpu.x[0] = if self.brk == 0 { HEAP_BASE } else { self.brk };
-                } else {
-                    self.brk = a0;
-                    self.cpu.x[0] = a0;
-                }
+                self.cpu.x[0] = self.sys_brk(a0);
             }
             SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK | SYS_SET_TID_ADDRESS => {
                 // Accepted as no-ops: single-threaded guest, no signals to deliver.
@@ -355,6 +342,210 @@ impl Vm {
                 self.cpu.x[0] = ENOSYS as u64;
             }
         }
+        Ok(())
+    }
+
+    /// `writev(fd, iov, iovcnt)` — gather up to `IOV_MAX` guest buffers.
+    fn sys_writev(&mut self, fd: u64, iov: u64, count: u64) -> Result<i64, InterpError> {
+        const IOV_MAX: u64 = 1024;
+        if count > IOV_MAX {
+            return Ok(EINVAL);
+        }
+        let mut total: i64 = 0;
+        for i in 0..count {
+            let entry = iov
+                .checked_add(i * 16)
+                .ok_or(InterpError::Unsupported("iovec overflow"))?;
+            let len_addr = entry
+                .checked_add(8)
+                .ok_or(InterpError::Unsupported("iovec overflow"))?;
+            let base = self.mem.read_u64(entry)?;
+            let len = self.mem.read_u64(len_addr)?;
+            let len = usize::try_from(len)
+                .map_err(|_| InterpError::Unsupported("iovec too large"))?;
+            let data = self.mem.read(base, len)?;
+            let written = self.fs.write(fd, &data, &mut self.output);
+            if written < 0 {
+                return Ok(written);
+            }
+            total += written;
+        }
+        Ok(total)
+    }
+
+    /// `readv(fd, iov, iovcnt)` — scatter the guest fd into `iov` buffers.
+    fn sys_readv(&mut self, fd: u64, iov: u64, count: u64) -> Result<i64, InterpError> {
+        const IOV_MAX: u64 = 1024;
+        if count > IOV_MAX {
+            return Ok(EINVAL);
+        }
+        let mut total: i64 = 0;
+        for i in 0..count {
+            let entry = iov
+                .checked_add(i * 16)
+                .ok_or(InterpError::Unsupported("iovec overflow"))?;
+            let len_addr = entry
+                .checked_add(8)
+                .ok_or(InterpError::Unsupported("iovec overflow"))?;
+            let base = self.mem.read_u64(entry)?;
+            let len = self.mem.read_u64(len_addr)?;
+            let len = usize::try_from(len)
+                .map_err(|_| InterpError::Unsupported("iovec too large"))?;
+            if len == 0 {
+                continue;
+            }
+            let data = match self.fs.read(fd, len) {
+                Ok(data) => data,
+                Err(e) => return Ok(e),
+            };
+            if data.is_empty() {
+                break;
+            }
+            self.mem.write(base, &data)?;
+            total += data.len() as i64;
+        }
+        Ok(total)
+    }
+
+    /// Linux AArch64 `mmap(addr, len, prot, flags, fd, off)`.
+    ///
+    /// Only anonymous private mappings are supported today. A file-backed
+    /// request returns `ENODEV` instead of pretending a zero page is the file.
+    fn sys_mmap(&mut self, addr: u64, len: u64, prot: u64, flags: u64, _fd: u64, off: u64) -> i64 {
+        const MAP_PRIVATE: u64 = 0x02;
+        const MAP_FIXED: u64 = 0x10;
+        const MAP_ANONYMOUS: u64 = 0x20;
+        const MAP_FIXED_NOREPLACE: u64 = 0x100000;
+
+        if len == 0 || off % GUEST_PAGE != 0 {
+            return EINVAL;
+        }
+        if flags & MAP_ANONYMOUS == 0 {
+            // No guest file-backed mmap yet; fail closed rather than alias a
+            // zero-filled range to a file the caller expects to read.
+            return ENODEV;
+        }
+        if flags & MAP_PRIVATE == 0 {
+            // Shared anonymous mappings have observable write-back semantics
+            // that this single-address-space model does not implement.
+            return EINVAL;
+        }
+        if prot & !0b111 != 0 {
+            return EINVAL;
+        }
+
+        let len = match len.checked_add(GUEST_PAGE - 1) {
+            Some(v) => v / GUEST_PAGE * GUEST_PAGE,
+            None => return ENOMEM,
+        };
+        let fixed = flags & MAP_FIXED != 0;
+        let no_replace = flags & MAP_FIXED_NOREPLACE != 0;
+
+        let target = if fixed || no_replace {
+            if addr % GUEST_PAGE != 0 {
+                return EINVAL;
+            }
+            Some(addr)
+        } else if addr != 0 {
+            Some(align_down(addr, GUEST_PAGE))
+        } else {
+            None
+        };
+
+        let base = if let Some(base) = target {
+            if fixed {
+                if self.mem.unmap(base, len).is_err() {
+                    return EINVAL;
+                }
+                base
+            } else if !self.mem.is_range_free(base, len) {
+                if no_replace {
+                    return EEXIST;
+                }
+                // A hint that is not free: Linux falls through to allocation.
+                match self.mem.find_free(self.mmap_cursor, len, GUEST_PAGE) {
+                    Some(free) => free,
+                    None => return ENOMEM,
+                }
+            } else {
+                base
+            }
+        } else {
+            match self.mem.find_free(self.mmap_cursor, len, GUEST_PAGE) {
+                Some(free) => free,
+                None => return ENOMEM,
+            }
+        };
+
+        let page_prot = Prot::from_bits(prot as u8);
+        if self.mem.map_zeroed(base, len, page_prot).is_err() {
+            return ENOMEM;
+        }
+        if base >= self.mmap_cursor {
+            self.mmap_cursor = base.saturating_add(len);
+        }
+        base as i64
+    }
+
+    fn sys_munmap(&mut self, addr: u64, len: u64) -> i64 {
+        if addr % GUEST_PAGE != 0 || len == 0 {
+            return EINVAL;
+        }
+        match self.mem.unmap(addr, len) {
+            Ok(()) => 0,
+            Err(MemError::BadAlignment(_)) | Err(MemError::InvalidRange) => EINVAL,
+            Err(_) => 0,
+        }
+    }
+
+    fn sys_mprotect(&mut self, addr: u64, len: u64, prot: u64) -> i64 {
+        if addr % GUEST_PAGE != 0 {
+            return EINVAL;
+        }
+        if prot & !0b111 != 0 {
+            return EINVAL;
+        }
+        if len == 0 {
+            return 0;
+        }
+        let len = match len.checked_add(GUEST_PAGE - 1) {
+            Some(v) => v / GUEST_PAGE * GUEST_PAGE,
+            None => return EINVAL,
+        };
+        match self.mem.protect(addr, len, Prot::from_bits(prot as u8)) {
+            Ok(()) => 0,
+            Err(_) => ENOMEM,
+        }
+    }
+
+    /// Linux `brk`: return the current break, or move it. The heap is a
+    /// writable mapping that grows page-by-page; `brk` itself may be unaligned.
+    fn sys_brk(&mut self, addr: u64) -> u64 {
+        if self.heap_base == 0 && self.ensure_heap().is_err() {
+            return 0;
+        }
+        if addr == 0 || addr < self.heap_base {
+            return self.brk;
+        }
+        if addr > self.heap_limit {
+            let new_limit = align_up(addr, GUEST_PAGE);
+            let grow = new_limit.saturating_sub(self.heap_limit);
+            if grow == 0 || self.mem.map_zeroed(self.heap_limit, grow, Prot::RW).is_err() {
+                return self.brk;
+            }
+            self.heap_limit = new_limit;
+        }
+        self.brk = addr;
+        self.brk
+    }
+
+    fn ensure_heap(&mut self) -> Result<(), ()> {
+        self.mem
+            .map_zeroed(DEFAULT_HEAP_BASE, HEAP_INITIAL, Prot::RW)
+            .map_err(|_| ())?;
+        self.heap_base = DEFAULT_HEAP_BASE;
+        self.heap_limit = DEFAULT_HEAP_BASE + HEAP_INITIAL;
+        self.brk = DEFAULT_HEAP_BASE;
         Ok(())
     }
 
@@ -537,6 +728,7 @@ fn condition(cpu: &Cpu, cond: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mem::{Prot, GUEST_PAGE};
 
     #[test]
     fn decodes_movz() {
@@ -575,5 +767,124 @@ mod tests {
         vm.cpu.pc = 0x1000;
         // write with unmapped buffer fails as expected
         assert!(vm.run(10).is_err());
+    }
+
+    // --- M4: memory syscalls ------------------------------------------------
+
+    fn syscall(vm: &mut Vm, nr: u64, args: [u64; 6]) -> i64 {
+        vm.cpu.x[8] = nr;
+        for (i, arg) in args.iter().enumerate() {
+            vm.cpu.x[i] = *arg;
+        }
+        vm.syscall().unwrap();
+        vm.cpu.x[0] as i64
+    }
+
+    #[test]
+    fn anonymous_mmap_is_zeroed_and_writable() {
+        let mut vm = Vm::new();
+        let addr = syscall(
+            &mut vm,
+            crate::abi::syscalls::SYS_MMAP,
+            [0, 0x3000, 0b011, 0x22, u64::MAX, 0],
+        );
+        assert!(addr > 0);
+        let addr = addr as u64;
+        assert_eq!(addr % GUEST_PAGE, 0);
+        assert_eq!(vm.mem.read(addr, 0x3000).unwrap(), vec![0u8; 0x3000]);
+        vm.mem.write(addr, b"graft").unwrap();
+        assert_eq!(vm.mem.read(addr, 5).unwrap(), b"graft");
+
+        // mprotect to read-only: writes must fail, reads still work.
+        assert_eq!(
+            syscall(&mut vm, crate::abi::syscalls::SYS_MPROTECT, [addr, 0x3000, 1]),
+            0
+        );
+        assert!(vm.mem.write(addr, b"x").is_err());
+        assert_eq!(vm.mem.read(addr, 5).unwrap(), b"graft");
+
+        // munmap the first page; the second page is still mapped.
+        assert_eq!(
+            syscall(&mut vm, crate::abi::syscalls::SYS_MUNMAP, [addr, GUEST_PAGE, 0, 0, 0, 0]),
+            0
+        );
+        assert!(vm.mem.read(addr, 1).is_err());
+        assert!(vm.mem.read(addr + GUEST_PAGE, 1).is_ok());
+    }
+
+    #[test]
+    fn mmap_rejects_file_backed_and_bad_alignment() {
+        let mut vm = Vm::new();
+        assert_eq!(
+            syscall(
+                &mut vm,
+                crate::abi::syscalls::SYS_MMAP,
+                [0, 0x1000, 3, 0x02, 0, 0],
+            ),
+            crate::abi::syscalls::ENODEV
+        );
+        assert_eq!(
+            syscall(
+                &mut vm,
+                crate::abi::syscalls::SYS_MMAP,
+                [0, 0x1000, 3, 0x22, u64::MAX, 1],
+            ),
+            crate::abi::syscalls::EINVAL
+        );
+    }
+
+    #[test]
+    fn brk_grows_the_heap_on_demand() {
+        let mut vm = Vm::new();
+        let base = syscall(&mut vm, crate::abi::syscalls::SYS_BRK, [0; 6]);
+        assert!(base > 0);
+        let base = base as u64;
+        let grown = base + 2 * 1024 * 1024;
+        assert_eq!(
+            syscall(&mut vm, crate::abi::syscalls::SYS_BRK, [grown, 0, 0, 0, 0, 0]),
+            grown as i64
+        );
+        // The byte just below the new break is inside the grown mapping.
+        vm.mem.write(grown - 16, b"heap").unwrap();
+        assert_eq!(vm.mem.read(grown - 16, 4).unwrap(), b"heap");
+    }
+
+    #[test]
+    fn writev_gathers_guest_iovecs() {
+        let mut vm = Vm::new();
+        vm.mem.map_zeroed(0x300000, 0x1000, Prot::RW).unwrap();
+        vm.mem.write(0x300100, b"abc").unwrap();
+        vm.mem.write(0x300200, b"def").unwrap();
+        vm.mem.write_u64(0x300000, 0x300100).unwrap();
+        vm.mem.write_u64(0x300008, 3).unwrap();
+        vm.mem.write_u64(0x300010, 0x300200).unwrap();
+        vm.mem.write_u64(0x300018, 3).unwrap();
+        let n = syscall(
+            &mut vm,
+            crate::abi::syscalls::SYS_WRITEV,
+            [1, 0x300000, 2, 0, 0, 0],
+        );
+        assert_eq!(n, 6);
+        assert_eq!(vm.output, b"abcdef");
+    }
+
+    #[test]
+    fn readv_scatters_a_guest_file() {
+        let mut vm = Vm::new();
+        vm.fs.add_file("/in", b"hello".to_vec());
+        let fd = vm.fs.open("/in") as u64;
+        vm.mem.map_zeroed(0x300000, 0x1000, Prot::RW).unwrap();
+        vm.mem.write_u64(0x300000, 0x300100).unwrap();
+        vm.mem.write_u64(0x300008, 2).unwrap();
+        vm.mem.write_u64(0x300010, 0x300200).unwrap();
+        vm.mem.write_u64(0x300018, 3).unwrap();
+        let n = syscall(
+            &mut vm,
+            crate::abi::syscalls::SYS_READV,
+            [fd, 0x300000, 2, 0, 0, 0],
+        );
+        assert_eq!(n, 5);
+        assert_eq!(vm.mem.read(0x300100, 2).unwrap(), b"he");
+        assert_eq!(vm.mem.read(0x300200, 3).unwrap(), b"llo");
     }
 }

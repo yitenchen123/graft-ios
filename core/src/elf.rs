@@ -3,8 +3,9 @@
 //! iOS `dyld` only understands Mach-O. To load a game's `libil2cpp.so` we
 //! parse the ELF ourselves: validate the header, walk program headers, map
 //! `PT_LOAD` segments at `p_vaddr`, apply relocations, then hand control to
-//! the guest entry. This module implements parsing and relocation *planning*;
-//! the actual memory mapping lives in `crate::mem`.
+//! the guest entry. This module owns ELF parsing, dynamic-symbol access and
+//! RELA iteration; `crate::loader` applies the fixups into `crate::mem`'s page
+//! store while the segments are still writable.
 
 use std::collections::HashMap;
 
@@ -14,13 +15,21 @@ pub const PT_LOAD: u32 = 1;
 pub const PT_DYNAMIC: u32 = 2;
 pub const DT_NULL: i64 = 0;
 pub const DT_NEEDED: i64 = 1;
+pub const DT_PLTRELSZ: i64 = 2;
 pub const DT_STRTAB: i64 = 5;
 pub const DT_SYMTAB: i64 = 6;
-pub const DT_STRSZ: i64 = 10;
 pub const DT_RELA: i64 = 7;
 pub const DT_RELASZ: i64 = 8;
+pub const DT_STRSZ: i64 = 10;
+pub const DT_SYMENT: i64 = 11;
 pub const DT_JMPREL: i64 = 23;
-pub const DT_PLTRELSZ: i64 = 2;
+
+// AArch64 dynamic relocation types used by Android `arm64-v8a` libraries.
+pub const R_AARCH64_NONE: u32 = 0;
+pub const R_AARCH64_ABS64: u32 = 257;
+pub const R_AARCH64_GLOB_DAT: u32 = 1025;
+pub const R_AARCH64_JUMP_SLOT: u32 = 1026;
+pub const R_AARCH64_RELATIVE: u32 = 1027;
 
 /// Parsed ELF header (the 64-byte e_ident + fields we care about).
 #[derive(Debug, Clone, Copy, Default)]
@@ -46,6 +55,19 @@ pub struct LoadSegment {
     pub flags: u32, // PF_X=1, PF_W=2, PF_R=4
 }
 
+/// Map a virtual address to a file offset using the PT_LOAD file extents.
+fn segment_offset(loads: &[LoadSegment], vaddr: u64) -> Option<usize> {
+    loads.iter().find_map(|s| {
+        if vaddr >= s.vaddr && vaddr < s.vaddr.checked_add(s.filesz)? {
+            let delta = vaddr - s.vaddr;
+            let off = s.offset.checked_add(delta)?;
+            usize::try_from(off).ok()
+        } else {
+            None
+        }
+    })
+}
+
 /// Errors from ELF parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ElfError {
@@ -54,8 +76,13 @@ pub enum ElfError {
     NotElf64,
     NotAarch64,
     BadProgramHeader,
+    /// A dynamic symbol entry or its name is malformed/out of bounds.
+    BadSymbol,
     /// A necessary dynamic symbol could not be resolved.
     UnresolvedSymbol(String),
+    /// The relocation type is not implemented; fail closed instead of writing
+    /// a guessed value into guest memory.
+    UnsupportedRelocation(u32),
 }
 
 /// A parsed ELF image, ready for mapping.
@@ -69,10 +96,40 @@ pub struct ElfImage {
     pub strtab_vaddr: Option<u64>,
     /// Size of the dynamic string table (DT_STRSZ).
     pub strtab_size: Option<u64>,
+    /// Virtual address of the dynamic symbol table (DT_SYMTAB).
+    pub symtab_vaddr: Option<u64>,
+    /// Size of one dynamic symbol entry (DT_SYMENT, normally 24).
+    pub syment: Option<u64>,
     /// Virtual address of the RELA relocation table (DT_RELA).
     pub rela_vaddr: Option<u64>,
     /// Byte size of the RELA table (DT_RELASZ).
     pub rela_size: Option<u64>,
+    /// Virtual address of the PLT RELA table (DT_JMPREL).
+    pub jmprel_vaddr: Option<u64>,
+    /// Byte size of the PLT RELA table (DT_PLTRELSZ).
+    pub jmprel_size: Option<u64>,
+}
+
+/// One entry from the dynamic symbol table (`.dynsym`).
+///
+/// `st_value` is the symbol's virtual address; for an ET_DYN image it is
+/// relative to the image's load base, which is zero in the current loader
+/// (segments are mapped at `p_vaddr`). Undefined symbols (`shndx == 0`) carry
+/// a name for the resolver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynSymbol {
+    pub name: String,
+    pub value: u64,
+    pub size: u64,
+    pub shndx: u16,
+    pub bind: u8,
+    pub typ: u8,
+}
+
+impl DynSymbol {
+    pub fn is_defined(&self) -> bool {
+        self.shndx != 0
+    }
 }
 
 /// One EL64 RELA relocation (24 bytes: r_offset, r_info, r_addend).
@@ -170,21 +227,17 @@ impl ElfImage {
         }
 
         // Resolve DT_* virtual addresses to file offsets via the load segments.
-        let vaddr_to_offset = |vaddr: u64| -> Option<usize> {
-            loads.iter().find_map(|s| {
-                if vaddr >= s.vaddr && vaddr < s.vaddr + s.filesz {
-                    Some(s.offset as usize + (vaddr - s.vaddr) as usize)
-                } else {
-                    None
-                }
-            })
-        };
+        let vaddr_to_offset = |vaddr: u64| -> Option<usize> { segment_offset(&loads, vaddr) };
 
         let mut needed = Vec::new();
         let mut strtab_vaddr = None;
         let mut strtab_size = None;
+        let mut symtab_vaddr = None;
+        let mut syment = None;
         let mut rela_vaddr = None;
         let mut rela_size = None;
+        let mut jmprel_vaddr = None;
+        let mut jmprel_size = None;
         let mut needed_offsets = Vec::new();
 
         for (tag, val) in &dynamic {
@@ -192,18 +245,12 @@ impl ElfImage {
                 DT_NEEDED => needed_offsets.push(*val as usize),
                 DT_STRTAB => strtab_vaddr = Some(*val),
                 DT_STRSZ => strtab_size = Some(*val),
+                DT_SYMTAB => symtab_vaddr = Some(*val),
+                DT_SYMENT => syment = Some(*val),
                 DT_RELA => rela_vaddr = Some(*val),
                 DT_RELASZ => rela_size = Some(*val),
-                DT_JMPREL => {
-                    if rela_vaddr.is_none() {
-                        rela_vaddr = Some(*val);
-                    }
-                }
-                DT_PLTRELSZ => {
-                    if rela_size.is_none() {
-                        rela_size = Some(*val);
-                    }
-                }
+                DT_JMPREL => jmprel_vaddr = Some(*val),
+                DT_PLTRELSZ => jmprel_size = Some(*val),
                 _ => {}
             }
         }
@@ -212,7 +259,9 @@ impl ElfImage {
         if let Some(sv) = strtab_vaddr {
             if let Some(str_off) = vaddr_to_offset(sv) {
                 for name_off in needed_offsets {
-                    let start = str_off + name_off;
+                    let Some(start) = str_off.checked_add(name_off) else {
+                        continue;
+                    };
                     if start >= bytes.len() {
                         continue;
                     }
@@ -233,25 +282,120 @@ impl ElfImage {
             needed,
             strtab_vaddr,
             strtab_size,
+            symtab_vaddr,
+            syment,
             rela_vaddr,
             rela_size,
+            jmprel_vaddr,
+            jmprel_size,
         })
     }
 
-    /// Parse the RELA relocation table into typed entries. Requires that the
-    /// image has DT_RELA/DT_RELASZ and that the table overlaps a PT_LOAD.
-    pub fn relocations(&self, bytes: &[u8]) -> Result<Vec<Rela>, ElfError> {
-        let (Some(rv), Some(rs)) = (self.rela_vaddr, self.rela_size) else {
-            return Ok(Vec::new());
+    /// Resolve a virtual address to its file offset via the PT_LOAD segments.
+    pub fn vaddr_to_offset(&self, vaddr: u64) -> Option<usize> {
+        segment_offset(&self.loads, vaddr)
+    }
+
+    /// Read one dynamic symbol by index.
+    ///
+    /// Bounds are checked against both the symbol table's PT_LOAD segment and
+    /// the underlying file; malformed input returns `BadSymbol` / `BadProgramHeader`
+    /// instead of indexing out of bounds.
+    pub fn symbol_at(&self, bytes: &[u8], index: u32) -> Result<DynSymbol, ElfError> {
+        let symtab = self.symtab_vaddr.ok_or(ElfError::BadProgramHeader)?;
+        let syment = self.syment.unwrap_or(24);
+        if syment < 24 {
+            return Err(ElfError::BadProgramHeader);
+        }
+        let entry_vaddr = (index as u64)
+            .checked_mul(syment)
+            .and_then(|off| symtab.checked_add(off))
+            .ok_or(ElfError::BadProgramHeader)?;
+        let file_off = self
+            .vaddr_to_offset(entry_vaddr)
+            .ok_or(ElfError::BadProgramHeader)?;
+        let entry_end = file_off.checked_add(24).ok_or(ElfError::BadSymbol)?;
+        let entry = bytes.get(file_off..entry_end).ok_or(ElfError::BadSymbol)?;
+
+        let st_name = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
+        let st_info = entry[4];
+        let st_shndx = u16::from_le_bytes([entry[6], entry[7]]);
+        let mut value = [0u8; 8];
+        value.copy_from_slice(&entry[8..16]);
+        let mut size = [0u8; 8];
+        size.copy_from_slice(&entry[16..24]);
+
+        let name = if st_name == 0 {
+            String::new()
+        } else {
+            self.symbol_name(bytes, st_name)?
         };
-        let offset = self.loads.iter().find_map(|s| {
-            if rv >= s.vaddr && rv < s.vaddr + s.filesz {
-                Some(s.offset as usize + (rv - s.vaddr) as usize)
-            } else {
-                None
-            }
-        }).ok_or(ElfError::BadProgramHeader)?;
-        let end = offset + rs as usize;
+
+        Ok(DynSymbol {
+            name,
+            value: u64::from_le_bytes(value),
+            size: u64::from_le_bytes(size),
+            shndx: st_shndx,
+            bind: st_info >> 4,
+            typ: st_info & 0x0f,
+        })
+    }
+
+    fn symbol_name(&self, bytes: &[u8], name_off: u32) -> Result<String, ElfError> {
+        let strtab = self.strtab_vaddr.ok_or(ElfError::BadProgramHeader)?;
+        let strsz = self.strtab_size.ok_or(ElfError::BadProgramHeader)?;
+        if name_off as u64 >= strsz {
+            return Err(ElfError::BadSymbol);
+        }
+        let str_off = self
+            .vaddr_to_offset(strtab)
+            .ok_or(ElfError::BadProgramHeader)?;
+        let start = str_off
+            .checked_add(name_off as usize)
+            .ok_or(ElfError::BadSymbol)?;
+        let limit = str_off
+            .checked_add(usize::try_from(strsz).map_err(|_| ElfError::BadSymbol)?)
+            .ok_or(ElfError::BadSymbol)?;
+        if limit > bytes.len() {
+            return Err(ElfError::BadSymbol);
+        }
+        let end = bytes[start..limit]
+            .iter()
+            .position(|&b| b == 0)
+            .map(|p| start + p)
+            .ok_or(ElfError::BadSymbol)?;
+        std::str::from_utf8(&bytes[start..end])
+            .map(|s| s.to_string())
+            .map_err(|_| ElfError::BadSymbol)
+    }
+
+    /// Parse the `.rela.dyn` relocation table (DT_RELA / DT_RELASZ).
+    pub fn relocations(&self, bytes: &[u8]) -> Result<Vec<Rela>, ElfError> {
+        match (self.rela_vaddr, self.rela_size) {
+            (Some(vaddr), Some(size)) => self.parse_rela(bytes, vaddr, size),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// Parse the `.rela.plt` relocation table (DT_JMPREL / DT_PLTRELSZ).
+    pub fn jmprel_relocations(&self, bytes: &[u8]) -> Result<Vec<Rela>, ElfError> {
+        match (self.jmprel_vaddr, self.jmprel_size) {
+            (Some(vaddr), Some(size)) => self.parse_rela(bytes, vaddr, size),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    fn parse_rela(&self, bytes: &[u8], vaddr: u64, size: u64) -> Result<Vec<Rela>, ElfError> {
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let offset = self
+            .vaddr_to_offset(vaddr)
+            .ok_or(ElfError::BadProgramHeader)?;
+        let size = usize::try_from(size).map_err(|_| ElfError::BadProgramHeader)?;
+        let end = offset
+            .checked_add(size)
+            .ok_or(ElfError::BadProgramHeader)?;
         if end > bytes.len() {
             return Err(ElfError::BadProgramHeader);
         }
@@ -260,7 +404,7 @@ impl ElfImage {
             b.copy_from_slice(&bytes[off..off + 8]);
             u64::from_le_bytes(b)
         };
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(size / 24);
         let mut j = offset;
         while j + 24 <= end {
             out.push(Rela {

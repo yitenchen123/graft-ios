@@ -18,19 +18,20 @@ Graft 的技术路线是**自己的**：`core/`（Rust 运行时内核）+ `app/
 3. **有 JIT 则 AOT+JIT** —— JIT 只做热点叠加，自检真实通过才启用。
 4. **正确性不依赖代码生成** —— 未覆盖代码落解释器/块解释器。
 
-## 当前真实状态（2026-12-04）
+## 当前真实状态（2026-12-05）
 
 ### 已就位
 
 | 组件 | 状态 |
 |---|---|
-| Rust core（`core/`，5100+ 行） | ✅ 75 单测 + 3 doc 测试全过，`aarch64-apple-ios` 交叉编译通过 |
+| Rust core（`core/`，6000+ 行） | ✅ 97 单测 + 3 doc 测试；`aarch64-apple-ios` 交叉编译由 CI 验证 |
 | AArch64 解释器（`interp.rs`） | ✅ 能加载并执行真实静态 ELF，`graft_run_elf()` 回传 stdout |
 | 块解释器（`blocks.rs`） | ✅ 预解码基本块 + 256 槽 L1 缓存，纯数据、零可执行内存 |
-| ELF64 加载器（`elf.rs`/`loader.rs`） | ✅ arm64-v8a，动态段已解析 |
+| ELF64 加载器（`elf.rs`/`loader.rs`） | ✅ arm64-v8a；动态段解析，RELATIVE / ABS64 / GLOB_DAT / JUMP_SLOT 重定位实际应用，未定义符号 fail-closed 并可注入 `SymbolResolver` |
 | 双视图可执行内存（`xmem.rs`） | ✅ RW/RX 别名，绕过 W^X |
 | bionic→Darwin 符号分派（`symbols.rs`） | ✅ Direct / Wrap / Data 三类显式处理，无静默回落 |
-| Linux ABI 框架（`abi/`、`guest.rs`、`mem.rs`） | ⚠️ 分派框架与数据结构就位，具体 syscall 实现待补 |
+| Linux 内存 ABI（`mem.rs` / `interp.rs`） | ✅ 4 KB 页、per-page `Prot`、真实栈/brk 堆，匿名 mmap/munmap/mprotect/brk/readv/writev/lseek |
+| Linux ABI 编排（`abi/`、`guest.rs`） | ⚠️ Binder / futex / property 的数据结构与分派框架就位；真实 IPC、futex PI、clone 待补；动态符号已有 `SymbolResolver` 注入点，bionic→Darwin 表未接 |
 | APK 解析（`package.rs`） | ✅ ZIP 中央目录 + AndroidManifest 检查 |
 | EROFS 校验（`image.rs`） | ✅ 超级块校验 + 挂载计划 |
 | 图形协商（`graphics.rs`） | ✅ MoltenVK-only 决策 |
@@ -42,7 +43,8 @@ Graft 的技术路线是**自己的**：`core/`（Rust 运行时内核）+ `app/
 ### 尚未做到（诚实边界）
 
 - ❌ **进不了 Android 桌面**。zygote / ART / SurfaceFlinger 编排未接入；
-  解释器当前只覆盖 M1/M2 指令子集（含 ADD/SUB 寄存器），浮点/SIMD/原子/更多 syscall 待补齐。
+  解释器当前只覆盖 M1/M2 整数指令子集，浮点/SIMD/原子待补；
+  `clone` / `futex` / `ioctl` / `epoll` / `signal` 等 syscall 仍未实现。
 - ❌ **内置的是占位 EROFS 镜像**（16 KB）。真实 LineageOS 24（Android 17）镜像需自建后
   经 CI 的 `image_artifact` / `image_url` 注入（见下）。
 - ❌ **沙箱无法验证真机启动**。本环境无 iOS 设备、无 Xcode；能交付的是完整源码 + CI 配方 +
@@ -126,7 +128,7 @@ Graft/
 
 ```bash
 # 1. Rust 核心（任何平台）
-cd core && cargo test          # 75 单测 + 3 doc 测试
+cd core && cargo test          # 97 单测 + 3 doc 测试
 
 # 2. AOT 工具
 cd tools/aotc && cargo build --release

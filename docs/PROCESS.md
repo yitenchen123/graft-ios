@@ -30,7 +30,7 @@
 - **MoltenVK 官方支持 iOS/Metal**（Metal 2 起，A11/iOS16 可用），有预编译产物 `MoltenVK-ios.tar`（v1.4.2）。Khronos 明确"MoltenVK remains the recommended option for iOS"。
 - **Zink**（GLES→Vulkan）跑在 MoltenVK 之上，构成 `GLES 3.2 → Zink → MoltenVK → Metal` 链路。
 - **不走 EVA**：entitlements 无 `extended-virtual-addressing` / `increased-memory-limit`，企业证书可签。
-- **Graft 现状**：自研 core 到 M2.8 + M3/M4 groundwork，75 单测 + 3 doc 全过，aarch64-apple-ios 交叉编译通过。M5"进桌面"是本机无法验证的终点（需真机 + 完整 Android 17 镜像）。
+- **Graft 现状**：自研 core 到 M2.8 + M3/M4 groundwork，97 单测 + 3 doc 测试，aarch64-apple-ios 交叉编译由 CI 验证。M4 已补页级 GuestMemory、mmap/brk 等内存 ABI，以及 RELA 动态重定位（RELATIVE / ABS64 / GLOB_DAT / JUMP_SLOT）；M5"进桌面"是本机无法验证的终点（需真机 + 完整 Android 17 镜像）。
 
 ## 三、执行过程（重新定，按用户要求排序）
 
@@ -70,5 +70,5 @@
 - 不要把"CI 签名"当成交付（签名在装机时）
 - 不要把"需要 Metal 4"说成"不支持 iOS"（真相是覆盖不了 A11）
 - 不要说 xcode-27 需要 self-hosted runner（它是 GitHub 托管镜像）
-- 不要把"能测的零散代码"当"里程碑完成"（75 测试 ≠ M5 进桌面）
+- 不要把"能测的零散代码"当"里程碑完成"（97 测试 ≠ M5 进桌面）
 - 不要在用户说"不要停"时停下来问问题；直接按本文件推进
