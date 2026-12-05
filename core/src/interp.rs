@@ -66,6 +66,9 @@ pub struct Cpu {
     /// Floating-point control/status registers (stored, not yet interpreted).
     pub fpcr: u64,
     pub fpsr: u64,
+    /// Thread pointer (`TPIDR_EL0`). Per-thread, so it belongs to the CPU state
+    /// that a context switch swaps.
+    pub tls: u64,
 }
 
 impl Default for Cpu {
@@ -81,6 +84,7 @@ impl Default for Cpu {
             q: [0; 32],
             fpcr: 0,
             fpsr: 0,
+            tls: 0,
         }
     }
 }
@@ -90,6 +94,33 @@ impl Default for Cpu {
 const DEFAULT_HEAP_BASE: u64 = 0x0000_7fff_0000_0000;
 /// Anonymous `mmap` cursor. Sits between the loaded image/heap and the stack.
 const MMAP_BASE: u64 = 0x0000_2000_0000_0000;
+
+/// Thread lifecycle inside one guest address space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadState {
+    Runnable,
+    Blocked,
+}
+
+/// A parked guest thread. `Vm::cpu` always holds the *running* thread, so a
+/// context switch is a plain `mem::swap` of `Cpu` values — the whole execution
+/// kernel keeps working unchanged.
+#[derive(Debug, Clone)]
+pub struct Thread {
+    pub cpu: Cpu,
+    pub tid: u64,
+    pub state: ThreadState,
+    /// Futex word this thread is waiting on (0 when not a futex wait).
+    pub wait_addr: u64,
+    /// True when blocked in a `read`/`recvfrom` that returned EAGAIN.
+    pub wait_fd: bool,
+}
+
+/// Instructions a thread runs before the scheduler preempts it.
+const THREAD_QUANTUM: u64 = 20_000;
+/// Upper bound on live guest threads; keeps a runaway guest from exhausting
+/// host memory.
+const MAX_THREADS: usize = 64;
 
 /// Guest VM state: CPU, memory, syscall output, fd table, and brk heap.
 #[derive(Debug)]
@@ -117,8 +148,26 @@ pub struct Vm {
     pub rng: u64,
     /// Path reported by `readlink("/proc/self/exe")`.
     pub exe_path: String,
-    /// TLS thread pointer (`TPIDR_EL0`), which bionic reads on every TLS access.
+    /// TLS thread pointer (`TPIDR_EL0`) of the running thread. Per-thread, so
+    /// it lives on `Cpu`; this mirrors the running thread for hosts that read it.
     pub tls: u64,
+    /// Parked threads sharing this address space.
+    pub threads: Vec<Thread>,
+    /// tid of the thread currently in `cpu`.
+    pub current_tid: u64,
+    pub next_tid: u64,
+    /// State of the running thread.
+    pub current_state: ThreadState,
+    /// Instructions left before a preemptive switch.
+    pub quantum: u64,
+    /// Set when the running thread just blocked and must be switched out.
+    pub pending_block: bool,
+    /// Set when a blocking syscall must be retried after the thread is
+    /// rescheduled (the kernel's "restart syscall" behaviour).
+    pub restart_syscall: bool,
+    /// Why the running thread is about to be parked (consumed by the switch).
+    pub pending_wait_addr: u64,
+    pub pending_wait_fd: bool,
 }
 
 impl Default for Vm {
@@ -143,6 +192,15 @@ impl Vm {
             rng: 0x9E37_79B9_7F4A_7C15,
             exe_path: "/system/bin/init".to_string(),
             tls: 0,
+            threads: Vec::new(),
+            current_tid: 1,
+            next_tid: 2,
+            current_state: ThreadState::Runnable,
+            quantum: THREAD_QUANTUM,
+            pending_block: false,
+            restart_syscall: false,
+            pending_wait_addr: 0,
+            pending_wait_fd: false,
         }
     }
 
@@ -155,9 +213,123 @@ impl Vm {
             }
             steps += 1;
             self.steps += 1;
+            if self.pending_block {
+                self.pending_block = false;
+                if !self.switch_thread() {
+                    // Nobody else can run and nothing can wake us: resume the
+                    // blocked thread instead of spinning forever.
+                    self.current_state = ThreadState::Runnable;
+                }
+            } else if !self.threads.is_empty() {
+                self.quantum = self.quantum.saturating_sub(1);
+                if self.quantum == 0 {
+                    self.quantum = THREAD_QUANTUM;
+                    self.switch_thread();
+                }
+            }
             self.step()?;
         }
         Ok(())
+    }
+
+    /// Number of live threads, including the running one.
+    pub fn thread_count(&self) -> usize {
+        self.threads.len() + 1
+    }
+
+    /// Whether some *other* thread can make progress.
+    fn has_runnable_other(&self) -> bool {
+        self.threads.iter().any(|t| t.state == ThreadState::Runnable)
+    }
+
+    /// Park the running thread and resume the next runnable one.
+    fn switch_thread(&mut self) -> bool {
+        let Some(idx) = self
+            .threads
+            .iter()
+            .position(|t| t.state == ThreadState::Runnable)
+        else {
+            return false;
+        };
+        let next = self.threads.remove(idx);
+        let (n_tid, n_pc, n_sp) = (next.tid, next.cpu.pc, next.cpu.sp);
+        let prev_cpu = std::mem::replace(&mut self.cpu, next.cpu);
+        let prev_tid = self.current_tid;
+        let prev_state = self.current_state;
+        if std::env::var("GRAFT_TRACE").is_ok() {
+            eprintln!(
+                "  switch: out tid={} pc={:#x} sp={:#x} state={:?} | in tid={} pc={:#x} sp={:#x}",
+                prev_tid, prev_cpu.pc, prev_cpu.sp, prev_state, n_tid, n_pc, n_sp
+            );
+        }
+        self.current_tid = next.tid;
+        self.current_state = next.state;
+        self.tls = self.cpu.tls;
+        self.threads.push(Thread {
+            cpu: prev_cpu,
+            tid: prev_tid,
+            state: prev_state,
+            wait_addr: self.pending_wait_addr,
+            wait_fd: self.pending_wait_fd,
+        });
+        self.pending_wait_addr = 0;
+        self.pending_wait_fd = false;
+        true
+    }
+
+    /// Block the running thread and ask the scheduler to switch. The current
+    /// syscall is retried once the thread is rescheduled.
+    fn block_current(&mut self, wait_addr: u64, wait_fd: bool) {
+        self.current_state = ThreadState::Blocked;
+        self.pending_block = true;
+        self.restart_syscall = true;
+        // Remember *why* we blocked so a futex wake or a pipe write can resume
+        // exactly this thread. The parked copy is created by switch_thread,
+        // which copies wait state from the fields below.
+        self.pending_wait_addr = wait_addr;
+        self.pending_wait_fd = wait_fd;
+    }
+
+    /// Wake every thread parked on a futex word.
+    fn wake_futex(&mut self, addr: u64) -> u64 {
+        let mut woken = 0u64;
+        for t in self.threads.iter_mut() {
+            if t.state == ThreadState::Blocked && t.wait_addr == addr && !t.wait_fd {
+                t.state = ThreadState::Runnable;
+                t.wait_addr = 0;
+                woken += 1;
+            }
+        }
+        woken
+    }
+
+    /// Wake every thread parked on a descriptor read.
+    fn wake_readers(&mut self) {
+        for t in self.threads.iter_mut() {
+            if t.state == ThreadState::Blocked && t.wait_fd {
+                t.state = ThreadState::Runnable;
+                t.wait_fd = false;
+            }
+        }
+    }
+
+    /// Terminate the running thread, promoting the next runnable one.
+    fn terminate_current(&mut self, code: i32) {
+        match self
+            .threads
+            .iter()
+            .position(|t| t.state == ThreadState::Runnable)
+        {
+            Some(idx) => {
+                let next = self.threads.remove(idx);
+                self.cpu = next.cpu;
+                self.current_tid = next.tid;
+                self.current_state = next.state;
+                self.tls = self.cpu.tls;
+                self.quantum = THREAD_QUANTUM;
+            }
+            None => self.exited = Some(code),
+        }
     }
 
     /// Execute exactly one instruction (fetch + decode + execute).
@@ -440,8 +612,14 @@ impl Vm {
                 write_reg(&mut self.cpu, rt as u8, u64::from_le_bytes(buf), sf);
             }
             Insn::SystemReg { msr, reg, rt } => match (msr, reg) {
-                (true, 0) => self.tls = read_reg(&self.cpu, rt as u8, true),
-                (false, 0) => write_reg(&mut self.cpu, rt as u8, self.tls, true),
+                (true, 0) => {
+                    self.cpu.tls = read_reg(&self.cpu, rt as u8, true);
+                    self.tls = self.cpu.tls;
+                }
+                (false, 0) => {
+                    let tls = self.cpu.tls;
+                    write_reg(&mut self.cpu, rt as u8, tls, true)
+                }
                 (false, 1) => {
                     // CNTVCT_EL0: synthetic counter derived from executed steps.
                     let v = 1_700_000_000u64.wrapping_mul(1_000_000).wrapping_add(self.steps);
@@ -794,7 +972,14 @@ impl Vm {
                 }
             }
         }
-        self.cpu.pc = next;
+        if self.restart_syscall {
+            // A blocking syscall asked to be retried once this thread is
+            // rescheduled: re-execute the `svc` instead of advancing.
+            self.restart_syscall = false;
+            self.cpu.pc = pc;
+        } else {
+            self.cpu.pc = next;
+        }
         Ok(())
     }
 
@@ -847,11 +1032,21 @@ impl Vm {
         let a3 = self.cpu.x[3];
         let a4 = self.cpu.x[4];
         let a5 = self.cpu.x[5];
+        if std::env::var("GRAFT_TRACE").is_ok() {
+            eprintln!(
+                "[tid {} pc {:#x}] sys {} a0={:#x} a1={:#x} a2={:#x} a3={:#x}",
+                self.current_tid, self.cpu.pc, nr, a0, a1, a2, a3
+            );
+        }
         match nr {
             SYS_WRITE => {
                 // write(fd, buf, len)
                 let data = self.mem.read(a1, a2 as usize)?;
-                self.cpu.x[0] = self.fs.write(a0, &data, &mut self.output) as u64;
+                let n = self.fs.write(a0, &data, &mut self.output);
+                if n > 0 {
+                    self.wake_readers();
+                }
+                self.cpu.x[0] = n as u64;
             }
             SYS_READ => {
                 // read(fd, buf, count) — copy into guest memory.
@@ -861,6 +1056,11 @@ impl Vm {
                             self.mem.write(a1, &data)?;
                         }
                         self.cpu.x[0] = data.len() as u64;
+                    }
+                    // A pipe/socket with no data parks the thread when another
+                    // thread can still produce it; the syscall is retried later.
+                    Err(EAGAIN) if self.has_runnable_other() => {
+                        self.block_current(0, true);
                     }
                     Err(e) => self.cpu.x[0] = e as u64,
                 }
@@ -1006,7 +1206,11 @@ impl Vm {
             SYS_SENDTO => {
                 // sendto(fd, buf, len, flags, addr, addrlen) — address ignored.
                 let data = self.mem.read(a1, a2 as usize)?;
-                self.cpu.x[0] = self.fs.write(a0, &data, &mut self.output) as u64;
+                let n = self.fs.write(a0, &data, &mut self.output);
+                if n > 0 {
+                    self.wake_readers();
+                }
+                self.cpu.x[0] = n as u64;
             }
             SYS_RECVFROM => {
                 // recvfrom(fd, buf, len, flags, addr, addrlen)
@@ -1017,15 +1221,17 @@ impl Vm {
                         }
                         self.cpu.x[0] = data.len() as u64;
                     }
+                    Err(EAGAIN) if self.has_runnable_other() => {
+                        self.block_current(0, true);
+                    }
                     Err(e) => self.cpu.x[0] = e as u64,
                 }
             }
             SYS_FUTEX => {
-                // futex(uaddr, op, val, ...). The guest is single-threaded, so
-                // there is nobody to wake us: WAIT returns 0 when the word
-                // still matches (treated as an immediate wake) and EAGAIN
-                // otherwise, which keeps a lone thread from deadlocking while
-                // still failing fast on a lost wakeup.
+                // futex(uaddr, op, val, ...). With real guest threads the wait
+                // side parks the thread and the wake side resumes it; a lone
+                // thread has nobody to wake it, so its wait returns immediately
+                // instead of deadlocking.
                 const FUTEX_WAIT: u64 = 0;
                 const FUTEX_WAKE: u64 = 1;
                 const FUTEX_WAIT_BITSET: u64 = 9;
@@ -1036,26 +1242,74 @@ impl Vm {
                         let current = self.mem.read_u32(a0)?;
                         if current as u64 != a2 {
                             EAGAIN
+                        } else if self.has_runnable_other() {
+                            self.block_current(a0, false);
+                            0
                         } else {
                             0
                         }
                     }
-                    FUTEX_WAKE | FUTEX_WAKE_BITSET => 0,
+                    FUTEX_WAKE | FUTEX_WAKE_BITSET => self.wake_futex(a0) as i64,
                     _ => ENOSYS,
                 };
                 self.cpu.x[0] = ret as u64;
             }
             SYS_CLONE => {
-                // Real threads need a shared guest address space, which this
-                // single-Vm model does not have yet. Fail loudly instead of
-                // pretending a thread started.
-                self.cpu.x[0] = ENOSYS as u64;
+                // clone(flags, stack, parent_tid, tls, child_tid) with
+                // CLONE_VM shares this address space, which is exactly what
+                // bionic's pthread_create needs.
+                const CLONE_VM: u64 = 0x0000_0100;
+                const CLONE_SETTLS: u64 = 0x0008_0000;
+                if a0 & CLONE_VM == 0 {
+                    // fork(): a separate address space is not supported yet.
+                    self.cpu.x[0] = ENOSYS as u64;
+                } else if self.threads.len() + 1 >= MAX_THREADS {
+                    self.cpu.x[0] = EAGAIN as u64;
+                } else {
+                    let mut child = self.cpu.clone();
+                    // The child resumes *after* the `svc`, exactly like the
+                    // parent does; cloning `self.cpu` mid-syscall would
+                    // otherwise leave it re-executing `clone` forever.
+                    child.pc = self.cpu.pc.wrapping_add(4);
+                    if a1 != 0 {
+                        child.sp = a1;
+                    }
+                    // The child sees clone() return 0; the parent sees the tid.
+                    child.x[0] = 0;
+                    if a0 & CLONE_SETTLS != 0 {
+                        child.tls = a3;
+                    }
+                    let tid = self.next_tid;
+                    self.next_tid += 1;
+                    self.threads.push(Thread {
+                        cpu: child,
+                        tid,
+                        state: ThreadState::Runnable,
+                        wait_addr: 0,
+                        wait_fd: false,
+                    });
+                    self.cpu.x[0] = tid;
+                    // Let the new thread run soon.
+                    self.quantum = 1;
+                }
             }
-            SYS_EXIT | SYS_EXIT_GROUP => {
+            SYS_EXIT => {
+                // Thread exit: promote another runnable thread, or end the
+                // process when this was the last one.
+                if self.has_runnable_other() {
+                    self.terminate_current(a0 as i32);
+                } else {
+                    self.exited = Some(a0 as i32);
+                }
+            }
+            SYS_EXIT_GROUP => {
                 self.exited = Some(a0 as i32);
             }
-            SYS_GETPID | SYS_GETTID => {
+            SYS_GETPID => {
                 self.cpu.x[0] = 1;
+            }
+            SYS_GETTID => {
+                self.cpu.x[0] = self.current_tid;
             }
             SYS_MMAP => {
                 self.cpu.x[0] = self.sys_mmap(a0, a1, a2, a3, a4, a5) as u64;
