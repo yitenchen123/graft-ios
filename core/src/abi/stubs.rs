@@ -20,12 +20,13 @@ pub const STUB_BASE: u64 = 0x0F00_0000;
 ///
 /// `TLSDESC` relocations point a `{resolver, arg}` pair at this code. The
 /// AArch64 TLSDESC calling convention passes the descriptor in x0 and expects
-/// the variable address back in x0:
+/// the *offset* back in x0 -- bionic's `__tlsdesc_static` returns only the
+/// addend, and the caller does `mrs tpidr_el0; add`. Returning a fully formed
+/// address here makes the caller add TP twice, which is how `__cxa_throw`
+/// ended up dereferencing `TP + TP - 0x1e80`.
 ///
 /// ```text
-/// ldr x1, [x0, #8]   ; arg = offset relative to TP (negative for lib TLS)
-/// mrs x2, tpidr_el0  ; thread pointer
-/// add x0, x2, x1
+/// ldr x0, [x0, #8]   ; arg = offset relative to TP (negative for lib TLS)
 /// ret
 /// ```
 pub const TLSDESC_RESOLVER: u64 = STUB_BASE + 0x10;
@@ -84,10 +85,10 @@ pub fn install(vm: &mut crate::interp::Vm) -> Result<(), InterpError> {
     let code: [u8; 8] = [0x00, 0x00, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6];
     // entry 1 (offset 0x10): TLSDESC resolver, see TLSDESC_RESOLVER.
     let tlsdesc: [u8; 16] = [
-        0x01, 0x04, 0x40, 0xf9, // ldr x1, [x0, #8]
-        0x42, 0xd0, 0x3b, 0xd5, // mrs x2, tpidr_el0
-        0x40, 0x00, 0x01, 0x8b, // add x0, x2, x1
+        0x00, 0x04, 0x40, 0xf9, // ldr x0, [x0, #8]
         0xc0, 0x03, 0x5f, 0xd6, // ret
+        0x1f, 0x20, 0x03, 0xd5, // nop
+        0x1f, 0x20, 0x03, 0xd5, // nop
     ];
     // entry 2 (offset 0x20): `__loader_shared_globals` -> LOADER_GLOBALS.
     let mut loader: [u8; 16] = [

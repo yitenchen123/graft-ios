@@ -58,6 +58,7 @@ pub fn classify(word: u32) -> Option<PassthroughStop> {
         | Insn::Cb { .. }
         | Insn::Tbz { .. } => Some(PassthroughStop::Branch),
         Insn::LoadStore { .. }
+        | Insn::AcquireRelease { .. }
         | Insn::LoadStorePair { .. }
         | Insn::LoadStoreReg { .. }
         | Insn::LoadStoreUnscaled { .. }

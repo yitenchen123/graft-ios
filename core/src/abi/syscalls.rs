@@ -42,6 +42,8 @@ pub const SYS_FUTEX: u64 = 98;
 pub const SYS_RT_SIGACTION: u64 = 134;
 pub const SYS_RT_SIGPROCMASK: u64 = 135;
 pub const SYS_GETTID: u64 = 178;
+pub const SYS_SOCKET: u64 = 198;
+pub const SYS_CONNECT: u64 = 203;
 pub const SYS_SOCKETPAIR: u64 = 199;
 pub const SYS_SENDTO: u64 = 206;
 pub const SYS_RECVFROM: u64 = 207;
@@ -78,6 +80,8 @@ pub const EINVAL: i64 = -22;
 pub const ESPIPE: i64 = -29;
 pub const EROFS: i64 = -30;
 pub const ENOSYS: i64 = -38;
+pub const ENOTCONN: i64 = -107;
+pub const ECONNREFUSED: i64 = -111;
 
 /// `AT_FDCWD` — the pseudo dirfd meaning "resolve against the cwd".
 pub const AT_FDCWD: i64 = -100;
@@ -201,6 +205,13 @@ pub enum Fd {
     PipeWrite(Arc<Channel>),
     /// One end of a `socketpair(AF_UNIX, SOCK_STREAM)`.
     Socket { rx: Arc<Channel>, tx: Arc<Channel> },
+    /// A `socket(AF_UNIX)` that was connected to `/dev/socket/logdw`.
+    /// Writes carry `struct logger_entry` frames; `GuestFs::write` decodes
+    /// them so the guest's own log lines reach the host terminal. Without
+    /// this, every `LOG(FATAL)` reads as a silent `exit(127)`.
+    LogSocket,
+    /// A `socket(AF_UNIX)` that has not been connected to anywhere yet.
+    Unconnected,
     /// `eventfd2` counter.
     Event(Arc<Channel>),
     /// `epoll` instance index into `GuestFs::epolls`.
@@ -240,6 +251,39 @@ impl Default for GuestFs {
         fs.files.insert("/proc/version".into(), b"Linux version 6.1.0-graft\n".to_vec());
         fs
     }
+}
+
+/// Decode one `struct logger_entry` frame written to `/dev/socket/logdw`.
+///
+/// Layout: `uint16 len, uint16 hdr_size, int32 pid, uint32 tid, uint32 sec,
+/// uint32 nsec, uint32 lid, uint32 uid`, then `pri(1) tag NUL msg`.
+fn emit_android_log(data: &[u8]) {
+    if data.len() >= 4 {
+        let hdr = u16::from_le_bytes([data[2], data[3]]) as usize;
+        if hdr >= 4 && hdr < data.len() {
+            let body = &data[hdr..];
+            if !body.is_empty() {
+                let pri = body[0] & 7;
+                let rest = &body[1..];
+                if let Some(nul) = rest.iter().position(|&b| b == 0) {
+                    let tag = String::from_utf8_lossy(&rest[..nul]);
+                    let msg = String::from_utf8_lossy(&rest[nul + 1..]);
+                    let level = match pri {
+                        2 => "V",
+                        3 => "D",
+                        4 => "I",
+                        5 => "W",
+                        6 => "E",
+                        7 => "F",
+                        _ => "?",
+                    };
+                    eprintln!("[{level}] {tag}: {msg}");
+                    return;
+                }
+            }
+        }
+    }
+    eprintln!("[log] {}", String::from_utf8_lossy(data));
 }
 
 fn kind_to_dtype(kind: NodeKind) -> u8 {
@@ -391,10 +435,43 @@ impl GuestFs {
             Fd::PipeRead(c) => Fd::PipeRead(Arc::clone(c)),
             Fd::PipeWrite(c) => Fd::PipeWrite(Arc::clone(c)),
             Fd::Socket { rx, tx } => Fd::Socket { rx: Arc::clone(rx), tx: Arc::clone(tx) },
+            Fd::LogSocket => Fd::LogSocket,
+            Fd::Unconnected => Fd::Unconnected,
             Fd::Event(c) => Fd::Event(Arc::clone(c)),
             Fd::Epoll(i) => Fd::Epoll(*i),
         };
         self.insert(cloned)
+    }
+
+    /// Whether `fd` is logd's write socket. `writev` has to know: a log
+    /// entry is spread across several iovecs, and decoding each fragment on
+    /// its own loses the header that says where the payload starts.
+    pub fn is_log_socket(&self, fd: u64) -> bool {
+        matches!(self.fds.get(&fd), Some(Fd::LogSocket))
+    }
+
+    /// `socket(AF_UNIX, ...)` — the descriptor is inert until `connect`.
+    pub fn socket(&mut self) -> i64 {
+        self.insert(Fd::Unconnected)
+    }
+
+    /// `connect(fd, sockaddr_un*)` — the only address that means anything to
+    /// us is logd's write socket, which becomes a host-side log printer.
+    pub fn connect(&mut self, fd: u64, path: &str) -> i64 {
+        match self.fds.get_mut(&fd) {
+            Some(slot) => {
+                if path == "/dev/socket/logdw" || path.ends_with("/logdw") {
+                    *slot = Fd::LogSocket;
+                    0
+                } else {
+                    // Accept the connection but stay inert: nothing else is
+                    // listening, and reporting success keeps optional probes
+                    // (property service, netd) from aborting at startup.
+                    ECONNREFUSED
+                }
+            }
+            None => EBADF,
+        }
     }
 
     /// `pipe2(flags)` — returns `[read_fd, write_fd]`.
@@ -507,6 +584,8 @@ impl GuestFs {
             Some(Fd::Event(c)) => (!c.is_empty(), false),
             Some(Fd::Epoll(_)) => (false, false),
             Some(Fd::Out) => (false, true),
+            Some(Fd::LogSocket) => (false, true),
+            Some(Fd::Unconnected) => (false, false),
             None => (false, false),
         }
     }
@@ -582,7 +661,12 @@ impl GuestFs {
                 Ok(rx.take(count))
             }
             Some(Fd::Dir { .. }) => Err(EISDIR),
-            Some(Fd::Out) | Some(Fd::PipeWrite(_)) | Some(Fd::Epoll(_)) | None => Err(EBADF),
+            Some(Fd::Out)
+            | Some(Fd::PipeWrite(_))
+            | Some(Fd::Epoll(_))
+            | Some(Fd::LogSocket)
+            | Some(Fd::Unconnected)
+            | None => Err(EBADF),
         }
     }
 
@@ -596,9 +680,13 @@ impl GuestFs {
             Fd::In { data, cursor } => (data.len() as u64, *cursor as u64),
             Fd::File { data, cursor, .. } => (data.len() as u64, *cursor as u64),
             Fd::Mounted { size, cursor, .. } => (*size, *cursor),
-            Fd::Out | Fd::PipeRead(_) | Fd::PipeWrite(_) | Fd::Socket { .. } | Fd::Event(_) => {
-                return ESPIPE
-            }
+            Fd::Out
+            | Fd::PipeRead(_)
+            | Fd::PipeWrite(_)
+            | Fd::Socket { .. }
+            | Fd::Event(_)
+            | Fd::LogSocket
+            | Fd::Unconnected => return ESPIPE,
             Fd::Dir { .. } | Fd::Epoll(_) => return EINVAL,
         };
         let base = match whence {
@@ -659,6 +747,11 @@ impl GuestFs {
                 tx.push(data);
                 data.len() as i64
             }
+            Some(Fd::LogSocket) => {
+                emit_android_log(data);
+                data.len() as i64
+            }
+            Some(Fd::Unconnected) => ENOTCONN,
             Some(Fd::Mounted { .. }) => EROFS,
             Some(Fd::Dir { .. }) => EBADF,
             Some(Fd::In { .. })
@@ -700,7 +793,7 @@ impl GuestFs {
     /// `fstat(fd)`.
     pub fn fstat(&self, fd: u64) -> Result<Stat, i64> {
         match self.fds.get(&fd) {
-            Some(Fd::Out) | Some(Fd::PipeWrite(_)) => Ok(Stat {
+            Some(Fd::Out) | Some(Fd::PipeWrite(_)) | Some(Fd::LogSocket) | Some(Fd::Unconnected) => Ok(Stat {
                 mode: 0o020666,
                 size: 0,
                 ino: fd,

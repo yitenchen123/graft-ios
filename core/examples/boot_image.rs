@@ -23,6 +23,12 @@ fn main() {
         .ok()
         .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
         .unwrap_or(0);
+    // Second optional filter on x2; used to catch only FATAL LogMessages
+    // (x2 carries the severity) out of thousands of INFO ones.
+    let break_x2: u64 = std::env::var("GRAFT_BREAK_X2")
+        .ok()
+        .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+        .unwrap_or(0);
     let break_pc: u64 = std::env::var("GRAFT_BREAK")
         .ok()
         .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
@@ -133,6 +139,20 @@ fn main() {
         }
     }
 
+    // Android's init dispatches on argv[1] ("second_stage", "selinux_setup",
+    // ...) and aborts when argc < 2. The probe names the mode through
+    // GRAFT_ARGV so a single binary can be started several ways.
+    {
+        let spec = std::env::var("GRAFT_ARGV").unwrap_or_default();
+        let argv: Vec<String> = if spec.trim().is_empty() {
+            let base = program.rsplit('/').next().unwrap_or("init").to_string();
+            vec![base]
+        } else {
+            spec.split_whitespace().map(str::to_string).collect()
+        };
+        let _ = graft_core::loader::INIT_ARGV.set(argv);
+    }
+
     let provider = graft_core::link::ErofsProvider(&fs);
     let mut linked = match graft_core::link::link(&elf, &provider) {
         Ok(l) => l,
@@ -155,6 +175,24 @@ fn main() {
         .fs
         .mount("/", Box::new(graft_core::vfs::ErofsSource::from_vec(data)), true);
     linked.vm.exe_path = program.clone();
+
+    // Synthetic files a real Android device gets from a mounted `/vendor`
+    // partition and from procfs. Without them init aborts early: the SELinux
+    // version file is a hard requirement before any service starts, and the
+    // kernel command line decides whether SELinux is permissive at all.
+    for (path, body) in [
+        ("/vendor/etc/selinux/plat_sepolicy_vers.txt", "33.0
+"),
+        ("/vendor/build.prop", "ro.vendor.build.version.sdk=33\n"),
+        ("/proc/cmdline", "androidboot.selinux=permissive androidboot.hardware=graft\n"),
+        ("/proc/bootconfig", ""),
+        ("/sys/fs/selinux/policyvers", "33\n"),
+        ("/sys/fs/selinux/enforce", "0\n"),
+        ("/sys/fs/selinux/mls", "1\n"),
+        ("/sys/fs/selinux/checkreqprot", "1\n"),
+    ] {
+        linked.vm.fs.add_file(path, body.as_bytes().to_vec());
+    }
     println!("vm.cpu.tls={:#x} vm.tls={:#x}", linked.vm.cpu.tls, linked.vm.tls);
 
     let mut last_pc = linked.vm.cpu.pc;
@@ -268,6 +306,7 @@ fn main() {
         if break_pc != 0
             && last_pc == break_pc
             && (break_x0 == 0 || linked.vm.cpu.x[0] == break_x0)
+            && (break_x2 == 0 || linked.vm.cpu.x[2] == break_x2)
         {
             break_hits += 1;
             if break_hits <= 40 {

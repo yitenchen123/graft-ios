@@ -521,7 +521,7 @@ impl Vm {
                     }
                 }
             }
-            Insn::LoadStoreReg { store, size, rn, rt, rm, option, scale } => {
+            Insn::LoadStoreReg { store, signed, dest64, size, rn, rt, rm, option, scale } => {
                 let width = 1u64 << size;
                 let base = if rn == 31 { self.cpu.sp } else { self.cpu.x[rn as usize] };
                 // The index register is XZR when encoded 31, never SP.
@@ -543,7 +543,12 @@ impl Vm {
                     let raw = self.mem.read(addr, width as usize)?;
                     let mut buf = [0u8; 8];
                     buf[..raw.len()].copy_from_slice(&raw);
-                    write_xzr(&mut self.cpu, rt as u8, u64::from_le_bytes(buf), size == 3);
+                    let mut val = u64::from_le_bytes(buf);
+                    if signed && size < 3 {
+                        let shift = 64 - (size + 1) * 8;
+                        val = (((val << shift) as i64) >> shift) as u64;
+                    }
+                    write_xzr(&mut self.cpu, rt as u8, val, dest64);
                 }
             }
             Insn::Bitfield { sf, opc, immr, imms, rn, rd } => {
@@ -583,7 +588,13 @@ impl Vm {
                 write_xzr(&mut self.cpu, rd as u8, val, true);
             }
             Insn::LogicalImm { sf, opc, n, immr, imms, rn, rd } => {
-                let a = read_reg(&self.cpu, rn as u8, sf);
+                // Logical (immediate) treats Rn==31 as XZR (constant zero),
+                // not SP. Conflating the two made `mov x9, #0xaaaa...`
+                // (encoded as `orr x9, xzr, #imm`) compute `SP | mask`, which
+                // produced a garbage magic number and eventually a 2^52-byte
+                // malloc in libc++. Add/sub immediate genuinely uses SP for
+                // Rn==31 and stays on read_reg — the two forms differ.
+                let a = read_xzr(&self.cpu, rn as u8, sf);
                 let mask = decode_bitmask_immediate(sf, n, imms, immr);
                 let val = match opc {
                     0 => a & mask,
@@ -601,7 +612,7 @@ impl Vm {
                     self.cpu.v = false;
                 }
             }
-            Insn::LoadStoreUnscaled { store, signed, size, pre, post, imm, rn, rt } => {
+            Insn::LoadStoreUnscaled { store, signed, dest64, size, pre, post, imm, rn, rt } => {
                 let scale = 1u64 << size;
                 let base = if rn == 31 { self.cpu.sp } else { self.cpu.x[rn as usize] };
                 let addr = if post { base } else { base.wrapping_add(imm as u64) };
@@ -617,7 +628,12 @@ impl Vm {
                         let shift = 64 - (size + 1) * 8;
                         val = (((val << shift) as i64) >> shift) as u64;
                     }
-                    write_xzr(&mut self.cpu, rt as u8, val, size == 3);
+                    // `ldrsw` writes a full 64-bit register even though it
+                    // loads four bytes: the destination width comes from the
+                    // opc field, not from `size`. Using `size == 3` here
+                    // truncated every `ldrsw` to 32 bits, which turned
+                    // va_list's negative offsets into +0x100000000.
+                    write_xzr(&mut self.cpu, rt as u8, val, dest64);
                 }
                 if pre || post {
                     let new_base = base.wrapping_add(imm as u64);
@@ -777,6 +793,19 @@ impl Vm {
                         STXR_FAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         write_xzr(&mut self.cpu, rs as u8, 1, true);
                     }
+                }
+            }
+            Insn::AcquireRelease { load, size, rt, rn } => {
+                let n = 1usize << size;
+                let addr = if rn == 31 { self.cpu.sp } else { self.cpu.x[rn as usize] };
+                if load {
+                    let b = self.mem.read(addr, n)?;
+                    let mut buf = [0u8; 8];
+                    buf[..n].copy_from_slice(&b);
+                    write_xzr(&mut self.cpu, rt as u8, u64::from_le_bytes(buf), size == 3);
+                } else {
+                    let v = read_xzr(&self.cpu, rt as u8, size == 3);
+                    self.mem.write(addr, &v.to_le_bytes()[..n])?;
                 }
             }
             Insn::AtomicRmw { op, size, rs, rt, rn } => {
@@ -1592,6 +1621,20 @@ impl Vm {
                 "sys {nr} ({a0:#x}, {a1:#x}, {a2:#x}, {a3:#x}, {a4:#x}) pc={:#x} lr={:#x}",
                 self.cpu.pc, self.cpu.x[30]
             );
+            // Writes carry the guest's own diagnostics; printing them inline
+            // is the only way to read a LOG() that never reaches logd.
+            if nr == SYS_WRITE && a2 > 0 && a2 < 4096 {
+                if let Ok(bytes) = self.mem.read(a1, a2 as usize) {
+                    eprintln!("  write({a0}) = {:?}", String::from_utf8_lossy(&bytes));
+                }
+            }
+            // Path-taking calls: the argument alone says nothing, the name
+            // says which file the guest expected to find.
+            if matches!(nr, SYS_OPENAT | SYS_NEWFSTATAT | SYS_FACCESSAT) {
+                if let Ok(path) = self.read_cstring(a1) {
+                    eprintln!("  path = {path:?}");
+                }
+            }
         }
         match nr {
             SYS_WRITE => {
@@ -1655,6 +1698,30 @@ impl Vm {
                     self.mem.write(a0 + 4, &(w as i32).to_le_bytes())?;
                     self.cpu.x[0] = 0;
                 }
+            }
+            SYS_SOCKET => {
+                // socket(domain, type, protocol): the descriptor only becomes
+                // useful at connect().
+                self.cpu.x[0] = self.fs.socket() as u64;
+            }
+            SYS_CONNECT => {
+                // connect(fd, sockaddr_un*, len). Only AF_UNIX paths matter;
+                // logd is the one that lets the guest's log reach us.
+                let path = if a1 != 0 {
+                    let family = self
+                        .mem
+                        .read(a1, 2)
+                        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                        .unwrap_or(0);
+                    if family == 1 {
+                        self.read_cstring(a1 + 2).unwrap_or_default()
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
+                self.cpu.x[0] = self.fs.connect(a0, &path) as u64;
             }
             SYS_SOCKETPAIR => {
                 // socketpair(domain, type, protocol, sv[2])
@@ -1977,6 +2044,10 @@ impl Vm {
         if count > IOV_MAX {
             return Ok(EINVAL);
         }
+        // logd receives one entry per writev; the header lives in the first
+        // iovec and the text in the rest, so gather before decoding.
+        let gather = self.fs.is_log_socket(fd);
+        let mut joined: Vec<u8> = Vec::new();
         let mut total: i64 = 0;
         if std::env::var_os("GRAFT_TRACE_SYS").is_some() {
             if let Ok(dump) = self.mem.read(iov, (count.min(4) * 16) as usize) {
@@ -2006,11 +2077,19 @@ impl Vm {
                     return Err(e.into());
                 }
             };
+            if gather {
+                joined.extend_from_slice(&data);
+                total += data.len() as i64;
+                continue;
+            }
             let written = self.fs.write(fd, &data, &mut self.output);
             if written < 0 {
                 return Ok(written);
             }
             total += written;
+        }
+        if gather && !joined.is_empty() {
+            self.fs.write(fd, &joined, &mut self.output);
         }
         Ok(total)
     }
@@ -2240,7 +2319,7 @@ pub enum Insn {
     /// LDP/STP, 32/64-bit, signed offset / pre-index / post-index.
     LoadStorePair { load: bool, sf: bool, signed: bool, pre: bool, post: bool, imm: i64, rt: u32, rt2: u32, rn: u32 },
     /// LDR/STR (register offset), zero-extend loads.
-    LoadStoreReg { store: bool, size: u32, rn: u32, rt: u32, rm: u32, option: u32, scale: bool },
+    LoadStoreReg { store: bool, signed: bool, dest64: bool, size: u32, rn: u32, rt: u32, rm: u32, option: u32, scale: bool },
     /// UBFM/SBFM/BFM — the encoding behind MOV/LSL/LSR/ASR/UBFX/SBFX.
     Bitfield { sf: bool, opc: u32, immr: u32, imms: u32, rn: u32, rd: u32 },
     /// MADD/MSUB.
@@ -2252,7 +2331,7 @@ pub enum Insn {
     /// AND/ORR/EOR/ANDS (immediate).
     LogicalImm { sf: bool, opc: u32, n: u32, immr: u32, imms: u32, rn: u32, rd: u32 },
     /// LDUR/STUR and pre/post-index single load/store (imm9).
-    LoadStoreUnscaled { store: bool, signed: bool, size: u32, pre: bool, post: bool, imm: i64, rn: u32, rt: u32 },
+    LoadStoreUnscaled { store: bool, signed: bool, dest64: bool, size: u32, pre: bool, post: bool, imm: i64, rn: u32, rt: u32 },
     /// CSEL/CSINC/CSINV/CSNEG.
     CondSelect { sf: bool, op: u32, op2: u32, cond: u32, rm: u32, rn: u32, rd: u32 },
     /// UDIV/SDIV.
@@ -2325,6 +2404,11 @@ pub enum Insn {
     /// Load/store exclusive (`ldxr`/`stxr` and acquire/release forms).
     /// A single guest thread means every store-exclusive succeeds.
     Exclusive { load: bool, size: u32, rs: u32, rt: u32, rn: u32 },
+    /// `ldar`/`stlr` (and the `ldlar`/`stllr` pair): acquire/release access
+    /// with no exclusive monitor. They share the exclusive encoding's shape but
+    /// set o2 (bit 23) and o0 (bit 15), which makes them *unconditional* --
+    /// decoding them as `stxr` silently drops every release store.
+    AcquireRelease { load: bool, size: u32, rt: u32, rn: u32 },
     /// LSE atomic read-modify-write (`ldadd`/`ldset`/`swp`/`cas`, size-flagged).
     AtomicRmw { op: u32, size: u32, rs: u32, rt: u32, rn: u32 },
     /// Data-processing (1 source): 0=CLZ 1=RBIT 2=REV 3=REV16 4=REV32.
@@ -2701,9 +2785,12 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
     if insn & 0x3f200c00 == 0x38200800 {
         let opc = (insn >> 22) & 0x3;
         if opc <= 1 {
+            let size = (insn >> 30) & 0x3;
             return Ok(Insn::LoadStoreReg {
                 store: opc == 0,
-                size: (insn >> 30) & 0x3,
+                signed: opc >= 2,
+                dest64: opc == 2 || size == 3,
+                size,
                 rn: (insn >> 5) & 0x1f,
                 rt: insn & 0x1f,
                 rm: (insn >> 16) & 0x1f,
@@ -2764,10 +2851,14 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
         let opc = (insn >> 22) & 0x3;
         if opc != 3 {
             let mode = (insn >> 10) & 0x3;
+            let size = (insn >> 30) & 0x3;
             return Ok(Insn::LoadStoreUnscaled {
                 store: opc == 0,
                 signed: opc >= 2,
-                size: (insn >> 30) & 0x3,
+                // opc=10 is the 64-bit destination form (`ldrsw`); opc=11 is
+                // the 32-bit one (`ldrsb`/`ldrsh` without a W/X choice).
+                dest64: opc == 2 || size == 3,
+                size,
                 pre: mode == 3,
                 post: mode == 1,
                 imm: sign_extend(((insn >> 12) & 0x1ff) as u64, 9),
@@ -2863,6 +2954,13 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
         let rn = (insn >> 5) & 0x1f;
         let rt = insn & 0x1f;
         if at_low == 0x0800_0000 {
+            // `ldar`/`stlr` carry o2 (bit 23) and o0 (bit 15); every
+            // exclusive form (ldxr/stxr and their a/l variants) leaves at
+            // least one of them clear. They have no status register, so
+            // treating them as stxr turns each release store into a no-op.
+            if (insn >> 23) & 1 == 1 && (insn >> 15) & 1 == 1 {
+                return Ok(Insn::AcquireRelease { load, size, rt, rn });
+            }
             return Ok(Insn::Exclusive { load, size, rs, rt, rn });
         }
         return Ok(Insn::AtomicRmw {
@@ -4296,6 +4394,23 @@ mod tests {
             decode_bitmask_immediate(true, 0, 57, 2),
             0xCCCC_CCCC_CCCC_CCCC
         );
+        // The 0xAAAA...AAAA pattern (N=0, imms=60, immr=1).
+        assert_eq!(
+            decode_bitmask_immediate(true, 0, 60, 1),
+            0xAAAA_AAAA_AAAA_AAAA
+        );
+    }
+
+    #[test]
+    fn logical_immediate_rn31_is_xzr_not_sp() {
+        // Real bionic/libbase encoding of `mov x9, #0xaaaaaaaaaaaaaaaa`
+        // (objdump alias of `orr x9, xzr, #0xaaaa...`), Rn==31.
+        let mut vm = Vm::new();
+        vm.cpu.sp = 0x0000_7fff_ffff_efef;
+        vm.exec_one(decode(0xb201f3e9).unwrap(), 0).unwrap();
+        // Must be the pure mask. The old bug read Rn==31 as SP, giving
+        // SP|mask = 0xaaaaffffffefefea, which became a 2^52-byte malloc.
+        assert_eq!(vm.cpu.x[9], 0xAAAA_AAAA_AAAA_AAAA);
     }
 
     #[test]

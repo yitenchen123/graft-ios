@@ -149,6 +149,7 @@ pub fn native_kind_in(word: u32, mode: AddressMode) -> NativeKind {
         // of silently copying a `brk` into host code.
         Ok(Insn::Svc(_)) | Ok(Insn::Trap { .. }) => NativeKind::Boundary,
         Ok(Insn::LoadStore { .. })
+        | Ok(Insn::AcquireRelease { .. })
         | Ok(Insn::LoadStorePair { .. })
         | Ok(Insn::LoadStoreReg { .. })
         | Ok(Insn::LoadStoreUnscaled { .. })

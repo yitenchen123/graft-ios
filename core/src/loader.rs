@@ -148,6 +148,11 @@ pub fn boot_from_erofs(image: std::sync::Arc<[u8]>, path: &str) -> Result<Vm, In
     Ok(vm)
 }
 
+/// Guest `argv` for the initial stack. Android's `init` refuses to run
+/// without one ("Second-stage init requires an argument to main()"), so the
+/// probe has to be able to name the mode: `INIT_ARGV` is the hook.
+pub static INIT_ARGV: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
 /// Build the initial AArch64 Linux process stack.
 ///
 /// Layout at `sp`:
@@ -170,14 +175,26 @@ pub(crate) fn setup_initial_stack(vm: &mut Vm, entry: u64) -> Result<(), InterpE
     // routines align down and load 16-byte chunks; a string butted against
     // the last byte of the stack page makes those loads run into the guard.
     let mut sp = STACK_TOP - 0x100;
-    let name = b"graft\0";
-    sp -= name.len() as u64;
-    vm.mem.write(sp, name)?;
-    let argv0 = sp;
+
+    // Push each argument string, then remember where it landed. Blobs are
+    // written in reverse so argv[0] ends up at the lowest address, which keeps
+    // the printed layout readable.
+    let args: Vec<String> = INIT_ARGV
+        .get()
+        .cloned()
+        .unwrap_or_else(|| vec![String::from("graft")]);
+    let mut arg_ptrs: Vec<u64> = vec![0; args.len()];
+    for (i, arg) in args.iter().enumerate().rev() {
+        let mut bytes = arg.clone().into_bytes();
+        bytes.push(0);
+        sp -= bytes.len() as u64;
+        vm.mem.write(sp, &bytes)?;
+        arg_ptrs[i] = sp;
+    }
 
     let mut words: Vec<u64> = Vec::new();
-    words.push(1); // argc
-    words.push(argv0); // argv[0]
+    words.push(args.len() as u64); // argc
+    words.extend_from_slice(&arg_ptrs); // argv[0..argc]
     words.push(0); // argv terminator
     words.push(0); // envp terminator
     words.extend_from_slice(&[AT_PAGESZ, GUEST_PAGE]);

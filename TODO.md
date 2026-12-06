@@ -3,43 +3,54 @@
 按「挡住启动」→「挡住安卓应用」→「工程化」排序。每一条都写清楚**为什么**挡、**怎么验证**，
 避免下次接着猜。
 
-## 本轮结论：scudo 那一关过了，卡点移到 libc++ 的同步原语
+## 本轮结论：Logical (immediate) 的 Rn=31 当成 SP，制造出 2^52 字节的 malloc
 
-`/system/bin/init` 从 **20,120 步** 推进到 **20,000,000 步**（约 1000 倍），
-两个真 bug 修完就不再撞 `libc.so+0x64360`：
+`bad_alloc` 卡点定位和修复完成。init 从 **81,352 步**（`std::bad_alloc` 退出）
+推进到 **200,000 步无退出**，中途持续做真实工作：读 SELinux 策略、
+`write` 到 `/proc/1/oom_score_adj`、创建 `/dev/.booting`、周期性 mmap。
 
-| 指令 | 症状 | 影响 |
-|---|---|---|
-| `shrn` | lane 数按**目标**位宽算，`shrn v6.2s, v6.2d` 只处理 1 个 lane | scudo 的向量化紧凑指针循环每两个元素写一个 0，`ToArray` 全是垃圾 |
-| `swp` | 存入的是 `Rt`（输出寄存器）而不是 `Rs`（输入寄存器） | 原子交换写成 0，`call_once` / 引用计数全部失效 |
+### 根因（一条指令、一个寄存器）
 
-`swp` 还有第二处错误：分支里写了一次，通用写回又用旧值覆盖一次，等于什么都没做。
-
-### 现在的卡点
+libc++ 的 vector 去分配一个容量计算错误的数组，`malloc(0x2ffffff6d00030)` 失败。
+用 `GRAFT_TRACE_OUT` 全量 trace + capstone 反汇编定位到 libbase.so+0x19638：
 
 ```
-futex(uaddr=0x10403688, op=0x89 /*WAIT_BITSET|PRIVATE*/, val=0, timeout=?)
+0x100195c4  b201f3e9  mov x9, #0xaaaaaaaaaaaaaaaa   ; orr x9, xzr, #imm  (Rn=31)
+0x10019638  d37df100  lsl x0, x8, #3                 ; x0 = 坏值 << 3 = 巨大 size
 ```
 
-- `0x10403688` 在 **libc++ 的 BSS**（`libc++.so` 加载于 `0x102e0000..0x1040a6c8`），
-  内容是 `{u32: 0, u32: 1}`；`+4` 那个字被 `__aarch64_ldadd4_relax` 反复 +1/-1（引用计数）。
-- 该地址**从未被写过**（`GRAFT_WATCH` 只看到 `+4` 的 `ldadd`），所以它一直是 0。
-- 调用者是 `pthread_cond_*wait`（`op` 带 `WAIT_BITSET`），等待一个永远不会到来的 signal。
-- 20M 步里 98,354 次 futex，全部是这一个地址。
+`b201f3e9` 是 **Logical (immediate)**（objdump 别名 `mov x9, #imm`），
+`Rn=31`。ARM 规范里这条指令的 31 表示 **XZR（常量 0）**，但解释器用了
+`read_reg()`（把 31 当 **SP**）。于是算出 `SP | mask =
+0x7fffffeff130 | 0xaaaa... = 0xaaaaffffffefefea`，这个坏"魔法数"进了
+`asr`/`mul` 除法链，最终 `lsl #3` 变成 `0x2ffffff6d00030`。
 
-判断：init 在用 libc++ 的 `std::condition_variable` 等一个由**另一个线程/进程**完成的事件。
-当前模拟器只有单线程，`clone` 一次都没被调用过，所以这个 signal 不可能发生。
+**修复**：`Insn::LogicalImm` 执行时改用 `read_xzr()`。注意
+**Add/Sub (immediate) 的 Rn=31 确实是 SP**，必须留在 `read_reg()`——两类指令语义不同。
 
-下一步（按顺序）：
+判据已验证：
+- 回归测试 `logical_immediate_rn31_is_xzr_not_sp`（置 SP 非零，断言 x9 == 纯 mask）通过。
+- `tools/isa/insn_diff.py` 对 `b201f3e9` 差分 0 分歧；1440 条合法/非法混合编码中
+  360 条是 Unicorn 自身拒绝的非法编码，其余全部一致。
+- 全量 `cargo test --release`：163+10 全绿。
 
-1. 确认 `0x10403688` 对应 libc++ 的哪个对象。用 `.rela.dyn` 里指向 `0x123688`
-   的 `R_AARCH64_RELATIVE` 反查宿主符号（`readelf -r libc++.so | grep 123688`）。
-2. 若是 `std::__1::__assoc_sub_state`（`std::future` 内部），找出 init 里哪一处
-   创建了 future；这通常意味着它想 `std::async` 一个任务。
-3. 若是 locale 的 mutex（`x7` 寄存器里出现过 `"C.UTF-8"`），检查
-   `pthread_mutex_lock` 的 owner 字段是否真的被 `cas` 写进去了。
-4. 判据：init 越过 20M 步、出现 `openat`（读 `/system/etc/init/hw/init.rc`）或
-   `write`（输出日志）。
+### 现在的卡点（非阻塞）
+
+`0x10018cf4..0x10018d2c`（libbase.so）是高频热循环——`std::string` 拼接 +
+TLS（`mrs tpidr_el0`），每次 scudo mmap 后被调用记录日志。**程序仍在推进**
+（mmap 地址持续增长、SELinux/property 文件陆续被读），不是死循环。
+下一步应继续加大 step 预算，观察是否出现 `openat /system/etc/init/hw/init.rc`
+或 property service 初始化；真正的下一堵墙大概率是 P2 的单线程 futex。
+
+### 历史卡点（已修复，留档）
+
+- `shrn` lane 数按目标位宽算 → scudo 紧凑指针数组写 0，init 卡在 20,120 步。
+- `swp` 存入 Rt 而非 Rs、且通用写回覆盖 → `call_once`/引用计数失效，20,000,000 步墙。
+- `LDAR/STLR` 被误解码成 exclusive → release store 丢失，libc++ facet id 未发布。
+- TLSDESC resolver 返回地址而非 offset → `__cxa_throw` 解引用异常。
+- init 默认 argv 触发 `"Second-stage init requires an argument"` → 加 `GRAFT_ARGV`。
+- SELinux vendor version 缺失导致 reboot → 注入合成 vendor/proc 文件。
+- logd 不可见 → 实现 `socket`/`connect`/`writev` 解码 `logger_entry`。
 
 ## P1 — 会「静默错」的 SIMD 缺口（差分器测出来的）
 
