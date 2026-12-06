@@ -196,7 +196,16 @@ pub fn link_with_resolver(
     }
     if tls_total > 0 {
         tls_total = align_up(tls_total, 16);
-        let span = align_up(tls_total + 0x1000, GUEST_PAGE);
+        // Layout in the TLS page:
+        //   [TLS_BASE .. TLS_BASE+tls_total)      module .tdata blocks
+        //   [tp-8]                                dtv pointer (bionic reads
+        //                                         TP[-8] in its TLS slot
+        //                                         allocator; a null here made
+        //                                         it write to address 0)
+        //   [tp]                                  TCB (self + thread-id slot)
+        //   [dtv_base .. +4096)                   minimal 256-slot dtv array
+        let dtv_base = TLS_BASE + tls_total + 0x100;
+        let span = align_up(tls_total + 0x2000, GUEST_PAGE);
         vm.mem.map_zeroed(TLS_BASE, span, Prot::RW)?;
         // Copy each module's .tdata initialiser into its slot.
         for (lib, slot) in libs.iter().zip(lib_tls.iter()) {
@@ -219,9 +228,15 @@ pub fn link_with_resolver(
         // (thread-id slot -> pthread_internal_t -> errno field); pointing the
         // slot back at the TCB keeps every such access inside the mapped,
         // writable block instead of dereferencing null.
-        let tp = TLS_BASE + tls_total;
+        let tp = TLS_BASE + tls_total + 16;
         vm.mem.write(tp, &tp.to_le_bytes())?;        // [TP+0] self
         vm.mem.write(tp + 8, &tp.to_le_bytes())?;    // [TP+8] thread id slot
+        // [TP-8] = dtv pointer. bionic's __tls_get_addr / TLS slot allocator
+        // loads TP[-8] as the dtv base and stores dtv[slot] = {ptr, gen}.
+        // Provide a 256-entry dtv (16 bytes each) with generation 1 so the
+        // stores land in mapped, writable memory instead of address 0.
+        vm.mem.write(tp - 8, &dtv_base.to_le_bytes())?;
+        vm.mem.write(dtv_base, &1u64.to_le_bytes())?; // dtv[0].counter
         vm.cpu.tls = tp;
         vm.tls = tp;
     }

@@ -66,6 +66,25 @@ pub const SYS_UNAME: u64 = 160;
 pub const SYS_PRCTL: u64 = 167;
 pub const SYS_GETTIMEOFDAY: u64 = 169;
 pub const SYS_MADVISE: u64 = 233;
+pub const SYS_CAPGET: u64 = 90;
+pub const SYS_CAPSET: u64 = 91;
+pub const SYS_FTRUNCATE: u64 = 46;
+pub const SYS_UNLINKAT: u64 = 35;
+pub const SYS_MOUNT: u64 = 40;
+pub const SYS_UMOUNT2: u64 = 39;
+pub const SYS_SIGNALFD4: u64 = 74;
+// Extended attributes — bionic sets security.context on property-area files.
+pub const SYS_SETXATTR: u64 = 5;
+pub const SYS_LSETXATTR: u64 = 6;
+pub const SYS_FSETXATTR: u64 = 7;
+pub const SYS_GETXATTR: u64 = 8;
+pub const SYS_LGETXATTR: u64 = 9;
+pub const SYS_FGETXATTR: u64 = 10;
+pub const SYS_LISTXATTR: u64 = 11;
+pub const SYS_LLISTXATTR: u64 = 12;
+pub const SYS_FLISTXATTR: u64 = 13;
+pub const SYS_REMOVEXATTR: u64 = 14;
+pub const SYS_FREMOVEXATTR: u64 = 16;
 
 // Linux errno magnitudes (returned negated to the guest).
 pub const ENOENT: i64 = -2;
@@ -82,6 +101,8 @@ pub const EROFS: i64 = -30;
 pub const ENOSYS: i64 = -38;
 pub const ENOTCONN: i64 = -107;
 pub const ECONNREFUSED: i64 = -111;
+pub const ENODATA: i64 = -61;
+pub const ENOTSUP: i64 = -95;
 
 /// `AT_FDCWD` — the pseudo dirfd meaning "resolve against the cwd".
 pub const AT_FDCWD: i64 = -100;
@@ -230,6 +251,8 @@ pub struct GuestFs {
     fds: BTreeMap<u64, Fd>,
     next_fd: u64,
     files: BTreeMap<String, Vec<u8>>,
+    /// Synthetic directories (e.g. /proc/self/task) with a fixed child list.
+    dirs: BTreeMap<String, Vec<(String, u8)>>,
     mounts: MountTable,
     epolls: Vec<Epoll>,
 }
@@ -240,6 +263,7 @@ impl Default for GuestFs {
             fds: BTreeMap::new(),
             next_fd: 3,
             files: BTreeMap::new(),
+            dirs: BTreeMap::new(),
             mounts: MountTable::new(),
             epolls: Vec::new(),
         };
@@ -305,6 +329,29 @@ impl GuestFs {
         self.files.insert(vfs::normalize(&path.into()), data);
     }
 
+    /// Register a synthetic directory with a fixed set of children.
+    /// `kind` is a DT_* value (DT_DIR=4, DT_REG=8).
+    pub fn add_dir(&mut self, path: impl Into<String>, children: Vec<(String, u8)>) {
+        self.dirs.insert(vfs::normalize(&path.into()), children);
+    }
+
+    /// `unlinkat(dirfd, path, flags)` — init unlinks stale socket files before
+    /// binding /dev/socket/*. Report success even when absent: unlinking a
+    /// non-existent socket is a normal, expected case at boot.
+    pub fn unlink_at(&mut self, dirfd: i64, path: &str, flags: u64) -> i64 {
+        const AT_REMOVEDIR: u64 = 0x200;
+        let Some(full) = self.resolve(dirfd, path) else {
+            return EBADF;
+        };
+        if flags & AT_REMOVEDIR != 0 {
+            self.dirs.remove(&full);
+        } else {
+            self.files.remove(&full);
+            self.dirs.remove(&full);
+        }
+        0
+    }
+
     /// Mount a source (usually the EROFS image) at a guest prefix.
     pub fn mount(&mut self, prefix: &str, source: Box<dyn FileSource>, readonly: bool) {
         self.mounts.mount(prefix, source, readonly);
@@ -318,7 +365,9 @@ impl GuestFs {
     /// Whether a path exists in the guest filesystem (for faccessat/stat).
     pub fn contains(&self, path: &str) -> bool {
         let path = vfs::normalize(path);
-        self.files.contains_key(&path) || self.mounts.stat(&path).is_some()
+        self.files.contains_key(&path)
+            || self.dirs.contains_key(&path)
+            || self.mounts.stat(&path).is_some()
     }
 
     /// Size of a guest file, if present.
@@ -367,6 +416,16 @@ impl GuestFs {
             }
             Some(_) => return EINVAL,
             None => {}
+        }
+
+        // Synthetic directories (procfs stand-ins such as /proc/self/task).
+        if let Some(children) = self.dirs.get(&full) {
+            if flags & O_ACCMODE != O_RDONLY {
+                return EISDIR;
+            }
+            let mut entries = vec![(".".into(), DT_DIR), ("..".into(), DT_DIR)];
+            entries.extend(children.iter().cloned());
+            return self.insert(Fd::Dir { path: full, entries, cursor: 0 });
         }
 
         // In-memory layer: the only writable one.
@@ -496,6 +555,14 @@ impl GuestFs {
         let ch = Channel::new();
         ch.push(&1u64.to_le_bytes());
         self.insert(Fd::Event(ch))
+    }
+
+    /// `signalfd4(fd, mask, flags, siginfo)` — init creates a signalfd and adds
+    /// it to its epoll set at startup. We hand back a valid descriptor backed
+    /// by an empty channel: it registers cleanly with epoll, and (since no
+    /// real signals are delivered) simply never becomes readable.
+    pub fn signalfd4(&mut self) -> i64 {
+        self.insert(Fd::Event(Channel::new()))
     }
 
     /// `epoll_create1(flags)`.
@@ -848,9 +915,50 @@ impl GuestFs {
         }
     }
 
+    /// `ftruncate(fd, length)` — bionic uses this to size freshly created
+    /// property-area files under /dev/__properties__. Grow with zeros and
+    /// shrink by dropping bytes. Returns EBADF for non-regular descriptors.
+    pub fn ftruncate(&mut self, fd: u64, length: u64) -> i64 {
+        let len = match usize::try_from(length) {
+            Ok(v) => v,
+            Err(_) => return EINVAL,
+        };
+        match self.fds.get_mut(&fd) {
+            Some(Fd::File { data, path, .. }) => {
+                data.resize(len, 0);
+                // Persist the new size into the in-memory file table so a
+                // later open/stat observes it.
+                self.files.insert(path.clone(), data.clone());
+                0
+            }
+            Some(Fd::In { .. })
+            | Some(Fd::Mounted { .. })
+            | Some(Fd::Out)
+            | Some(Fd::Dir { .. })
+            | Some(Fd::PipeRead(_))
+            | Some(Fd::PipeWrite(_))
+            | Some(Fd::Socket { .. })
+            | Some(Fd::LogSocket)
+            | Some(Fd::Unconnected)
+            | Some(Fd::Event(_))
+            | Some(Fd::Epoll(_))
+            | None => EBADF,
+        }
+    }
+
     /// `stat`/`newfstatat` by path.
     pub fn stat_path(&self, path: &str) -> Result<Stat, i64> {
         let path = vfs::normalize(path);
+        if let Some(children) = self.dirs.get(&path) {
+            return Ok(Stat {
+                mode: 0o040755,
+                size: 4096,
+                ino: fnv1a(path.as_bytes()),
+                nlink: 2 + children.len() as u32,
+                blksize: 4096,
+                blocks: 8,
+            });
+        }
         if let Some(data) = self.files.get(&path) {
             return Ok(Stat {
                 mode: 0o100644,

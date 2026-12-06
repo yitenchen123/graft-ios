@@ -3,7 +3,37 @@
 按「挡住启动」→「挡住安卓应用」→「工程化」排序。每一条都写清楚**为什么**挡、**怎么验证**，
 避免下次接着猜。
 
-## 本轮结论：Logical (immediate) 的 Rn=31 当成 SP，制造出 2^52 字节的 malloc
+## 本轮结论：init 从 20 万步推进到 1 亿步无退出（property service 全线打通）
+
+上一轮修完 LogicalImm 的 Rn=31=XZR 后，init 能跑到 ~20 万步但仍会在 ~1290 万步
+`reboot()`。本轮用一个决定性的手段定位：在 `0x87e10`（init 的 abort 决策点）设
+`GRAFT_BREAK_X0=1` + `GRAFT_PEEK` dump FATAL 字符串参数（x19），逐个读出 init 自己的
+FATAL 消息，而不是继续猜。每修一个就推进一大截：
+
+| FATAL / 停止点 | 根因 | 修复 | 推进到 |
+|---|---|---|---|
+| `Failed to load serialized property info` | `/dev/__properties__/property_info` 缺失 | 合成最小合法 `PropertyInfoArea`（AOSP 格式） | — |
+| mmap 该文件 `ENODEV` | mmap 只支持匿名映射 | 实现 file-backed mmap（读 fd 字节填入映射） | — |
+| `clone` ENOSYS | fork（无 CLONE_VM）不支持 | fork 建模为第二执行上下文，处理 SETTID/CLEARTID | — |
+| `Failed to initialize property area` | fsetxattr 标签失败 → ContextNode::Init 返回 false | 实现 xattr 系列（set 成功、get=ENODATA） | 13.3M |
+| `mount("/apex") failed` | mount syscall ENOSYS | mount/umount2 no-op（VFS 已是统一树） | 16.7M |
+| `ThreadCount() == 1` 失败 | `/proc/self/task` 打不开 | 合成该目录（1 个 tid） | — |
+| `BadAlignment` at epoll_ctl | `read_u64(a3+4)` 读未对齐的 packed epoll_event | 按字节读 12 字节结构 | — |
+| `epoll_ctl add fd: EBADF` | signalfd4 未实现 → fd=-1 | 实现 signalfd4（空 channel fd） | — |
+| `Failed to unlink old socket` | unlinkat ENOSYS | 实现 unlinkat | — |
+| `PermissionDenied(0)` in TLS slot alloc | `TP[-8]` 的 dtv 指针为 0 | 在 link.rs 建立最小 256 槽 dtv | **1 亿步无退出** |
+
+验证：`cargo test --release` 165+ 全绿；`GRAFT_ARGV="init second_stage"` 实跑
+**100,000,000 步 step budget 耗尽，`no exit` / 无 reboot / 无 STOP**（之前是 1290 万步
+reboot）。init 现在进入 libpcre2 的代码区持续运行。
+
+### 剩余卡点（非崩溃）
+
+`0x10813efc`（libpcre2.so 内）在 1 亿步范围末尾是高频区，PC 在 `0x10813ee8..efc`
+之间——可能是 init.rc 的正则匹配循环，或某个服务在等事件。程序**没有退出**，
+下一步加大预算 / 用 `GRAFT_PEEK` 看该循环的状态判断是真死循环还是慢。
+
+## 本轮结论（历史）：Logical (immediate) 的 Rn=31 当成 SP，制造出 2^52 字节的 malloc
 
 `bad_alloc` 卡点定位和修复完成。init 从 **81,352 步**（`std::bad_alloc` 退出）
 推进到 **200,000 步无退出**，中途持续做真实工作：读 SELinux 策略、

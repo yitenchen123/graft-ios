@@ -193,6 +193,27 @@ fn main() {
     ] {
         linked.vm.fs.add_file(path, body.as_bytes().to_vec());
     }
+    // Android's property service (and libc's __system_properties_init) reads
+    // /dev/__properties__/property_info at startup. Without it init logs
+    // "Failed to load serialized property info file" and calls reboot().
+    // Provide a minimal but fully valid serialized PropertyInfoArea: one
+    // context, one type, and a catch-all zero-length prefix that maps every
+    // property name to context 0. The format is defined by AOSP
+    // property_info_parser.h; offsets are file-absolute.
+    linked.vm.fs.add_file("/dev/__properties__/property_info", build_property_info());
+    // bionic's ContextsSerialized also mmaps the serial area and one prop_area
+    // per context. An empty/zero-length file there makes
+    // __system_property_area_init() fail with "Failed to initialize property
+    // area", which init turns into a reboot. These are 128 KiB prop_area
+    // images with the Android 13+ trie layout and magic/version in the header.
+    linked.vm.fs.add_file("/dev/__properties__/properties_serial", build_prop_area());
+    linked.vm.fs.add_file(
+        "/dev/__properties__/u:object_r:default_prop:s0",
+        build_prop_area(),
+    );
+    // init's main loop asserts ThreadCount() == 1 early on; it counts entries
+    // in /proc/self/task. Provide a single-thread task dir so the count is 1.
+    linked.vm.fs.add_dir("/proc/self/task", vec![("1".into(), 4 /* DT_DIR */)]);
     println!("vm.cpu.tls={:#x} vm.tls={:#x}", linked.vm.cpu.tls, linked.vm.tls);
 
     let mut last_pc = linked.vm.cpu.pc;
@@ -479,4 +500,112 @@ fn dump_snapshot(vm: &graft_core::interp::Vm, path: &str) {
         f.write_all(&data).unwrap();
     }
     f.flush().unwrap();
+}
+
+/// Build a minimal valid serialized `PropertyInfoArea` (the file bionic and
+/// init read from `/dev/__properties__/property_info`).
+///
+/// Layout (all offsets are file-absolute uint32, per AOSP
+/// `property_info_parser.h`):
+///   0x00 PropertyInfoAreaHeader:
+///          current_version=1, minimum_supported_version=1,
+///          size, contexts_offset, types_offset, root_offset
+///   contexts: [num_contexts=1, string_offset] + NUL-terminated string
+///   types:    [num_types=1, string_offset]    + NUL-terminated string
+///   root TrieNodeInternal + its PropertyEntry, plus one zero-length prefix
+///     entry whose context_index=0 makes every property resolve to context 0.
+fn build_property_info() -> Vec<u8> {
+    let mut img = vec![0u8; 24]; // header placeholder: 6 uint32
+
+    fn align4(img: &mut Vec<u8>) {
+        while img.len() % 4 != 0 {
+            img.push(0);
+        }
+    }
+    fn put_u32(img: &mut Vec<u8>, v: u32) -> usize {
+        align4(img);
+        let off = img.len();
+        img.extend_from_slice(&v.to_le_bytes());
+        off
+    }
+    fn put_str(img: &mut Vec<u8>, s: &str) -> usize {
+        align4(img);
+        let off = img.len();
+        img.extend_from_slice(s.as_bytes());
+        img.push(0);
+        off
+    }
+    fn patch(img: &mut [u8], off: usize, v: u32) {
+        img[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    // Contexts array: one context, its name is the SELinux default prop label.
+    let contexts_off = put_u32(&mut img, 1);
+    let context_slot = put_u32(&mut img, 0); // patched to the string offset
+    // Types array: one type ("default").
+    let types_off = put_u32(&mut img, 1);
+    let type_slot = put_u32(&mut img, 0);
+    let context_str = put_str(&mut img, "u:object_r:default_prop:s0");
+    let type_str = put_str(&mut img, "default");
+    patch(&mut img, context_slot, context_str as u32);
+    patch(&mut img, type_slot, type_str as u32);
+
+    // Root node's PropertyEntry (name_offset / namelen / context_index /
+    // type_index). The root itself carries no context or type.
+    let root_entry = put_u32(&mut img, 0); // name_offset, patched below
+    put_u32(&mut img, 0);                  // namelen
+    put_u32(&mut img, u32::MAX);           // context_index = ~0
+    put_u32(&mut img, u32::MAX);           // type_index = ~0
+    let empty_str = put_str(&mut img, "");
+    patch(&mut img, root_entry, empty_str as u32);
+
+    // TrieNodeInternal for the root.
+    let root_off = put_u32(&mut img, root_entry as u32); // property_entry
+    put_u32(&mut img, 0);                                 // num_child_nodes
+    put_u32(&mut img, 0);                                 // child_nodes
+    put_u32(&mut img, 1);                                 // num_prefixes
+    let prefix_array_slot = put_u32(&mut img, 0);          // patched below
+    put_u32(&mut img, 0);                                 // num_exact_matches
+    put_u32(&mut img, 0);                                 // exact_match_entries
+
+    // The single prefix entry: namelen 0 means CheckPrefixMatch accepts it
+    // for any remaining property name, resolving every name to context 0.
+    let prefix_entry = put_u32(&mut img, empty_str as u32); // name_offset
+    put_u32(&mut img, 0);                                   // namelen = 0
+    put_u32(&mut img, 0);                                   // context_index
+    put_u32(&mut img, 0);                                   // type_index
+    let prefix_array = put_u32(&mut img, prefix_entry as u32);
+    patch(&mut img, prefix_array_slot, prefix_array as u32);
+
+    // Fill the header last: size must equal the file length (AOSP checks this).
+    let size = img.len() as u32;
+    patch(&mut img, 0, 1);               // current_version
+    patch(&mut img, 4, 1);               // minimum_supported_version
+    patch(&mut img, 8, size);            // size
+    patch(&mut img, 12, contexts_off as u32);
+    patch(&mut img, 16, types_off as u32);
+    patch(&mut img, 20, root_off as u32);
+    img
+}
+
+/// Build an empty Android 13/14 `prop_area` image (128 KiB, trie layout).
+///
+/// Layout (bionic system_properties/prop_area.cpp):
+///   0x00 bytes_used, 0x04 serial, 0x08 magic=0x504f5250,
+///   0x0c version=0xfc6ed0ab, 0x10..0x80 reserved,
+///   0x80 data_[] = root prop_trie_node (all zero) + dirty backup.
+/// The first allocation offset is sizeof(prop_trie_node)=20 rounded up plus
+/// the 92-byte dirty backup, i.e. 112. An empty area is valid: lookups just
+/// miss every name, which is fine for getting init past property setup.
+fn build_prop_area() -> Vec<u8> {
+    const AREA_SIZE: usize = 128 * 1024;
+    const HEADER_SIZE: usize = 128;
+    let mut img = vec![0u8; AREA_SIZE];
+    img[0..4].copy_from_slice(&112u32.to_le_bytes()); // bytes_used
+    img[4..8].copy_from_slice(&0u32.to_le_bytes()); // serial
+    img[8..12].copy_from_slice(&0x504f_5250u32.to_le_bytes()); // magic "PROP"
+    img[12..16].copy_from_slice(&0xfc6e_d0abu32.to_le_bytes()); // version
+    // data_[0] at 0x80 is the root trie node; leaving it zero means no props.
+    debug_assert_eq!(HEADER_SIZE, 0x80);
+    img
 }

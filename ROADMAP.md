@@ -588,3 +588,54 @@ if op != 0b1001 { self.mem.write(addr, &new.to_le_bytes()[..n])?; }  // ✗ 又�
 （`mrs tpidr_el0`），每次 scudo mmap 后记录日志。mmap 地址仍在增长、文件陆续被读，
 **不是死循环**。下一步加大 step 预算，看是否出现 `openat /system/etc/init/hw/init.rc`
 或 property service 初始化；真正的下一堵墙大概率仍是 P2 的单线程 futex。
+
+---
+
+## 第十三节：property service 全线打通 —— init 跑满 1 亿步无退出
+
+第十二节收尾时 init 在 ~1290 万步 `reboot()`。本节把它推到 **1 亿步 step budget
+耗尽、`no exit`**，中间连过十道关。
+
+### 方法论：不再猜，直接读 FATAL 字符串
+
+init 的 `LOG(FATAL)` 经 logdw socket 输出，但早期 header 解析拿不到。突破口是：
+在 abort 决策点 `0x87e10` 用 `GRAFT_BREAK_X0=1` 过滤到唯一一次命中，
+`GRAFT_PEEK=0x87e10:r19:0:96` dump x19 指向的 FATAL 文本参数。每次重跑读出真实
+FATAL，逐个击破，而不是从 syscall trace 反向推测。
+
+### 本节修复清单（每项是静默功能缺口，不是性能问题）
+
+- **合成 property area 三件套**：`property_info`（最小合法 `PropertyInfoArea`：
+  1 context / 1 type / 零长度 catch-all prefix）、`properties_serial`、
+  `u:object_r:default_prop:s0`（128 KiB prop_area，magic `0x504f5250`，
+  version `0xfc6ed0ab`）。格式来自 AOSP `property_info_parser.h` 与
+  `prop_area.cpp`，自己用 Rust 构造，未抄任何实现代码。
+- **file-backed mmap**：bionic `LoadPath` 用 `MAP_SHARED` mmap property_info，
+  之前只支持匿名映射返回 ENODEV。现在按 fd 读字节填入 RW 映射再封回 prot。
+- **fork 建模**：init 用 `clone(SIGCHLD|CLONE_CHILD_SETTID|CLONE_CHILD_CLEARTID)`
+  fork property service（无 CLONE_VM）。现在是第二执行上下文，处理 SETTID/CLEARTID。
+- **xattr 系列**：fsetxattr 给 property 文件打 SELinux 标签，ENOSYS 会让
+  `ContextNode::Init` 返回 false。set 成功 / get=ENODATA / list=0。
+- **mount/umount2 no-op**：init 挂 tmpfs 到 /apex 等。VFS 已是统一内存树。
+- **/proc/self/task 目录**：init 的 `CHECK(ThreadCount()==1)` 靠数这个目录。
+- **epoll_ctl 未对齐读**：packed `epoll_event` 的 u64 data 在 +4，`read_u64` 报
+  BadAlignment；改为按字节读 12 字节。
+- **signalfd4**：init 把它加入 epoll，未实现返回 -1 → epoll_ctl ADD -1 失败。
+- **unlinkat**：init 启动 property service 前 unlink 旧 socket。
+- **TLS dtv**：bionic 的 TLS slot 分配读 `TP[-8]` 当 dtv 指针；link.rs 之前没设，
+  值为 0 → `stp` 写地址 0。`PermissionDenied(0)` 的根因。现在建立最小 256 槽 dtv。
+
+### 验证
+
+- `cargo test --release`：165 + 10 全绿（新增 mmap file-backed 回归测试）。
+- 实跑 `GRAFT_ARGV="init second_stage" boot_image ... 100000000`：
+  **steps=100000000, last_pc=0x10813efc, (no exit)** —— 无 reboot、无 STOP。
+  对照上一轮的 1290 万步 reboot，是数量级的跨越。
+- guest 自己的 FATAL 文本现已能通过 `GRAFT_PEEK` 稳定读出。
+
+### 下一步
+
+`0x10813efc` 落在 libpcre2.so（init rc 解析器用正则）。1 亿步末尾 PC 在
+`0x10813ee8..efc` 小范围，可能是正则匹配循环或等事件。加大预算看是否出现
+`openat /system/etc/init/hw/init.rc` / property service 就绪日志；若确认死循环，
+用 `GRAFT_PEEK` 看循环变量判断是哪个正则/状态。

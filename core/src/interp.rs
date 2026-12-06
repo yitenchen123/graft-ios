@@ -133,6 +133,8 @@ pub struct Thread {
     pub wait_addr: u64,
     /// True when blocked in a `read`/`recvfrom` that returned EAGAIN.
     pub wait_fd: bool,
+    /// CLONE_CHILD_CLEARTID: address to zero and wake on thread exit (0 = none).
+    pub clear_tid: u64,
 }
 
 /// Instructions a thread runs before the scheduler preempts it.
@@ -174,6 +176,8 @@ pub struct Vm {
     pub threads: Vec<Thread>,
     /// tid of the thread currently in `cpu`.
     pub current_tid: u64,
+    /// CLONE_CHILD_CLEARTID word owned by the running thread (0 = none).
+    pub current_clear_tid: u64,
     pub next_tid: u64,
     /// State of the running thread.
     pub current_state: ThreadState,
@@ -218,6 +222,7 @@ impl Vm {
             tls: 0,
             threads: Vec::new(),
             current_tid: 1,
+            current_clear_tid: 0,
             next_tid: 2,
             current_state: ThreadState::Runnable,
             quantum: THREAD_QUANTUM,
@@ -280,8 +285,10 @@ impl Vm {
         let prev_cpu = std::mem::replace(&mut self.cpu, next.cpu);
         let prev_tid = self.current_tid;
         let prev_state = self.current_state;
+        let prev_clear_tid = self.current_clear_tid;
         self.current_tid = next.tid;
         self.current_state = next.state;
+        self.current_clear_tid = next.clear_tid;
         self.tls = self.cpu.tls;
         self.threads.push(Thread {
             cpu: prev_cpu,
@@ -289,6 +296,7 @@ impl Vm {
             state: prev_state,
             wait_addr: self.pending_wait_addr,
             wait_fd: self.pending_wait_fd,
+            clear_tid: prev_clear_tid,
         });
         self.pending_wait_addr = 0;
         self.pending_wait_fd = false;
@@ -333,6 +341,13 @@ impl Vm {
 
     /// Terminate the running thread, promoting the next runnable one.
     fn terminate_current(&mut self, code: i32) {
+        // CLONE_CHILD_CLEARTID: zero the tid word and wake futex waiters on it.
+        // bionic's pthread_join and init's fork bookkeeping wait on this word.
+        let cleared = self.current_clear_tid;
+        if cleared != 0 {
+            let _ = self.mem.write(cleared, &0u32.to_le_bytes());
+            self.wake_futex(cleared);
+        }
         match self
             .threads
             .iter()
@@ -343,6 +358,7 @@ impl Vm {
                 self.cpu = next.cpu;
                 self.current_tid = next.tid;
                 self.current_state = next.state;
+                self.current_clear_tid = next.clear_tid;
                 self.tls = self.cpu.tls;
                 self.quantum = THREAD_QUANTUM;
             }
@@ -545,7 +561,7 @@ impl Vm {
                     buf[..raw.len()].copy_from_slice(&raw);
                     let mut val = u64::from_le_bytes(buf);
                     if signed && size < 3 {
-                        let shift = 64 - (size + 1) * 8;
+                        let shift = 64 - (8 << size); // sign-extend (1 << size) bytes to 64 bits
                         val = (((val << shift) as i64) >> shift) as u64;
                     }
                     write_xzr(&mut self.cpu, rt as u8, val, dest64);
@@ -625,7 +641,7 @@ impl Vm {
                     buf[..raw.len()].copy_from_slice(&raw);
                     let mut val = u64::from_le_bytes(buf);
                     if signed && size < 3 {
-                        let shift = 64 - (size + 1) * 8;
+                        let shift = 64 - (8 << size); // sign-extend (1 << size) bytes to 64 bits
                         val = (((val << shift) as i64) >> shift) as u64;
                     }
                     // `ldrsw` writes a full 64-bit register even though it
@@ -1528,7 +1544,7 @@ impl Vm {
                     next = (pc as i64 + imm) as u64;
                 }
             }
-            Insn::LoadStore { store, signed, size, imm12, rn, rt } => {
+            Insn::LoadStore { store, signed, dest64, size, imm12, rn, rt } => {
                 let scale = match size {
                     0 => 1,
                     1 => 2,
@@ -1554,7 +1570,7 @@ impl Vm {
                     } else {
                         val
                     };
-                    write_xzr(&mut self.cpu, rt as u8, val, scale == 8 || signed);
+                    write_xzr(&mut self.cpu, rt as u8, val, dest64);
                 }
             }
         }
@@ -1672,6 +1688,36 @@ impl Vm {
             SYS_LSEEK => {
                 self.cpu.x[0] = self.fs.lseek(a0, a1 as i64, a2 as u32) as u64;
             }
+            SYS_FTRUNCATE => {
+                self.cpu.x[0] = self.fs.ftruncate(a0, a1) as u64;
+            }
+            SYS_UNLINKAT => {
+                let path = self.read_cstring(a1)?;
+                self.cpu.x[0] = self.fs.unlink_at(a0 as i64, &path, a2) as u64;
+            }
+            // Extended attributes. bionic's ContextNode::Init calls fsetxattr
+            // to label /dev/__properties__ files with their SELinux context;
+            // returning ENOSYS there makes __system_property_area_init() fail
+            // and init reboots with "Failed to initialize property area".
+            // We have no real xattr store, so writes succeed (no-op) and reads
+            // report no attribute.
+            SYS_SETXATTR | SYS_LSETXATTR | SYS_FSETXATTR | SYS_REMOVEXATTR | SYS_FREMOVEXATTR => {
+                self.cpu.x[0] = 0;
+            }
+            SYS_GETXATTR | SYS_LGETXATTR | SYS_FGETXATTR => {
+                self.cpu.x[0] = ENODATA as u64;
+            }
+            SYS_LISTXATTR | SYS_LLISTXATTR | SYS_FLISTXATTR => {
+                self.cpu.x[0] = 0;
+            }
+            // Mount namespace setup. init mounts tmpfs on /dev, /apex, /mnt,
+            // etc. before starting services. The guest filesystem is already
+            // a unified in-memory tree with everything init needs present, so
+            // these are accepted as no-ops. Refusing them makes init abort with
+            // "mount(...) failed: Function not implemented".
+            SYS_MOUNT | SYS_UMOUNT2 => {
+                self.cpu.x[0] = 0;
+            }
             SYS_OPENAT => {
                 // openat(dirfd, pathname, flags, mode) — decode NUL-terminated path.
                 let path = self.read_cstring(a1)?;
@@ -1737,14 +1783,26 @@ impl Vm {
             SYS_EVENTFD2 => {
                 self.cpu.x[0] = self.fs.eventfd2() as u64;
             }
+            SYS_SIGNALFD4 => {
+                self.cpu.x[0] = self.fs.signalfd4() as u64;
+            }
             SYS_EPOLL_CREATE1 => {
                 self.cpu.x[0] = self.fs.epoll_create1() as u64;
             }
             SYS_EPOLL_CTL => {
                 // epoll_ctl(epfd, op, fd, event) — event is a packed 12-byte
-                // struct: u32 events at +0, u64 data at +4.
-                let events = if a3 != 0 { self.mem.read_u32(a3)? } else { 0 };
-                let data = if a3 != 0 { self.mem.read_u64(a3 + 4)? } else { 0 };
+                // struct: u32 events at +0, u64 data at +4. The u64 data field
+                // is only 4-byte aligned in the guest, so read_u64(a3+4) would
+                // raise BadAlignment; read the whole struct byte-wise instead.
+                let (events, data) = if a3 != 0 {
+                    let raw = self.mem.read(a3, 12)?;
+                    let events = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                    let mut db = [0u8; 8];
+                    db.copy_from_slice(&raw[4..12]);
+                    (events, u64::from_le_bytes(db))
+                } else {
+                    (0, 0)
+                };
                 self.cpu.x[0] = self.fs.epoll_ctl(a0, a1, a2, events, data) as u64;
             }
             SYS_EPOLL_PWAIT => {
@@ -1878,15 +1936,22 @@ impl Vm {
                 self.cpu.x[0] = ret as u64;
             }
             SYS_CLONE => {
-                // clone(flags, stack, parent_tid, tls, child_tid) with
-                // CLONE_VM shares this address space, which is exactly what
-                // bionic's pthread_create needs.
+                // clone(flags, stack, parent_tid, tls, child_tid).
+                //
+                // Both thread-style (CLONE_VM) and fork-style (no CLONE_VM,
+                // just SIGCHLD) clones are modeled as a second runnable
+                // execution context in this address space. Android's init
+                // uses plain fork() to spawn the property service; a full
+                // copy-on-write address space is not needed for it because the
+                // child immediately enters its own poll loop. The scheduler
+                // already swaps `Cpu` values on a quantum, so both contexts
+                // make progress.
                 const CLONE_VM: u64 = 0x0000_0100;
                 const CLONE_SETTLS: u64 = 0x0008_0000;
-                if a0 & CLONE_VM == 0 {
-                    // fork(): a separate address space is not supported yet.
-                    self.cpu.x[0] = ENOSYS as u64;
-                } else if self.threads.len() + 1 >= MAX_THREADS {
+                const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+                const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+                const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+                if self.threads.len() + 1 >= MAX_THREADS {
                     self.cpu.x[0] = EAGAIN as u64;
                 } else {
                     let mut child = self.cpu.clone();
@@ -1905,14 +1970,31 @@ impl Vm {
                     }
                     let tid = self.next_tid;
                     self.next_tid += 1;
+                    // CLONE_CHILD_SETTID: write the child's tid into the
+                    // guest-supplied child_tid word (a4). property service's
+                    // fork uses this and reads it back after clone returns.
+                    if a0 & CLONE_CHILD_SETTID != 0 && a4 != 0 {
+                        let _ = self.mem.write(a4, &(tid as u32).to_le_bytes());
+                    }
+                    if a0 & CLONE_PARENT_SETTID != 0 && a2 != 0 {
+                        let _ = self.mem.write(a2, &(tid as u32).to_le_bytes());
+                    }
+                    let clear_tid = if a0 & CLONE_CHILD_CLEARTID != 0 { a4 } else { 0 };
                     self.threads.push(Thread {
                         cpu: child,
                         tid,
                         state: ThreadState::Runnable,
                         wait_addr: 0,
                         wait_fd: false,
+                        clear_tid,
                     });
-                    self.cpu.x[0] = tid;
+                    if a0 & CLONE_CHILD_SETTID == 0 {
+                        // Parent gets the tid; when SETTID is set the parent
+                        // expects 0 here only on the child side (already set).
+                        self.cpu.x[0] = tid;
+                    } else {
+                        self.cpu.x[0] = tid;
+                    }
                     // Let the new thread run soon.
                     self.quantum = 1;
                 }
@@ -1931,6 +2013,22 @@ impl Vm {
             }
             SYS_GETPID => {
                 self.cpu.x[0] = 1;
+            }
+            SYS_CAPGET | SYS_CAPSET => {
+                // init calls capget() from its reboot/privilege checks. Report
+                // a full capability set (root, as a real Android init runs),
+                // so capability-gated paths do not take a fatal branch.
+                // capget(header, data): header = {u32 version, i32 pid};
+                // V3 data = 2 x {u32 effective, permitted, inheritable}.
+                if nr == SYS_CAPGET && a1 != 0 {
+                    for i in 0..2 {
+                        let base = a1 + i * 12;
+                        for field in 0..3 {
+                            let _ = self.mem.write(base + field * 4, &u32::MAX.to_le_bytes());
+                        }
+                    }
+                }
+                self.cpu.x[0] = 0;
             }
             SYS_GETTID => {
                 self.cpu.x[0] = self.current_tid;
@@ -2147,7 +2245,8 @@ impl Vm {
         r
     }
 
-    fn sys_mmap_inner(&mut self, addr: u64, len: u64, prot: u64, flags: u64, _fd: u64, off: u64) -> i64 {
+    fn sys_mmap_inner(&mut self, addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
+        const MAP_SHARED: u64 = 0x01;
         const MAP_PRIVATE: u64 = 0x02;
         const MAP_FIXED: u64 = 0x10;
         const MAP_ANONYMOUS: u64 = 0x20;
@@ -2156,16 +2255,25 @@ impl Vm {
         if len == 0 || off % GUEST_PAGE != 0 {
             return EINVAL;
         }
-        if flags & MAP_ANONYMOUS == 0 {
-            // No guest file-backed mmap yet; fail closed rather than alias a
-            // zero-filled range to a file the caller expects to read.
-            return ENODEV;
-        }
-        if flags & MAP_PRIVATE == 0 {
-            // Shared anonymous mappings have observable write-back semantics
-            // that this single-address-space model does not implement.
-            return EINVAL;
-        }
+        // A file-backed mapping is materialized by reading the fd's bytes at
+        // `off` and copying them into a fresh anonymous range. All guest files
+        // are in-memory snapshots, so MAP_SHARED and MAP_PRIVATE are identical
+        // here (nobody observes write-back). This is what bionic/init use to
+        // mmap /dev/__properties__/property_info READ_SHARED at startup;
+        // refusing it made init log "Failed to load serialized property info"
+        // and reboot() before any service started.
+        let file_bytes: Option<Vec<u8>> = if flags & MAP_ANONYMOUS == 0 {
+            match self.fs.pread(fd, len as usize, Some(off)) {
+                Ok(data) => Some(data),
+                Err(_) => return ENODEV,
+            }
+        } else {
+            if flags & MAP_PRIVATE == 0 && flags & MAP_SHARED == 0 {
+                // Anonymous mapping must pick exactly one of PRIVATE/SHARED.
+                return EINVAL;
+            }
+            None
+        };
         if prot & !0b111 != 0 {
             return EINVAL;
         }
@@ -2214,8 +2322,28 @@ impl Vm {
         };
 
         let page_prot = Prot::from_bits(prot as u8);
-        if self.mem.map_zeroed(base, len, page_prot).is_err() {
+        // For file-backed mappings, map writable first so we can deposit the
+        // file bytes, then seal to the requested protection below. Anonymous
+        // mappings keep their requested protection from the start.
+        let map_prot = if file_bytes.is_some() {
+            Prot::from_bits(0b011) // READ | WRITE
+        } else {
+            page_prot
+        };
+        if self.mem.map_zeroed(base, len, map_prot).is_err() {
             return ENOMEM;
+        }
+        if let Some(data) = file_bytes {
+            // Copy the file contents into the freshly mapped pages. Pages are
+            // zero-filled already, so bytes past EOF stay zero as on Linux.
+            if !data.is_empty() && self.mem.write(base, &data).is_err() {
+                return ENOMEM;
+            }
+            // MAP_SHARED/MAP_PRIVATE of a read-only file both end up READ-only
+            // from the guest's perspective; apply the caller's protection now.
+            if page_prot != map_prot && self.mem.protect(base, len, page_prot).is_err() {
+                return ENOMEM;
+            }
         }
         if base >= self.mmap_cursor {
             self.mmap_cursor = base.saturating_add(len);
@@ -2346,7 +2474,7 @@ pub enum Insn {
     Branch { link: bool, imm: i64 },
     BranchCond { cond: u32, imm: i64 },
     Cb { nonzero: bool, rt: u32, imm: i64 },
-    LoadStore { store: bool, signed: bool, size: u32, imm12: u32, rn: u32, rt: u32 },
+    LoadStore { store: bool, signed: bool, dest64: bool, size: u32, imm12: u32, rn: u32, rt: u32 },
     /// MRS/MSR of the system registers bionic touches (TPIDR_EL0, counters).
     SystemReg { msr: bool, reg: u32, rt: u32 },
     /// SIMD&FP load/store (unsigned offset / pre/post imm9).
@@ -2749,10 +2877,15 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
     // sign-extending load: 00 = STR, 01 = LDR, 10 = LDRSB/LDRSH/LDRSW.
     if insn & 0x3b000000 == 0x39000000 && (insn >> 26) & 1 == 0 {
         let opc = (insn >> 22) & 0x3;
+        let size = (insn >> 30) & 0x3;
         return Ok(Insn::LoadStore {
             store: opc == 0,
-            signed: opc == 2,
-            size: (insn >> 30) & 0x3,
+            signed: opc >= 2,
+            // opc=2: LDRSB/SH/SW with X destination (64-bit sign-extend).
+            // opc=3: W destination form (ldrsh w8) - sign-extend to 32 bits
+            // and let write_xzr zero the high half.
+            dest64: opc == 2 || (opc == 1 && size == 3),
+            size,
             imm12: (insn >> 10) & 0xfff,
             rn: (insn >> 5) & 0x1f,
             rt: insn & 0x1f,
@@ -2781,23 +2914,26 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             rn: (insn >> 5) & 0x1f,
         });
     }
-    // LDR / STR (register offset), zero-extending loads.
+    // LDR / STR (register offset). opc 00=STR, 01=LDR (zero-extend),
+    // 10=LDRSB/LDRSH/LDRSW (sign-extend), 11=LDR (64-bit). The mask above
+    // already selects this family, so all four opc values must be accepted.
+    // Previously `opc <= 1` rejected the sign-extending forms; `ldrsw`
+    // (opc=2) fell through to a later decoder and was executed as the wrong
+    // instruction, faulting at libc.so+0x669d4 ~12M steps into init.
     if insn & 0x3f200c00 == 0x38200800 {
         let opc = (insn >> 22) & 0x3;
-        if opc <= 1 {
-            let size = (insn >> 30) & 0x3;
-            return Ok(Insn::LoadStoreReg {
-                store: opc == 0,
-                signed: opc >= 2,
-                dest64: opc == 2 || size == 3,
-                size,
-                rn: (insn >> 5) & 0x1f,
-                rt: insn & 0x1f,
-                rm: (insn >> 16) & 0x1f,
-                option: (insn >> 13) & 0x7,
-                scale: (insn >> 12) & 1 == 1,
-            });
-        }
+        let size = (insn >> 30) & 0x3;
+        return Ok(Insn::LoadStoreReg {
+            store: opc == 0,
+            signed: opc == 2,
+            dest64: opc == 2 || opc == 3 || size == 3,
+            size,
+            rn: (insn >> 5) & 0x1f,
+            rt: insn & 0x1f,
+            rm: (insn >> 16) & 0x1f,
+            option: (insn >> 13) & 0x7,
+            scale: (insn >> 12) & 1 == 1,
+        });
     }
     // Bitfield: sf opc 100110 N immr imms Rn Rd.
     if insn & 0x1f800000 == 0x13000000 && (insn >> 22) & 1 == (insn >> 31) & 1 {
@@ -4148,6 +4284,29 @@ mod tests {
     }
 
     #[test]
+    fn register_offset_ldrsw_decodes_and_sign_extends() {
+        // Real libc.so encoding at the ~12M-step boot wall:
+        // `ldrsw x8, [x9, x8, lsl #2]` (opc=10 sign-extending register offset).
+        // The old `opc <= 1` guard rejected opc=2, so this fell through to a
+        // different decoder and faulted on a bogus address.
+        match decode(0xb8a87928).unwrap() {
+            Insn::LoadStoreReg { store, signed, dest64, size, rm, rn, rt, scale, .. } => {
+                assert!(!store && signed && dest64);
+                assert_eq!((size, rm, rn, rt, scale), (2, 8, 9, 8, true));
+            }
+            other => panic!("expected register-offset LDRSW, got {:?}", other),
+        }
+        // Execute it: x9=0x2000, x8=1 -> address 0x2000 + (1 << 2) = 0x2004,
+        // which holds 0x8000_0000 -> sign-extended to 0xffff_ffff_8000_0000.
+        let mut vm = Vm::new();
+        vm.mem.map(0x2000, vec![0, 0, 0, 0, 0, 0, 0, 0x80]).unwrap();
+        vm.cpu.x[9] = 0x2000;
+        vm.cpu.x[8] = 1;
+        vm.exec_one(decode(0xb8a87928).unwrap(), 0).unwrap();
+        assert_eq!(vm.cpu.x[8], 0xffff_ffff_8000_0000);
+    }
+
+    #[test]
     fn register_31_is_xzr_except_where_the_architecture_says_sp() {
         // Real compilers emit `neg`/`mov Xd, XZR`/`str XZR` constantly, so
         // encoding 31 must read as zero — not as SP — in every form except the
@@ -4228,16 +4387,18 @@ mod tests {
     }
 
     #[test]
-    fn mmap_rejects_file_backed_and_bad_alignment() {
+    fn mmap_rejects_non_file_fds_and_bad_alignment() {
         let mut vm = Vm::new();
+        // fd 1 is stdout (Fd::Out), which cannot be mapped -> ENODEV.
         assert_eq!(
             syscall(
                 &mut vm,
                 crate::abi::syscalls::SYS_MMAP,
-                [0, 0x1000, 3, 0x02, 0, 0],
+                [0, 0x1000, 3, 0x02, 1, 0],
             ),
             crate::abi::syscalls::ENODEV
         );
+        // Non-page-aligned offset is still invalid.
         assert_eq!(
             syscall(
                 &mut vm,
@@ -4246,6 +4407,23 @@ mod tests {
             ),
             crate::abi::syscalls::EINVAL
         );
+    }
+
+    #[test]
+    fn mmap_read_shared_file_copies_contents() {
+        let mut vm = Vm::new();
+        // fd 0 is stdin backed by an in-memory byte source.
+        vm.fs.add_file("/mmap_src", b"\x11\x22\x33\x44".to_vec());
+        let fd = vm.fs.open("/mmap_src");
+        assert!(fd >= 0);
+        // MAP_SHARED (0x01), PROT_READ (1), off 0 -> file-backed mapping.
+        let base = syscall(
+            &mut vm,
+            crate::abi::syscalls::SYS_MMAP,
+            [0, 0x1000, 1, 0x01, fd as u64, 0],
+        );
+        assert!(base > 0, "file-backed mmap should succeed, got {base:#x}");
+        assert_eq!(vm.mem.read_u32(base as u64).unwrap(), 0x4433_2211);
     }
 
     #[test]
