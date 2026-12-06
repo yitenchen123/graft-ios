@@ -71,9 +71,9 @@ Android 整个用户态的**内核边界只有 1160 个点**，全部可枚举�
 
 | 组件 | 状态 |
 |---|---|
-| Rust core（`core/`，1.3 万行） | ✅ 160 单测 + 3 doc 测试；`aarch64-apple-ios` 交叉编译由 CI 验证 |
+| Rust core（`core/`，1.3 万行） | ✅ 162 单测 + 3 doc 测试；`aarch64-apple-ios` 交叉编译由 CI 验证 |
 | **同构直通后端（`native.rs`）** | ✅ 真实镜像 779 个库全部规划通过：1160 个 `svc` 站点改写为 `b`，181.2 KiB 桩；逐站复核「只改站点、无 `svc` 残留、桩尾精确回到站点+4」 |
-| AArch64 解释器（`interp.rs`） | ✅ 跑真实 LineageOS 24 的 `/system/bin/init`：33 个库装载+重定位，走进 bionic 的 scudo 初始化，停在 20,120 条（见 `TODO.md` P0） |
+| AArch64 解释器（`interp.rs`） | ✅ 跑真实 LineageOS 24 的 `/system/bin/init`：33 个库装载+重定位，跑完 scudo 初始化与 libc++ 的静态构造，2,000 万条指令后停在 libc++ 的 `condition_variable` 等待（见 `TODO.md` P0） |
 | **差分指令测试器**（`examples/insn_diff.rs` + `tools/isa/insn_diff.py`） | ✅ 单指令对照 Unicorn：bionic `libc.so` 的 20,000 条唯一编码里 19,755 条逐字段一致；245 条分歧已分类，其中 REV16/MOVI/STXR 三个真 bug 已修 |
 | 块解释器（`blocks.rs`） | ✅ 预解码基本块 + 256 槽 L1 缓存，纯数据、零可执行内存 |
 | ELF64 加载器（`elf.rs`/`loader.rs`） | ✅ arm64-v8a；动态段解析，RELATIVE / ABS64 / GLOB_DAT / JUMP_SLOT 重定位实际应用，未定义符号 fail-closed 并可注入 `SymbolResolver` |

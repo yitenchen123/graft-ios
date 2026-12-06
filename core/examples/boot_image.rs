@@ -17,6 +17,12 @@ fn main() {
         graft_core::mem::WATCH_ADDR.store(a, std::sync::atomic::Ordering::Relaxed);
         eprintln!("watching writes to {a:#x}");
     }
+    // Optional second filter: only stop when x0 also matches. Enough to pick
+    // one futex out of a million identical syscalls.
+    let break_x0: u64 = std::env::var("GRAFT_BREAK_X0")
+        .ok()
+        .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+        .unwrap_or(0);
     let break_pc: u64 = std::env::var("GRAFT_BREAK")
         .ok()
         .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
@@ -31,6 +37,36 @@ fn main() {
     graft_core::mem::WATCH_HI.store(hexvar("GRAFT_WATCH_HI"), std::sync::atomic::Ordering::Relaxed);
     let mut break_hits = 0u32;
     let mut snap_hits = 0u32;
+    let mut peek_hits = 0u32;
+    let mut bt_hits = 0u32;
+    let bt_pc: Option<u64> = std::env::var("GRAFT_BT")
+        .ok()
+        .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+    // GRAFT_PEEK=<pc>:<reg|->:<addr>:<count> — at guest `pc`, dump `count`
+    // words starting at `addr`, or at the value of register `reg` (r0..r30)
+    // plus `addr`. A fixed address is not enough: the LocalCache the guest
+    // hands to scudo lives on its own heap.
+    let peek: Option<(u64, Option<usize>, u64, u64)> = std::env::var("GRAFT_PEEK")
+        .ok()
+        .and_then(|v| {
+            let p: Vec<&str> = v.split(':').collect();
+            if p.len() != 4 {
+                return None;
+            }
+            let n = |s: &str| {
+                if s == "-" {
+                    Some(0u64)
+                } else {
+                    u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()
+                }
+            };
+            let reg = if p[1] == "-" {
+                None
+            } else {
+                Some(p[1].trim_start_matches('r').parse::<usize>().ok()?)
+            };
+            Some((n(p[0])?, reg, n(p[2])?, n(p[3])?))
+        });
     let snap_pc = hexvar("GRAFT_SNAP");
     let trace_out = std::env::var("GRAFT_TRACE_OUT").ok();
     let mut trace_file = trace_out.as_ref().map(|p| {
@@ -128,6 +164,11 @@ fn main() {
     loop {
         if steps >= max_steps {
             println!("step budget exhausted at {last_pc:#x}");
+            println!(
+                "stxr ok={} fail={}",
+                graft_core::interp::STXR_OKS.load(std::sync::atomic::Ordering::Relaxed),
+                graft_core::interp::STXR_FAILS.load(std::sync::atomic::Ordering::Relaxed)
+            );
             break;
         }
         last_pc = linked.vm.cpu.pc;
@@ -172,7 +213,62 @@ fn main() {
                 linked.vm.cpu.x[2], linked.vm.cpu.x[30], linked.vm.cpu.sp,
             ));
         }
-        if break_pc != 0 && last_pc == break_pc {
+        // GRAFT_PEEK=<pc>:<addr>:<count> — when the guest reaches `pc`, print
+        // `count` 64-bit words at `addr`. Enough to see a small array (a
+        // freelist batch of compact pointers, a PerClass cache, ...) at the
+        // moment it is consumed, without writing a 20k-line trace.
+        if let Some(spec) = peek.as_ref() {
+            if last_pc == spec.0
+                && peek_hits < 8
+                && (break_x0 == 0 || linked.vm.cpu.x[0] == break_x0)
+            {
+                peek_hits += 1;
+                let base = spec.1.map_or(spec.2, |r| linked.vm.cpu.x[r] + spec.2);
+                eprintln!("== peek #{peek_hits} at {last_pc:#x}: {base:#x} ==");
+                for i in 0..spec.3 * 2 {
+                    match linked.vm.mem.read_u32(base + i * 4) {
+                        Ok(v) => eprint!("[{i:02}]={v:08x} "),
+                        Err(_) => eprint!("[{i:02}]=?? "),
+                    }
+                    if i % 8 == 7 {
+                        eprintln!();
+                    }
+                }
+                eprintln!();
+            }
+        }
+        // GRAFT_BT=<pc>: walk the frame-pointer chain once at `pc`. The
+        // crashing address alone does not say *who* asked for the operation.
+        if let Some(p) = bt_pc {
+            if last_pc == p && bt_hits < 3 {
+                bt_hits += 1;
+                eprintln!("== backtrace at {last_pc:#x} sp={:#x} ==", linked.vm.cpu.sp);
+                for i in 0..16u64 {
+                    match linked.vm.mem.read_u64(linked.vm.cpu.sp + i * 8) {
+                        Ok(v) => eprint!("stk[{i:02}]={v:012x} "),
+                        Err(_) => eprint!("stk[{i:02}]=?? "),
+                    }
+                    if i % 4 == 3 {
+                        eprintln!();
+                    }
+                }
+                let mut fp = linked.vm.cpu.x[29];
+                for i in 0..14 {
+                    match linked.vm.mem.read_u64(fp + 8) {
+                        Ok(ret) => eprintln!("  bt[{i:02}] {ret:#x}"),
+                        Err(_) => break,
+                    }
+                    match linked.vm.mem.read_u64(fp) {
+                        Ok(next) if next > fp && next - fp < 0x100000 => fp = next,
+                        _ => break,
+                    }
+                }
+            }
+        }
+        if break_pc != 0
+            && last_pc == break_pc
+            && (break_x0 == 0 || linked.vm.cpu.x[0] == break_x0)
+        {
             break_hits += 1;
             if break_hits <= 40 {
                 eprintln!("== break #{break_hits} at {last_pc:#x} ==");

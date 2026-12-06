@@ -94,6 +94,12 @@ impl Default for Cpu {
 /// Fallback heap placement for a bare `Vm` that was not created by the ELF
 /// loader. The loader overrides this with an address computed from PT_LOAD.
 const DEFAULT_HEAP_BASE: u64 = 0x0000_7fff_0000_0000;
+/// Diagnostic counters: a store-exclusive that keeps failing means the guest's
+/// CAS loop can never make progress, which shows up as an endless futex spin
+/// rather than a crash.
+pub static STXR_FAILS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static STXR_OKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Anonymous `mmap` cursor. Sits between the loaded image/heap and the stack.
 const MMAP_BASE: u64 = 0x0000_2000_0000_0000;
 
@@ -764,9 +770,11 @@ impl Vm {
                         let v = read_xzr(&self.cpu, rt as u8, size == 3);
                         self.mem.write(addr, &v.to_le_bytes()[..n])?;
                         write_xzr(&mut self.cpu, rs as u8, 0, true);
+                        STXR_OKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     } else {
                         // Monitor not held: report failure and leave memory
                         // untouched, exactly like the hardware store-exclusive.
+                        STXR_FAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         write_xzr(&mut self.cpu, rs as u8, 1, true);
                     }
                 }
@@ -795,8 +803,8 @@ impl Vm {
                         write_xzr(&mut self.cpu, rs as u8, old, size == 3);
                         old
                     }
-                    0b1000 => { // SWP
-                        let nv = read_xzr(&self.cpu, rt as u8, size == 3);
+                    0b1000 => { // SWP: Ws is the value stored, Wt receives the old
+                        let nv = read_xzr(&self.cpu, rs as u8, size == 3);
                         self.mem.write(addr, &nv.to_le_bytes()[..n])?;
                         old
                     }
@@ -810,7 +818,7 @@ impl Vm {
                     0b0111 => if old < operand { old } else { operand }, // LDUMIN
                     _ => return Err(InterpError::Unsupported("LSE atomic op")),
                 };
-                if op != 0b1001 {
+                if op != 0b1001 && op != 0b1000 {
                     self.mem.write(addr, &new.to_le_bytes()[..n])?;
                 }
                 if op != 0b1001 {
@@ -1115,7 +1123,14 @@ impl Vm {
             Insn::SimdShrn { q, size, imm, rn, rd } => {
                 let dst_esize = 8u32 << size;
                 let src_esize = dst_esize * 2;
-                let lanes = (if q { 128 } else { 64 }) / src_esize;
+                // The source is always a full 128-bit register: `shrn v6.2s,
+                // v6.2d` reads two 64-bit lanes and writes one 64-bit result,
+                // `shrn2` writes the other half. Dividing by the destination
+                // width here instead halved the lane count, so every second
+                // element of the result was left as zero -- which is exactly
+                // how scudo's vectorised compact-pointer loop produced an
+                // array with `0` every other entry.
+                let lanes = 128 / src_esize;
                 let src = self.cpu.q[rn as usize];
                 let mask = lane_mask(dst_esize) as u128;
                 let mut out = 0u128;
@@ -3933,6 +3948,40 @@ mod tests {
         vm.cpu.x[10] = 0x1234_5678;
         vm.step().unwrap();
         assert_eq!(vm.cpu.x[9], 0x3412_7856);
+    }
+
+    /// `shrn v6.2s, v6.2d, #4` narrows *two* 64-bit lanes. Counting lanes
+    /// by the destination width processed only one, leaving every second
+    /// element of scudo's compact-pointer array at zero.
+    #[test]
+    fn shrn_narrows_every_lane_of_the_source() {
+        let mut vm = Vm::new();
+        vm.mem.map_zeroed(0x1000, 0x2000, Prot::RWX).unwrap();
+        vm.mem.write(0x1000, &0x0f3c_84c6u32.to_le_bytes()).unwrap();
+        vm.cpu.pc = 0x1000;
+        vm.cpu.q[6] = 0xfedc_ba09_8765_4321_1234_5678_90ab_cdef;
+        vm.step().unwrap();
+        // lane0: 0x1234567890abcdef >> 4 = 0x0890abcde, keep low 32 bits.
+        // lane1: 0xfedcba0987654321 >> 4 = 0x0fedcba098765432, keep low 32.
+        assert_eq!(vm.cpu.q[6], 0x9876_5432_890a_bcde);
+    }
+
+    /// `swp w1, w0, [x2]` stores w1 and returns the old word in w0. The
+    /// implementation used to write the new value and then overwrite it with
+    /// the old one, so the swap was a no-op -- which made `call_once` loops
+    /// spin forever.
+    #[test]
+    fn swp_actually_swaps() {
+        let mut vm = Vm::new();
+        vm.mem.map_zeroed(0x1000, 0x2000, Prot::RWX).unwrap();
+        vm.mem.write(0x1000, &0xdead_beefu32.to_le_bytes()).unwrap();
+        vm.mem.write(0x2000, &0xb821_8040u32.to_le_bytes()).unwrap(); // swp w1,w0,[x2]
+        vm.cpu.x[1] = 0x1234_5678;
+        vm.cpu.x[2] = 0x1000;
+        vm.cpu.pc = 0x2000;
+        vm.step().unwrap();
+        assert_eq!(vm.cpu.x[0], 0xdead_beef, "w0 must receive the old word");
+        assert_eq!(&vm.mem.read(0x1000, 4).unwrap(), &0x1234_5678u32.to_le_bytes());
     }
 
     /// A store-exclusive without a matching load-exclusive must not write.

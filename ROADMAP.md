@@ -476,3 +476,72 @@ ABI 忠实度，这个交易是划算的。
 `CreateGroup()` 连续两次 `getBatchClassBlock()` **返回了同一个块**——batch class 的块被
 重复分配了一次。下一步要查的是本地缓存 `PerClass.Count/Entries` 的出入账
 （`refill` @ libc+0x6415c、`drain` @ +0x64910）。
+
+---
+
+## 十一、从 20,120 到 2,000 万：两个 SIMD/原子指令 bug（2026-12-06 15:xx）
+
+第十节停在「BatchGroup 的 Batches.First 指回自己」，判断是块被重复分配。
+这一节把它查穿了，结论是**指令语义**，不是 scudo 的算法。
+
+### 怎么找到的
+
+用 `GRAFT_PEEK` 在 `pushBlocksImpl` 取块的那一刻 dump `PerClass`，
+看到 `Entries = [0, 0xbe, 0xc3, 0xc8, 0, 0xd2, 0xd7, 0xdc, 0, 0xe6, 0xeb, 0xf0, 0, 0xf5]`
+——**每 4 个元素就有 1 个 0**，而 0 是合法块（`RegionBeg + 0`）。
+`RegionBeg[ClassId] + 0<<4` 正好是 `BG`，于是 `Batches.First` 指向自己。
+
+规则的「每 4 个一个 0」不是随机损坏，是**写入被截断**。往上一层看，
+这个数组由 `populateFreeListAndPopBlocks` 的一段向量化循环（libc `0x64680`）生成：
+
+```asm
+sub   v6.2d, v3.2d, v1.2d     ; 块地址 - RegionBeg
+shrn  v6.2s, v6.2d, #4        ; >> 4 变成紧凑指针
+shrn2 v6.4s, v16.2d, #4
+stp   q6, q5, [x11, #-16]     ; 一次写 8 个 u32
+```
+
+`Insn::SimdShrn` 的 lane 数写成了 `dst_width / src_esize`，对 `shrn v6.2s, v6.2d`
+只算出 1 个 lane，而源寄存器是 128 位、有两个 64 位 lane。于是 `q6` 的高 32 位
+永远是 0，`stp` 写出去就是「值, 0, 值, 0」。
+
+修法是一行：`lanes = 128 / src_esize`（源永远是完整 128 位寄存器）。
+
+### 第二个：`swp` 写错了寄存器
+
+修完 `shrn` 之后 init 从 20,120 步跑到 2,000 万步，但卡在
+`futex(0x10403688, WAIT_BITSET, 0)`，20M 步里 98,354 次，全是同一个地址。
+`0x123688` 落在 `libc++.so` 的 BSS，`+4` 那个字被 `__aarch64_ldadd4_relax`
+反复 +1/-1（引用计数），`+0` 从没被写过，永远是 0 —— 一个等不到的 signal。
+
+对照 ARM 的 `SWP <Ws>, <Wt>, [<Xn>]`：**Ws 是要存进去的值，Wt 才是旧值**。
+代码把两者用反了，而且分支里写了一次、通用写回又用旧值覆盖一次：
+
+```rust
+0b1000 => { // SWP
+    let nv = read_xzr(&self.cpu, rt as u8, size == 3);  // ✗ 应该是 rs
+    self.mem.write(addr, &nv.to_le_bytes()[..n])?;
+    old
+}
+...
+if op != 0b1001 { self.mem.write(addr, &new.to_le_bytes()[..n])?; }  // ✗ 又把 old 写回去
+```
+
+两处都修了，并补了回归测试（`shrn_narrows_every_lane_of_the_source`、`swp_actually_swaps`）。
+
+### 新增的调试设施
+
+- `GRAFT_PEEK=<pc>:<r|->:<off|addr>:<count>`：命中 pc 时按 u32 dump 一段内存，
+  第二段可以用寄存器做基址（scudo 的 LocalCache 在 guest 自己的堆上，写死地址没用）。
+- `GRAFT_BREAK_X0`：条件断点。`0x104b05a0` 是通用 syscall 出口，百万次命中里
+  只有目标那次值得看，所以加一个 `x0` 过滤。
+- `GRAFT_BT`：打印 sp、栈顶 16 个字和 `x29` 链。这次栈回溯证明了
+  「看起来像 scudo 调用 libc++」其实是帧链噪声。
+- `STXR_OKS/STXR_FAILS` 计数器：先排除了「独占监视器一直失败」这个假设
+  （394 万次成功 / 36 次失败）。
+
+### 现在的结论
+
+`init` 卡在 libc++ 的 `std::condition_variable` 上，等一个由另一线程完成的事件，
+而整个模拟过程 `clone` 一次都没被调用。这不是指令语义问题，
+是**缺少线程模型**。`TODO.md` 的 P0 已经按这个重新写了。
