@@ -1049,6 +1049,25 @@ impl Vm {
                     out
                 };
             }
+            Insn::SimdShrn { q, size, imm, rn, rd } => {
+                let dst_esize = 8u32 << size;
+                let src_esize = dst_esize * 2;
+                let lanes = (if q { 128 } else { 64 }) / src_esize;
+                let src = self.cpu.q[rn as usize];
+                let mask = lane_mask(dst_esize) as u128;
+                let mut out = 0u128;
+                for i in 0..lanes {
+                    let v = q_lane(src, src_esize, i);
+                    let r = if imm >= src_esize { 0 } else { (v >> imm) & mask as u64 };
+                    out |= (r as u128) << (i * dst_esize);
+                }
+                // SHRN zeroes the upper half; SHRN2 replaces it and keeps the low half.
+                self.cpu.q[rd as usize] = if q {
+                    (self.cpu.q[rd as usize] & 0xffff_ffff_ffff_ffff) | (out << 64)
+                } else {
+                    out
+                };
+            }
             Insn::SimdInsGeneral { size, index, rn, rd } => {
                 let esize = 8u32 << size;
                 let mask = lane_mask(esize) as u128;
@@ -2189,6 +2208,8 @@ pub enum Insn {
     SimdWidenAdd { signed: bool, q: bool, size: u32, rn: u32, rm: u32, rd: u32 },
     /// XTN/XTN2: narrow each lane by half.
     SimdXtn { q: bool, size: u32, rn: u32, rd: u32 },
+    /// SHRN/SHRN2: shift each lane right, then narrow by half.
+    SimdShrn { q: bool, size: u32, imm: u32, rn: u32, rd: u32 },
     /// UADDLP/SADDLP: pairwise add and widen.
     SimdAddlp { signed: bool, q: bool, size: u32, rn: u32, rd: u32 },
     /// SSHL/USHL: per-lane shift by a signed lane count.
@@ -2741,7 +2762,10 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
         });
     }
 
-    if insn & 0x8f80_0400 == 0x0f00_0400 {
+    // Advanced SIMD modified immediate. `immh == 0` is what separates this group
+    // from the shift-by-immediate encodings (SHL/USHR/SSHR/SHRN) that live next
+    // to it: those all carry a non-zero immh in bits 22..19.
+    if insn & 0x8f80_0400 == 0x0f00_0400 && insn & 0x00f8_0000 == 0 {
         let q = (insn >> 30) & 1 == 1;
         let op = (insn >> 29) & 1;
         let cmode = (insn >> 12) & 0xf;
@@ -2918,6 +2942,24 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
                 logical_right,
                 size,
                 q: (insn >> 30) & 1 == 1,
+                imm: shift,
+                rn: (insn >> 5) & 0x1f,
+                rd: insn & 0x1f,
+            });
+        }
+    }
+    // SHRN / SHRN2 (vector, immediate): shift right and narrow by half.
+    let shrn_key = insn & 0x3f80fc00;
+    if shrn_key == 0x0f008400 {
+        let immh = (insn >> 19) & 0xf;
+        if immh != 0 {
+            let esize = 8u32 << (31 - immh.leading_zeros());
+            let imm = ((immh << 3) | ((insn >> 16) & 0x7)) as u32;
+            let size = (esize / 8).trailing_zeros();
+            let shift = esize * 2 - imm;
+            return Ok(Insn::SimdShrn {
+                q: (insn >> 30) & 1 == 1,
+                size,
                 imm: shift,
                 rn: (insn >> 5) & 0x1f,
                 rd: insn & 0x1f,
@@ -3623,6 +3665,32 @@ mod tests {
             }
             other => panic!("unexpected: {:?}", other),
         }
+    }
+
+    #[test]
+    fn shrn_shift_is_not_swallowed_by_movi() {
+        // 0f3c84c6: shrn v6.2s, v6.2d, #4. This used to decode as `movi v6.2s,#0`
+        // because the modified-immediate check did not require immh == 0; scudo
+        // then filled its free-list with zeroed compact pointers.
+        match decode(0x0f3c84c6).unwrap() {
+            Insn::SimdShrn { q, size, imm, rn, rd } => {
+                assert!(!q);
+                assert_eq!(size, 2);
+                assert_eq!(imm, 4);
+                assert_eq!((rn, rd), (6, 6));
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
+        // 4f425460: shl v0.2d, v3.2d, #2 must stay a shift, not a movi.
+        match decode(0x4f425460).unwrap() {
+            Insn::SimdShiftImm { logical_right, size, q, imm, .. } => {
+                assert!(!logical_right);
+                assert_eq!((size, q, imm), (3, true, 2));
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
+        // 4f00e400: movi v0.2d, #0 still decodes as a broadcast immediate.
+        assert!(matches!(decode(0x6f00e400), Ok(Insn::SimdMovi { q: true, .. })));
     }
 
     #[test]

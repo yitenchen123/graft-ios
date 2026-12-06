@@ -81,7 +81,7 @@ pub fn classify(word: u32) -> Option<PassthroughStop> {
         | Insn::ShiftVar { .. }
         | Insn::AtomicRmw { .. } | Insn::SimdShiftImm { .. } | Insn::SimdRev { .. }
         | Insn::OneSrc { .. } | Insn::CondCmp { .. } | Insn::AddSubCarry { .. }
-        | Insn::Extr { .. } | Insn::SimdXtn { .. } | Insn::SimdAddlp { .. } | Insn::SimdPairOp { .. } | Insn::SimdNarrow { .. } | Insn::SimdInsGeneral { .. } | Insn::SimdMovOut { .. } | Insn::Crc32 { .. }
+        | Insn::Extr { .. } | Insn::SimdXtn { .. } | Insn::SimdShrn { .. } | Insn::SimdAddlp { .. } | Insn::SimdPairOp { .. } | Insn::SimdNarrow { .. } | Insn::SimdInsGeneral { .. } | Insn::SimdMovOut { .. } | Insn::Crc32 { .. }
         | Insn::SimdUshl { .. } | Insn::SimdAddv { .. } | Insn::SimdLdN { .. } | Insn::SimdLdStReg { .. }
         | Insn::SimdExt { .. } | Insn::SimdPerm { .. } | Insn::SimdWidenAdd { .. }
         | Insn::SimdAddpScalar { .. } | Insn::FpBin { .. } | Insn::FpUnary { .. }

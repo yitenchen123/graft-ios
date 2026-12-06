@@ -17,6 +17,11 @@ fn main() {
         graft_core::mem::WATCH_ADDR.store(a, std::sync::atomic::Ordering::Relaxed);
         eprintln!("watching writes to {a:#x}");
     }
+    let break_pc: u64 = std::env::var("GRAFT_BREAK")
+        .ok()
+        .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+        .unwrap_or(0);
+    let mut break_hits = 0u32;
     if std::env::var_os("GRAFT_WRITELOG").is_some() {
         graft_core::mem::WRITE_LOG.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -125,6 +130,33 @@ fn main() {
                 last_pc, w, linked.vm.cpu.x[0], linked.vm.cpu.x[1],
                 linked.vm.cpu.x[2], linked.vm.cpu.x[30], linked.vm.cpu.sp,
             ));
+        }
+        if break_pc != 0 && last_pc == break_pc {
+            break_hits += 1;
+            if break_hits <= 6 {
+                eprintln!("== break #{break_hits} at {last_pc:#x} ==");
+                for i in 0..31 {
+                    eprint!("x{i}={:#x} ", linked.vm.cpu.x[i]);
+                    if i % 4 == 3 {
+                        eprintln!();
+                    }
+                }
+                eprintln!("sp={:#x}", linked.vm.cpu.sp);
+                for r in [19usize, 21, 22, 24, 25] {
+                    let p = linked.vm.cpu.x[r];
+                    if p == 0 {
+                        continue;
+                    }
+                    let mut hex = String::new();
+                    for i in 0..8u64 {
+                        match linked.vm.mem.read_u64(p + i * 8) {
+                            Ok(v) => hex.push_str(&format!("+{:02x}={:016x} ", i * 8, v)),
+                            Err(_) => hex.push_str(&format!("+{:02x}=?? ", i * 8)),
+                        }
+                    }
+                    eprintln!("mem[x{r}={p:#x}]: {hex}");
+                }
+            }
         }
         match linked.vm.step() {
             Ok(()) => {}

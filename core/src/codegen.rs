@@ -203,6 +203,7 @@ pub fn native_kind_in(word: u32, mode: AddressMode) -> NativeKind {
         | Ok(Insn::AddSubCarry { .. })
         | Ok(Insn::Extr { .. })
         | Ok(Insn::SimdXtn { .. })
+        | Ok(Insn::SimdShrn { .. })
         | Ok(Insn::SimdAddlp { .. })
         | Ok(Insn::SimdPairOp { .. })
         | Ok(Insn::SimdNarrow { .. })

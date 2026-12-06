@@ -172,6 +172,29 @@
    不是"右旋后截取"。这条让 scudo 算出了未页对齐的 `MAP_FIXED` 地址。
 8. SIMD 寄存器偏移访存（`str s0, [x0, x3, lsl #2]`、`str q0, [x0, x3]`）。
 
+### 本轮修掉的解码缺陷：MOVI 吞掉 SHL/SHRN
+
+`movi` 的判定条件只比对了 `insn & 0x8f80_0400 == 0x0f00_0400`，没有要求
+`immh`（bit22..19）为 0，于是同一编码空间里的「按立即数移位」全被当成
+广播立即数：
+
+| 指令 | 编码 | 修前 | 修后 |
+|---|---|---|---|
+| `shrn v6.2s, v6.2d, #4` | `0x0f3c84c6` | `movi v6.2s, #0` | `SimdShrn{size:2, imm:4}` |
+| `shrn2 v6.4s, v16.2d, #4` | `0x4f3c8606` | `movi v6.4s, #0` | `SimdShrn{q:true}` |
+| `shl v0.2d, v3.2d, #2` | `0x4f425460` | `movi v0.2d, #garbage` | `SimdShiftImm{imm:2}` |
+
+scudo 的 `populateFreeListAndPopBlocks` 正是用这个向量化循环
+（`dup/shl/shrn/shrn2` + `stp q6,q5`）把块地址压成紧凑指针的，于是整张
+空闲表被写成 0 —— 所有块都退化成「区首地址」，`BatchGroup` 和
+`TransferBatch` 才会落在同一块上。
+
+修完后的实测变化：批次里的紧凑指针变成**合法值**（按 0x30 块大小对齐，
+全为 3 的倍数），说明 SHRN/SHL 语义已经正确；故障点从「表全 0」提前到
+`libc.so+0x64360`（`ldrh w8,[x22,#8]`，`x22=0x2d00000096`），
+`BlockList.first` 指向的仍是 `BatchGroup` 与 `TransferBatch` 共用的那一个块。
+也就是：**数据结构不再是垃圾，剩下的是批次类块「该不该还回去」的时序问题。**
+
 ### 当前卡点（已定位到「同一块被当成两个结构体」）
 
 现场：`libc.so+0x64394` 的 `strh w8,[x22,#8]` 写地址 `0x8` 触发
