@@ -18,14 +18,14 @@ Graft 的技术路线是**自己的**：`core/`（Rust 运行时内核）+ `app/
 3. **有 JIT 则 AOT+JIT** —— JIT 只做热点叠加，自检真实通过才启用。
 4. **正确性不依赖代码生成** —— 未覆盖代码落解释器/块解释器。
 
-## 当前真实状态（2026-12-05）
+## 当前真实状态（2026-12-06）
 
 ### 已就位
 
 | 组件 | 状态 |
 |---|---|
-| Rust core（`core/`，6000+ 行） | ✅ 97 单测 + 3 doc 测试；`aarch64-apple-ios` 交叉编译由 CI 验证 |
-| AArch64 解释器（`interp.rs`） | ✅ 能加载并执行真实静态 ELF，`graft_run_elf()` 回传 stdout |
+| Rust core（`core/`，1.1 万行） | ✅ 143 单测 + 3 doc 测试；`aarch64-apple-ios` 交叉编译由 CI 验证 |
+| AArch64 解释器（`interp.rs`） | ✅ 跑真实 LineageOS 24 的 `/system/bin/init`：连过 33 个库的装载与重定位，执行 4.1 万条指令 |
 | 块解释器（`blocks.rs`） | ✅ 预解码基本块 + 256 槽 L1 缓存，纯数据、零可执行内存 |
 | ELF64 加载器（`elf.rs`/`loader.rs`） | ✅ arm64-v8a；动态段解析，RELATIVE / ABS64 / GLOB_DAT / JUMP_SLOT 重定位实际应用，未定义符号 fail-closed 并可注入 `SymbolResolver` |
 | 双视图可执行内存（`xmem.rs`） | ✅ RW/RX 别名，绕过 W^X |
@@ -33,7 +33,7 @@ Graft 的技术路线是**自己的**：`core/`（Rust 运行时内核）+ `app/
 | Linux 内存 ABI（`mem.rs` / `interp.rs`） | ✅ 4 KB 页、per-page `Prot`、真实栈/brk 堆，匿名 mmap/munmap/mprotect/brk/readv/writev/lseek |
 | Linux ABI 编排（`abi/`、`guest.rs`） | ⚠️ Binder / futex / property 的数据结构与分派框架就位；真实 IPC、futex PI、clone 待补；动态符号已有 `SymbolResolver` 注入点，bionic→Darwin 表未接 |
 | APK 解析（`package.rs`） | ✅ ZIP 中央目录 + AndroidManifest 检查 |
-| EROFS 校验（`image.rs`） | ✅ 超级块校验 + 挂载计划 |
+| EROFS（`image.rs`/`vfs`） | ✅ 真实 `system.erofs`：z_erofs LZ4 压缩 inode、目录、符号链接、按路径读取 |
 | 图形协商（`graphics.rs`） | ✅ MoltenVK-only 决策 |
 | **OpenGL / GLES** | ✅ **Mesa Virgl + Zink**（真实二进制，min iOS 16） |
 | **Vulkan** | ✅ **MoltenVK only**（真实 dylib，min iOS 15，Metal 2 起） |
@@ -42,9 +42,10 @@ Graft 的技术路线是**自己的**：`core/`（Rust 运行时内核）+ `app/
 
 ### 尚未做到（诚实边界）
 
-- ❌ **进不了 Android 桌面**。zygote / ART / SurfaceFlinger 编排未接入；
-  解释器当前只覆盖 M1/M2 整数指令子集，浮点/SIMD/原子待补；
-  `clone` / `futex` / `ioctl` / `epoll` / `signal` 等 syscall 仍未实现。
+- ❌ **进不了 Android 桌面**。当前最远到 `init` 里的 scudo 初始化（4.1 万条指令，
+  `libc.so+0x64394`），卡点是批次类块被同时当成 `BatchGroup` 与 `TransferBatch`；
+  `clone` / `futex` / `ioctl` / `epoll` / `signal` 等 syscall 与 zygote/ART/SurfaceFlinger
+  编排仍未接入。细节见 ROADMAP §6、§7 的 Todo 表。
 - ❌ **内置的是占位 EROFS 镜像**（16 KB）。真实 LineageOS 24（Android 17）镜像需自建后
   经 CI 的 `image_artifact` / `image_url` 注入（见下）。
 - ❌ **沙箱无法验证真机启动**。本环境无 iOS 设备、无 Xcode；能交付的是完整源码 + CI 配方 +
