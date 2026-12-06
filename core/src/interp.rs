@@ -328,6 +328,7 @@ impl Vm {
     /// Execute exactly one instruction (fetch + decode + execute).
     pub fn step(&mut self) -> Result<(), InterpError> {
         let pc = self.cpu.pc;
+        crate::mem::WATCH_PC.store(pc, std::sync::atomic::Ordering::Relaxed);
         let insn = self.mem.fetch_u32(pc)?;
         let decoded = decode(insn)?;
         self.exec_one(decoded, pc)

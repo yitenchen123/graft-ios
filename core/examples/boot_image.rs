@@ -12,6 +12,11 @@ fn main() {
         .get(2)
         .cloned()
         .unwrap_or_else(|| "/system/bin/init".to_string());
+    if let Ok(v) = std::env::var("GRAFT_WATCH") {
+        let a = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(0);
+        graft_core::mem::WATCH_ADDR.store(a, std::sync::atomic::Ordering::Relaxed);
+        eprintln!("watching writes to {a:#x}");
+    }
     let max_steps: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(200_000);
 
     if image.is_empty() {

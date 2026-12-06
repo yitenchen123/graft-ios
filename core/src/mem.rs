@@ -496,6 +496,20 @@ impl Memory {
         check_prot: bool,
     ) -> Result<(), MemError> {
         let addr = untag(addr);
+        let watch = WATCH_ADDR.load(std::sync::atomic::Ordering::Relaxed);
+        if watch != 0 && addr <= watch && watch < addr + bytes.len() as u64 {
+            eprintln!(
+                "WATCH write {addr:#x}+{} pc={:#x} value={:#x}",
+                bytes.len(),
+                WATCH_PC.load(std::sync::atomic::Ordering::Relaxed),
+                u64::from_le_bytes({
+                    let mut b = [0u8; 8];
+                    let n = bytes.len().min(8);
+                    b[..n].copy_from_slice(&bytes[..n]);
+                    b
+                })
+            );
+        }
         if bytes.is_empty() {
             return Ok(());
         }
@@ -573,6 +587,11 @@ impl Memory {
         self.write(addr, &value.to_le_bytes())
     }
 }
+
+/// Address to trace writes to (`GRAFT_WATCH=0x...`), for diagnostics.
+pub static WATCH_ADDR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// PC of the instruction currently executing, published by the interpreter.
+pub static WATCH_PC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Strip the AArch64 pointer tag (TBI): bits 63:56 are ignored on access.
 fn untag(addr: u64) -> u64 {
