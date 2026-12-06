@@ -3,7 +3,22 @@
 按「挡住启动」→「挡住安卓应用」→「工程化」排序。每一条都写清楚**为什么**挡、**怎么验证**，
 避免下次接着猜。
 
-## 本轮结论（最新）：P1 SIMD 静默缺口全部补齐，差分 65→6
+## 本轮结论（最新）：FCVT 全族 + /proc/self/maps + 9 个 syscall，init 推进到 4262 万步
+
+延续「先把未实现的实现了」。本轮修掉三类启动路径缺口：
+1. **FCVT FP→整数全族**（32 个非向零变体未解码）——新增 `FpCvtRound`，
+   差分 0 diverged + 回归单测 `fcvtpu_rounds_toward_positive_infinity`。
+2. **`/proc/self/maps` 缺失**导致 libunwindstack 失败、init 走 reboot(bootloader)——
+   用 link map 合成真实 maps 后该 FATAL 分支消失。
+3. **9 个缺失 syscall**（mkdirat/fchmod/fchown/setpriority/getuid 族/reboot/
+   process_vm_readv/rt_tgsigqueueinfo）——ENOSYS 从 10 降到 0。
+
+完整镜像实跑从 2463 万步逐轮推进到 **42,622,591 步** `exit_group(127)`，
+rss 155MB→348MB（init 在做实质初始化）。剩余 exit(127) 是合成镜像缺
+init.rc 服务定义时 init 的主动 shutdown（reboot reason=bootloader），非解释器 bug。
+详见 ROADMAP 第十五/十六节。
+
+## 历史结论：P1 SIMD 静默缺口全部补齐，差分 65→6
 
 按「先把未实现的实现了」的指示，用 `insn_diff.py` 对 TODO P1 清单的 79 条指令
 实测，确认 **65 条真实分歧**，逐类修复后降到 6 条（余下 6 条是 Unicorn 在
@@ -24,9 +39,9 @@
 关键隐藏 bug：XTN/SADDLP 共享 key `0x0e202800`，CMLT/SMINP 共享 bits15:10
 而靠 bit10 区分——两处静默错解会污染 guest 数据而非 trap，是最危险的一类。
 
-验证：`cargo test --release` **166 单测 + 6 组集成 + doc 全绿**；完整镜像
-`GRAFT_ARGV="init second_stage" boot_image stage.erofs /system/bin/init 100000000`
-仍为 `steps=100000000 (no exit)`，卡点不变（pcre2 self-loop，与 SIMD 无关）。
+验证（历史）：`cargo test --release` **166 单测 + 6 组集成 + doc 全绿**。
+注：pcre2 self-loop 已在第十五节由 DIV mask 修复彻底解决（当时此行记录的是
+SIMD 轮次的中间状态，已过时）。当前最新状态见本节顶部「本轮结论」。
 
 ## 本轮结论（历史）：init 从 20 万步推进到 1 亿步无退出（property service 全线打通）
 

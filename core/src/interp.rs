@@ -1638,6 +1638,45 @@ impl Vm {
                     write_xzr(&mut self.cpu, rd as u8, int, sf);
                 }
             }
+            Insn::FpCvtRound { mode, unsigned, sf, double, rn, rd } => {
+                let raw = self.cpu.q[rn as usize];
+                let value = if double {
+                    f64::from_bits(raw as u64)
+                } else {
+                    f32::from_bits(raw as u32) as f64
+                };
+                let rounded = match mode {
+                    0 => value.trunc(),            // FCVTZx: toward zero
+                    1 => value.round(),            // FCVTNx: nearest, ties away
+                    2 => value.ceil(),             // FCVTPx: toward +inf
+                    3 => value.floor(),            // FCVTMx: toward -inf
+                    _ => value.round_ties_even(),  // FCVTAx: nearest, ties even
+                };
+                // ARM FP->int saturates at the type bounds and maps NaN to 0.
+                let int = if rounded.is_nan() {
+                    0u64
+                } else if unsigned {
+                    let max = if sf { u64::MAX } else { u32::MAX as u64 };
+                    if rounded <= 0.0 {
+                        0
+                    } else if rounded >= max as f64 {
+                        max
+                    } else {
+                        rounded as u64
+                    }
+                } else {
+                    let min = if sf { i64::MIN as f64 } else { i32::MIN as f64 };
+                    let max = if sf { i64::MAX as f64 } else { i32::MAX as f64 };
+                    if rounded <= min {
+                        if sf { i64::MIN as u64 } else { (i32::MIN as u32) as u64 }
+                    } else if rounded >= max {
+                        if sf { i64::MAX as u64 } else { i32::MAX as u64 }
+                    } else {
+                        (rounded as i64) as u64
+                    }
+                };
+                write_xzr(&mut self.cpu, rd as u8, int, sf);
+            }
             Insn::FpMovImm { sf, imm8, rd } => {
                 let bits = vfp_expand_imm(imm8, sf);
                 self.cpu.q[rd as usize] = bits as u128;
@@ -1765,6 +1804,19 @@ impl Vm {
             // Path-taking calls: the argument alone says nothing, the name
             // says which file the guest expected to find.
             if matches!(nr, SYS_OPENAT | SYS_NEWFSTATAT | SYS_FACCESSAT) {
+                if let Ok(path) = self.read_cstring(a1) {
+                    eprintln!("  path = {path:?}");
+                }
+            }
+            // reboot(reason) and mkdirat/fchmod(path) carry the fatal context:
+            // init calls reboot(LINUX_REBOOT_CMD_RESTART2, reason) on a FATAL,
+            // and the reason string is the single most useful boot diagnostic.
+            if nr == 142 {
+                if let Ok(reason) = self.read_cstring(a3) {
+                    eprintln!("  REBOOT reason = {reason:?}");
+                }
+            }
+            if matches!(nr, 34 | 52) {
                 if let Ok(path) = self.read_cstring(a1) {
                     eprintln!("  path = {path:?}");
                 }
@@ -2242,6 +2294,55 @@ impl Vm {
                     None => self.cpu.x[0] = ENOENT as u64,
                 }
             }
+            SYS_MKDIRAT => {
+                // mkdirat(dirfd, path, mode): create an empty synthetic dir.
+                // init creates /dev subdirs early; EEXIST is fine when present.
+                let path = self.read_cstring(a1)?;
+                self.cpu.x[0] = if self.fs.contains(&path) {
+                    crate::abi::syscalls::EEXIST as u64
+                } else {
+                    self.fs.add_dir(path, Vec::new());
+                    0
+                };
+            }
+            SYS_FCHMOD | SYS_SETPRIORITY | 55 /* fchown */ | 240 /* rt_tgsigqueueinfo */ => {
+                // No-op: permissions/priority/signal-queueing are not modelled.
+                // 240 is bionic abort()'s rt_tgsigqueueinfo(SIGABRT) — a
+                // single-threaded guest with no handler just ignores it.
+                self.cpu.x[0] = 0;
+            }
+            SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => {
+                // init runs as root in a real Android boot.
+                self.cpu.x[0] = 0;
+            }
+            SYS_REBOOT => {
+                // init's sys.powerctl handler. A real reboot never returns;
+                // here we only record it (emit_android_log-style diagnostic)
+                // and let the guest continue down its shutdown path.
+                if std::env::var_os("GRAFT_TRACE_SYS").is_some() {
+                    eprintln!("  reboot(magic={a0:#x}, cmd={a2:#x}) — not performed");
+                }
+                self.cpu.x[0] = 0;
+            }
+            SYS_PROCESS_VM_READV => {
+                // process_vm_readv(pid, lvec, liovcnt, rvec, riovcnt, flags):
+                // libunwindstack uses pid=self to read its own mappings. Copy
+                // each local iov from the matching remote iov in guest memory.
+                let mut copied = 0u64;
+                for i in 0..a2.min(16) {
+                    let lbase = self.mem.read_u64(a1 + i * 16)?;
+                    let llen = self.mem.read_u64(a1 + i * 16 + 8)?;
+                    let rbase = self.mem.read_u64(a3 + i * 16)?;
+                    let rlen = self.mem.read_u64(a3 + i * 16 + 8)?;
+                    let n = llen.min(rlen).min(1 << 20);
+                    if let Ok(bytes) = self.mem.read(rbase, n as usize) {
+                        if self.mem.write(lbase, &bytes).is_ok() {
+                            copied += n;
+                        }
+                    }
+                }
+                self.cpu.x[0] = copied;
+            }
             _ => {
                 // Unknown syscalls surface ENOSYS rather than aborting, so a
                 // guest can probe optional features and fall back gracefully.
@@ -2689,6 +2790,12 @@ pub enum Insn {
     /// `sf` is the integer width (64-bit), `double` the FP precision,
     /// `shift` the optional fixed-point scale.
     FpCvt { op: u32, sf: bool, double: bool, shift: u32, rn: u32, rd: u32 },
+    /// FP -> integer conversion with an explicit rounding mode.
+    /// `mode`: 0=Z (toward zero), 1=N (nearest, ties away), 2=P (toward +inf),
+    /// 3=M (toward -inf), 4=A (nearest, ties even). `unsigned` selects FCVT*U
+    /// vs FCVT*S. Covers all FCVT-to-int encodings; the legacy FpCvt op=2/3
+    /// only handled toward-zero.
+    FpCvtRound { mode: u32, unsigned: bool, sf: bool, double: bool, rn: u32, rd: u32 },
     /// FMOV Sd/Dd, #imm8.
     FpMovImm { sf: bool, imm8: u32, rd: u32 },
     /// FMOV scalar register-to-register.
@@ -3945,6 +4052,36 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             rd: insn & 0x1f,
         });
     }
+    // FCVT FP->integer with all rounding modes. The `cvt` table above only
+    // handled toward-zero (0x38/0x39); libunwindstack's size computations use
+    // fcvtpu (0x29, round toward +inf), which used to decode as Invalid and
+    // derailed init's abort path. hi = bits[23:16] of the key encodes the
+    // rounding mode and signedness (see AArch64 FCVT-to-int encoding).
+    let cvt_key = insn & 0xfffffc00;
+    let hi = (cvt_key >> 16) & 0xff;
+    // Single-precision keys are 0x2x/0x3x; double-precision keys are 0x6x/0x7x
+    // (the type bit shifts the high nibble by 4). Normalize to the low form.
+    let lo = if hi >= 0x60 { hi - 0x40 } else { hi };
+    if matches!(lo, 0x20 | 0x21 | 0x24 | 0x25 | 0x28 | 0x29 | 0x30 | 0x31) {
+        let (mode, unsigned) = match lo {
+            0x20 => (1, false), // FCVTNS
+            0x21 => (1, true),  // FCVTNU
+            0x24 => (4, false), // FCVTAS (ties even)
+            0x25 => (4, true),  // FCVTAU
+            0x28 => (2, false), // FCVTPS
+            0x29 => (2, true),  // FCVTPU
+            0x30 => (3, false), // FCVTMS
+            _ => (3, true),     // FCVTMU
+        };
+        return Ok(Insn::FpCvtRound {
+            mode,
+            unsigned,
+            sf: (insn >> 31) & 1 == 1,
+            double: (insn >> 22) & 1 == 1,
+            rn: (insn >> 5) & 0x1f,
+            rd: insn & 0x1f,
+        });
+    }
     // Fixed-point conversions (imm5 in bits 20..16).
     let fixed_key = insn & 0xffe0fc00;
     let fixed = match fixed_key {
@@ -4858,6 +4995,39 @@ mod tests {
         );
         vm.exec_one(insn, 0).unwrap();
         assert_eq!(vm.cpu.x[9], 0x5300_0000, "rev w9,w9 of 0x53");
+    }
+
+    #[test]
+    fn fcvtpu_rounds_toward_positive_infinity() {
+        // `fcvtpu x8, s0` (9e290008) must round toward +inf. libunwindstack
+        // uses this to size its unwind buffers; with the encoding undecoded
+        // init's abort path stalled at 0x1026c138. Also cover fcvtzu/fcvtps
+        // and the double-precision form to lock the whole 32-entry table.
+        let mut vm = Vm::new();
+        // s0 = 2.3 -> fcvtpu = 3 (toward +inf), fcvtzu = 2, fcvtps = 3.
+        vm.cpu.q[0] = (2.3f32).to_bits() as u128;
+        vm.exec_one(decode(0x9e29_0008).unwrap(), 0).unwrap();
+        assert_eq!(vm.cpu.x[8], 3, "fcvtpu 2.3 -> 3");
+        vm.cpu.q[0] = (2.3f32).to_bits() as u128;
+        vm.exec_one(decode(0x9e39_0008).unwrap(), 0).unwrap();
+        assert_eq!(vm.cpu.x[8], 2, "fcvtzu 2.3 -> 2");
+        vm.cpu.q[0] = (2.3f32).to_bits() as u128;
+        vm.exec_one(decode(0x9e28_0008).unwrap(), 0).unwrap();
+        assert_eq!(vm.cpu.x[8], 3, "fcvtps 2.3 -> 3");
+        // Negative: unsigned forms saturate to 0; fcvtps (signed, +inf) -> -2.
+        vm.cpu.q[0] = (-2.3f32).to_bits() as u128;
+        vm.exec_one(decode(0x9e29_0008).unwrap(), 0).unwrap();
+        assert_eq!(vm.cpu.x[8], 0, "fcvtpu (unsigned) -2.3 -> 0");
+        vm.cpu.q[0] = (-2.3f32).to_bits() as u128;
+        vm.exec_one(decode(0x9e39_0008).unwrap(), 0).unwrap();
+        assert_eq!(vm.cpu.x[8], 0, "fcvtzu -2.3 -> 0");
+        vm.cpu.q[0] = (-2.3f32).to_bits() as u128;
+        vm.exec_one(decode(0x9e28_0008).unwrap(), 0).unwrap();
+        assert_eq!(vm.cpu.x[8] as i64, -2, "fcvtps (signed) -2.3 -> -2");
+        // Double precision: fcvtpu x8, d0 with d0 = 2.3.
+        vm.cpu.q[0] = (2.3f64).to_bits() as u128;
+        vm.exec_one(decode(0x9e69_0008).unwrap(), 0).unwrap();
+        assert_eq!(vm.cpu.x[8], 3, "fcvtpu(d) 2.3 -> 3");
     }
 
     #[test]

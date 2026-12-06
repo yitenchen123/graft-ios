@@ -233,6 +233,7 @@ pub fn native_kind_in(word: u32, mode: AddressMode) -> NativeKind {
         | Ok(Insn::FpCmp { .. })
         | Ok(Insn::FpCvtPrec { .. })
         | Ok(Insn::FpCvt { .. })
+        | Ok(Insn::FpCvtRound { .. })
         | Ok(Insn::FpMovImm { .. })
         | Ok(Insn::FpMovReg { .. })
         | Ok(Insn::FpGp { .. }) => NativeKind::Verbatim,

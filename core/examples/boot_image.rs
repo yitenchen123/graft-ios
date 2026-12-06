@@ -214,6 +214,27 @@ fn main() {
     // init's main loop asserts ThreadCount() == 1 early on; it counts entries
     // in /proc/self/task. Provide a single-thread task dir so the count is 1.
     linked.vm.fs.add_dir("/proc/self/task", vec![("1".into(), 4 /* DT_DIR */)]);
+    // libunwindstack (used by init's abort/debuggerd path) reads
+    // /proc/self/maps to turn a PC into a module+offset. Without it the
+    // unwinder fails and init takes the reboot(bootloader) path instead of
+    // reporting the original fault. Emit one mapping per loaded object from
+    // the real link map: `start-end perms offset dev inode path`.
+    let mut maps = String::new();
+    for (i, lib) in linked.libraries.iter().enumerate() {
+        let path = if lib.soname == "<main>" {
+            program.clone()
+        } else {
+            format!("/system/lib64/{}", lib.soname)
+        };
+        maps.push_str(&format!(
+            "{:#x}-{:#x} r--p 00000000 00:00 {}     {}\n",
+            lib.base,
+            lib.base + lib.span,
+            i + 1,
+            path
+        ));
+    }
+    linked.vm.fs.add_file("/proc/self/maps", maps.into_bytes());
     println!("vm.cpu.tls={:#x} vm.tls={:#x}", linked.vm.cpu.tls, linked.vm.tls);
 
     let mut last_pc = linked.vm.cpu.pc;

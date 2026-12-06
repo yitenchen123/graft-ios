@@ -55,6 +55,17 @@ pub const SYS_MMAP: u64 = 222;
 pub const SYS_MPROTECT: u64 = 226;
 pub const SYS_CLOCK_GETTIME: u64 = 113;
 pub const SYS_GETRANDOM: u64 = 278;
+// Additional syscalls init/libunwindstack issue on the boot path. Leaving
+// these at ENOSYS makes bionic take fatal branches and the unwinder fail.
+pub const SYS_MKDIRAT: u64 = 34;
+pub const SYS_FCHMOD: u64 = 52;
+pub const SYS_SETPRIORITY: u64 = 140;
+pub const SYS_REBOOT: u64 = 142;
+pub const SYS_GETUID: u64 = 174;
+pub const SYS_GETEUID: u64 = 175;
+pub const SYS_GETGID: u64 = 176;
+pub const SYS_GETEGID: u64 = 177;
+pub const SYS_PROCESS_VM_READV: u64 = 270;
 
 // Startup-critical syscalls bionic/init issue before anything else. Without
 // these a dynamically linked Android process dies during libc initialisation.

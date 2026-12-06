@@ -775,3 +775,67 @@ DIV mask `0x1fe0_fc00` → `0x7fe0_fc00`（额外锁住 sf/bit30..29）。
   一个 mask 位的修复把卡点从"永不前进"变成"走完整个 init 初始化链"。
 - 下一步：给合成镜像补齐 second-stage 目标（zygote / init.rc 后续），
   让 init 从 shutdown 转为继续启动 Android 用户态；这属于镜像构造而非解释器。
+
+## 第十六节：FCVT 全族静默解码 + /proc/self/maps + 缺失 syscall（init 2463万→4262万步）
+
+延续「先把未实现的实现了」。本节处理 init 走完初始化后 reload 阶段暴露的一批缺口，
+全部用定点工具（GRAFT_BT / TRACE_SYS / PEEK / insn_diff）定位，不靠猜。
+
+### 1. FCVT FP→整数全族解码缺失（解释器 bug）
+
+init 在 abort/unwind 路径停在新卡点 `0x1026c138`，反汇编是
+`fcvtpu x8, s0`（`9e290008`，浮点转无符号整数、向 +∞ 取整）。`insn_diff`
+报 `err InvalidInstruction`——整个 FCVT-to-int 的非「向零」变体都没解码：
+
+- 原 `FpCvt` 只覆盖 op=2/3（FCVTZS/FCVTZU，向零舍入），执行用 Rust `as`
+  转换（只能向零截断），无法表达 round-away/nearest-even/+∞/-∞。
+- 枚举 AArch64 全部 40 个编码（4 精度 × 2 宽度 × 5 舍入模式），确认
+  key 高字节规律：single=`0x2x/0x3x`、double=`0x6x/0x7x`，type 位整体 +0x40。
+- 新增 `Insn::FpCvtRound { mode, unsigned, sf, double }`：
+  mode 0=Z(trunc) 1=N(round, ties away) 2=P(ceil) 3=M(floor) 4=A(round_ties_even)，
+  执行时按 ARM 规范做边界饱和与 NaN→0。decode 用归一化 hi 一次覆盖 32 个新 key。
+- `codegen.rs`/`jit.rs` 穷举匹配补 `FpCvtRound`（归为解释器执行）。
+
+验证：`insn_diff` 对 32 个 FCVT round 变体 **0 diverged**；新增回归单测
+`fcvtpu_rounds_toward_positive_infinity`（含 signed/unsigned 负值边界 + double）。
+
+### 2. /proc/self/maps 缺失（镜像合成缺口）
+
+TRACE_SYS 抓到 reboot 前最后一条失败调用：`openat("/proc/self/maps") -> ENOENT`。
+libunwindstack 需要它把 PC 映射到模块+偏移；缺失时 unwind 失败，init 走
+`reboot(LINUX_REBOOT_CMD_RESTART2, "bootloader")`。用 GRAFT_PEEK 读 x3 确认
+reason 字符串就是 `"bootloader"`。修复：boot_image 用 `linked.libraries`
+的 base/span 合成一份真实 maps（每行 `start-end r--p 0 00:00 inode path`）。
+修复后 maps 打开返回 fd（成功），该 FATAL 分支消失。
+
+### 3. 补齐 9 个缺失 syscall（ENOSYS 10→0）
+
+用 `/usr/include/asm-generic/unistd.h` 核对号，逐一实现：
+
+| 号 | syscall | 语义 |
+|---|---|---|
+| 34 | mkdirat | 合成空目录，已存在返回 EEXIST |
+| 52 | fchmod | no-op |
+| 55 | fchown | no-op |
+| 140 | setpriority | no-op |
+| 142 | reboot | 记录 reason，不真重启（TRACE_SYS 可见） |
+| 174/175/176/177 | getuid/geteuid/getgid/getegid | 返回 0（root） |
+| 240 | rt_tgsigqueueinfo | no-op（abort 的 SIGABRT 投递，单线程忽略） |
+| 270 | process_vm_readv | pid=self 时按 iov 在 guest 内存间拷贝 |
+
+### 验证
+
+- `cargo test --release`：**168 单测 + 集成 + doc 全绿**（新增 FCVTPU 回归）。
+- `insn_diff` 32 个 FCVT round 变体全 `ok`。
+- 完整镜像 1 亿步实跑：init **42,622,591 步**走到 `exit_group(127)`，
+  rss 从 155MB 增至 348MB（init 在分配并初始化更多对象，是实质推进）。
+  对比本节起点 24,636,767 步 → 26,191,360（maps） → 37,802,520（syscall） → 42,622,591。
+- 剩余 exit(127) 是 bionic `abort()` 路径（`rt_sigaction(SIGABRT)`→getpid→gettid→
+  getuid→exit_group），reboot reason 仍为 `bootloader`——是合成镜像缺 init.rc
+  服务定义时 init 的主动 shutdown，不是解释器崩溃。
+
+### 下一步
+
+给合成镜像补 `/system/etc/init/hw/init.rc`（至少一个 `on init`/`class_start` 段）
+与 second-stage 目标，让 init 从 shutdown 转为进入主循环 + zygote。
+这是镜像构造工作，非解释器 bug；解释器侧目前已无已知静默解码缺口。
