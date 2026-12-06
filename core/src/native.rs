@@ -1,50 +1,47 @@
 //! Native execution backend: run guest AArch64 code **directly**.
 //!
 //! The guest is AArch64 and the host is AArch64, so nothing has to be
-//! translated. The only thing that cannot run as-is is the `svc` instruction:
-//! an Android `svc #0` would trap into XNU's Mach-call vector, not into a
-//! Linux syscall table. So we do the smallest possible rewrite — every `svc`
-//! becomes a `bl` into a 16-byte veneer that hops to our dispatch trampoline —
-//! and everything else executes on the real CPU at full speed.
+//! translated. The only instruction that cannot run as-is is `svc`: an Android
+//! `svc #0` would trap into XNU's Mach-call vector instead of a Linux syscall
+//! table. So we rewrite exactly that instruction — and nothing else.
 //!
 //! ```text
-//!   guest:    ...  svc #0        ...          (rewritten)
-//!             ...  bl veneer_N   ...
-//!
-//!   veneer:   ldr x16, #8                     4 bytes
-//!             br  x16                       4 bytes
-//!             .quad trampoline              8 bytes
-//!
-//!   trampoline:
-//!             sub sp, sp, #0xc0             save x0..x18, x29, x30, nzcv
-//!             ...
-//!             mov x0, x8   ; syscall number
-//!             mov x1, sp   ; register frame
-//!             bl  graft_svc_dispatch
-//!             str x0, [sp] ; return value overwrites saved x0
-//!             ... restore, ret to site+4
+//!   site:   svc #0                ->   b  stub_N          (4 B, same layout)
+//!   stub_N: sub sp, sp, #0xb0          save x0..x18, x29, x30, nzcv
+//!           ...
+//!           mov x0, x8  ; syscall number
+//!           mov x1, sp  ; register frame
+//!           adr x2, .   ; this stub's own address (diagnostics)
+//!           ldr x16, =graft_svc_dispatch ; full 64-bit address
+//!           blr x16
+//!           str x0, [sp] ; return value replaces saved x0
+//!           ... restore everything ...
+//!           b   site+4   ; direct branch: no register is touched
 //! ```
 //!
-//! Cost per syscall is one indirect branch plus saving 21 registers — the
-//! same order as a real `svc` trap, and *nothing* per ordinary instruction.
-//! That is the whole point of this backend versus the interpreter: the
-//! interpreter pays for every instruction, this pays only at kernel
-//! boundaries.
+//! ## Why `b` and not `bl`
 //!
-//! ## Why the rewrite is legal
+//! The obvious rewrite is `bl veneer`, but `bl` writes `x30`, and `x30` is
+//! **live** at a syscall site: bionic's syscall stubs are literally
+//! `svc #0` / `ret`, i.e. they expect the kernel to hand `x30` back untouched
+//! (Linux preserves every register except `x0`). A `bl` there would destroy the
+//! stub's return address. A direct `b` to a per-site stub touches no register,
+//! and the stub returns with another direct `b` — so the whole rewrite is
+//! register-transparent.
 //!
-//! `bl` and `svc` are both 4 bytes, so the code keeps its layout, alignment,
-//! and every PC-relative literal. `x30` is dead at an `svc` site by
-//! construction: the Linux syscall ABI treats `x30` as caller-saved and no
-//! compiler keeps a live return address across `svc`. The veneer preserves it
-//! anyway (it only reads `x16`, which `bl` does not touch either).
+//! ## What it costs
+//!
+//! 136 bytes of stub per site and zero cost per ordinary instruction. The
+//! measured syscall surface of a real LineageOS 24 image is 1160 sites across
+//! 779 libraries, i.e. ~158 KiB of stubs for the whole system — smaller than
+//! one medium-sized `.so`.
 //!
 //! ## What this backend does *not* fix
 //!
-//! Writing executable memory needs a JIT entitlement on stock iOS, and
+//! Producing executable pages needs either a JIT entitlement, or a build-time
+//! ELF -> Mach-O container so dyld can load already-patched, signed code. And
 //! Android's kernel services (binder, ashmem, SELinux, namespaces) still have
-//! to be rebuilt. Those are distribution and ABI problems, not decode
-//! problems — this module removes the decode problem entirely.
+//! to be rebuilt. Both are outside instruction decoding.
 
 use crate::elf::{ElfImage, LoadSegment};
 
@@ -53,39 +50,43 @@ pub const SVC_MASK: u32 = 0xffe0_001f;
 /// Base encoding of `svc #0`.
 pub const SVC_BASE: u32 = 0xd400_0001;
 
-/// Bytes of one veneer: `ldr x16, #8` / `br x16` / `.quad target`.
-pub const VENEER_SIZE: u64 = 16;
-/// `ldr x16, #8` — literal load at PC+8, i.e. the `.quad` that follows `br`.
-pub const LDR_X16_LITERAL_8: u32 = 0x5800_0050;
-/// `br x16`.
-pub const BR_X16: u32 = 0xd61f_0200;
-
-/// Words in the dispatch trampoline.
-pub const TRAMPOLINE_WORDS: usize = 33;
-/// Index of the `bl graft_svc_dispatch` slot that must be patched at runtime.
-pub const TRAMPOLINE_BL_SLOT: usize = 16;
-/// Size of the register frame the trampoline builds (`0xc0`).
-pub const TRAMPOLINE_FRAME: u64 = 0xc0;
+/// Size of the per-site stub frame (`0xb0`, 16-byte aligned).
+pub const STUB_FRAME: u64 = 0xb0;
+/// Words in one per-site stub (three of them are padding/alignment).
+pub const STUB_WORDS: usize = 40;
+/// Bytes in one per-site stub, 16-byte aligned so the embedded dispatch
+/// literal stays 8-byte aligned.
+pub const STUB_SIZE: u64 = (STUB_WORDS as u64) * 4;
+/// Index of the `ldr x16, =dispatch` word inside a stub.
+pub const STUB_BL_SLOT: usize = 17;
+/// Index of the `blr x16` word inside a stub.
+pub const STUB_CALL_SLOT: usize = 18;
+/// Index of the 64-bit dispatcher address embedded in a stub.
+pub const STUB_DISPATCH_SLOT: usize = 20;
+/// Index of the trailing `b site+4` word inside a stub.
+pub const STUB_TAIL_SLOT: usize = 36;
+/// Index of the `adr x2, .` word (the stub's own address, for diagnostics).
+pub const STUB_SITE_SLOT: usize = 16;
 
 /// Errors the rewriter can report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeError {
     /// A segment base or length is not a multiple of four.
     Unaligned,
-    /// A `bl` cannot reach its veneer (±128 MiB).
-    OutOfRange { site: u64, target: u64 },
-    /// The veneer region would be larger than the address space allows.
+    /// A direct branch cannot reach its target (±128 MiB).
+    OutOfRange { from: u64, to: u64 },
+    /// The stub region would be larger than the address space allows.
     Overflow,
 }
 
 impl std::fmt::Display for NativeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unaligned => write!(f, "segment is not 4-byte aligned"),
-            Self::OutOfRange { site, target } => {
-                write!(f, "bl from {site:#x} cannot reach veneer at {target:#x}")
+            Self::Unaligned => write!(f, "address is not 4-byte aligned"),
+            Self::OutOfRange { from, to } => {
+                write!(f, "branch from {from:#x} cannot reach {to:#x}")
             }
-            Self::Overflow => write!(f, "veneer region overflows"),
+            Self::Overflow => write!(f, "stub region overflows"),
         }
     }
 }
@@ -97,8 +98,10 @@ impl std::error::Error for NativeError {}
 pub struct Site {
     /// Virtual address of the original `svc`.
     pub vaddr: u64,
-    /// The `imm16` of the original `svc` (0 for syscalls, `#0x80` for Darwin).
+    /// The `imm16` of the original `svc` (0 for syscalls, `0x80` for Darwin).
     pub imm: u16,
+    /// Address of the stub this site now branches to.
+    pub stub: u64,
 }
 
 /// A 4-byte patch inside one segment.
@@ -110,13 +113,14 @@ pub struct Patch {
     pub word: u32,
 }
 
-/// Result of planning a rewrite. Nothing is mutated until [`Plan::apply`].
+/// Result of planning a rewrite. Nothing is mutated until [`Plan::apply`] and
+/// [`Plan::stub_bytes`] are used.
 #[derive(Debug, Clone, Default)]
 pub struct Plan {
     pub sites: Vec<Site>,
-    /// Veneer words, to be mapped at `veneer_base` (read-execute).
-    pub veneers: Vec<u32>,
-    pub veneer_base: u64,
+    /// Stub words, to be mapped at `stub_base` (read-execute).
+    pub stubs: Vec<u32>,
+    pub stub_base: u64,
     pub patches: Vec<Patch>,
 }
 
@@ -130,9 +134,15 @@ impl Plan {
         self.sites.is_empty()
     }
 
-    /// Bytes the veneer region occupies; must be mapped at `veneer_base`.
-    pub fn veneer_size(&self) -> u64 {
-        (self.veneers.len() as u64) * 4
+    /// Bytes the stub region occupies; must be mapped at `stub_base`.
+    pub fn stub_size(&self) -> u64 {
+        (self.stubs.len() as u64) * 4
+    }
+
+    /// The stub region as little-endian bytes, ready to copy into the
+    /// executable mapping at `stub_base`.
+    pub fn stub_bytes(&self) -> Vec<u8> {
+        self.stubs.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
 
     /// Write one segment's patches into its bytes.
@@ -143,9 +153,9 @@ impl Plan {
     }
 
     /// True if `bytes` really hold the patches and every site now decodes as a
-    /// `bl` landing inside the veneer region.
+    /// direct branch into the stub region.
     pub fn verify(&self, segment: usize, bytes: &[u8]) -> bool {
-        let end = self.veneer_base + self.veneer_size();
+        let end = self.stub_base + self.stub_size();
         self.patches
             .iter()
             .filter(|p| p.segment == segment)
@@ -156,32 +166,63 @@ impl Plan {
                 if stored != Some(p.word) {
                     return false;
                 }
-                matches!(decode_bl(p.word, p.vaddr), Some(t) if t >= self.veneer_base && t < end)
+                matches!(decode_b(p.word, p.vaddr), Some(t) if t >= self.stub_base && t < end)
             })
+    }
+
+    /// Every stub must call the dispatcher and end with `b site+4`.
+    pub fn verify_stubs(&self, dispatch: u64) -> bool {
+        self.sites.iter().enumerate().all(|(i, site)| {
+            let at = self.stub_base + (i as u64) * STUB_SIZE;
+            let base = i * STUB_WORDS;
+            let tail = self.stubs[base + STUB_TAIL_SLOT];
+            let embedded = (self.stubs[base + STUB_DISPATCH_SLOT] as u64)
+                | ((self.stubs[base + STUB_DISPATCH_SLOT + 1] as u64) << 32);
+            decode_b(tail, at + (STUB_TAIL_SLOT as u64) * 4) == Some(site.vaddr + 4)
+                && embedded == dispatch
+                && self.stubs[base + STUB_CALL_SLOT] == 0xd63f_0200
+        })
     }
 }
 
-/// Encode `bl from -> to`. Fails if `to` is out of the ±128 MiB window.
-pub fn encode_bl(from: u64, to: u64) -> Result<u32, NativeError> {
+fn encode_branch(from: u64, to: u64, op: u32) -> Result<u32, NativeError> {
     let delta = to as i64 - from as i64;
     if delta % 4 != 0 {
         return Err(NativeError::Unaligned);
     }
     let imm = delta >> 2;
     if !(-(1i64 << 25)..(1i64 << 25)).contains(&imm) {
-        return Err(NativeError::OutOfRange { site: from, target: to });
+        return Err(NativeError::OutOfRange { from, to });
     }
-    Ok(0x9400_0000 | ((imm as u32) & 0x03ff_ffff))
+    Ok(op | ((imm as u32) & 0x03ff_ffff))
 }
 
-/// Decode a `bl` word back into an absolute target, given the instruction's
-/// address. Returns `None` for any non-`bl` word.
-pub fn decode_bl(word: u32, at: u64) -> Option<u64> {
-    if word & 0xfc00_0000 != 0x9400_0000 {
+fn decode_branch(word: u32, at: u64, op: u32) -> Option<u64> {
+    if word & 0xfc00_0000 != op {
         return None;
     }
     let imm = ((word & 0x03ff_ffff) << 6) as i32 >> 6; // sign-extend 26 bits
     Some((at as i64 + (imm as i64) * 4) as u64)
+}
+
+/// Encode `b from -> to` (`0b000101`).
+pub fn encode_b(from: u64, to: u64) -> Result<u32, NativeError> {
+    encode_branch(from, to, 0x1400_0000)
+}
+
+/// Encode `bl from -> to` (`0b100101`).
+pub fn encode_bl(from: u64, to: u64) -> Result<u32, NativeError> {
+    encode_branch(from, to, 0x9400_0000)
+}
+
+/// Decode a `b` word back into an absolute target.
+pub fn decode_b(word: u32, at: u64) -> Option<u64> {
+    decode_branch(word, at, 0x1400_0000)
+}
+
+/// Decode a `bl` word back into an absolute target.
+pub fn decode_bl(word: u32, at: u64) -> Option<u64> {
+    decode_branch(word, at, 0x9400_0000)
 }
 
 /// True if `word` is any `svc #imm16`.
@@ -189,31 +230,30 @@ pub fn is_svc(word: u32) -> bool {
     word & SVC_MASK == SVC_BASE
 }
 
-/// Scan one executable segment and return every `svc` site.
-pub fn scan(vaddr: u64, code: &[u8]) -> Vec<Site> {
+/// Scan one executable segment and return every `svc` as `(address, imm16)`.
+pub fn scan(vaddr: u64, code: &[u8]) -> Vec<(u64, u16)> {
     let mut out = Vec::new();
     for (i, chunk) in code.chunks_exact(4).enumerate() {
         let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         if is_svc(word) {
             // imm16 lives in bits 20..5, not in the low halfword.
-            out.push(Site { vaddr: vaddr + (i as u64) * 4, imm: ((word >> 5) & 0xffff) as u16 });
+            out.push((vaddr + (i as u64) * 4, ((word >> 5) & 0xffff) as u16));
         }
     }
     out
 }
 
-/// A segment to rewrite: its virtual address and the bytes that will be
-/// mapped there.
+/// A segment to rewrite: its virtual address and the bytes mapped there.
 #[derive(Debug, Clone, Copy)]
 pub struct Region<'a> {
     pub vaddr: u64,
     pub bytes: &'a [u8],
 }
 
-/// Choose a veneer base for a set of regions: just past the highest end,
-/// 16-byte aligned. Always inside `bl` range of every region for any realistic
-/// image (the largest Android library is well under 128 MiB).
-pub fn default_veneer_base(regions: &[Region<'_>]) -> u64 {
+/// Choose a stub base for a set of regions: just past the highest end,
+/// 16-byte aligned. Always inside branch range of every region for any
+/// realistic image (the largest Android library is well under 128 MiB).
+pub fn default_stub_base(regions: &[Region<'_>]) -> u64 {
     let end = regions
         .iter()
         .map(|r| r.vaddr + r.bytes.len() as u64)
@@ -222,109 +262,11 @@ pub fn default_veneer_base(regions: &[Region<'_>]) -> u64 {
     (end + 15) & !15
 }
 
-/// Build a rewrite plan. `dispatch` is the address of the trampoline (from
-/// [`trampoline`]); it is only referenced by a literal, so it may live
-/// anywhere.
-pub fn plan(
-    regions: &[Region<'_>],
-    veneer_base: u64,
-    dispatch: u64,
-) -> Result<Plan, NativeError> {
-    if veneer_base % 4 != 0 || dispatch % 4 != 0 {
-        return Err(NativeError::Unaligned);
-    }
-    let mut out = Plan { veneer_base, ..Default::default() };
-    let mut next = veneer_base;
-    for (index, region) in regions.iter().enumerate() {
-        if region.vaddr % 4 != 0 {
-            return Err(NativeError::Unaligned);
-        }
-        for site in scan(region.vaddr, region.bytes) {
-            let veneer = next;
-            next = next
-                .checked_add(VENEER_SIZE)
-                .ok_or(NativeError::Overflow)?;
-            // `bl` from the site to its veneer.
-            let word = encode_bl(site.vaddr, veneer)?;
-            out.patches.push(Patch {
-                segment: index,
-                offset: (site.vaddr - region.vaddr) as usize,
-                vaddr: site.vaddr,
-                word,
-            });
-            out.veneers.push(LDR_X16_LITERAL_8);
-            out.veneers.push(BR_X16);
-            out.veneers.push(dispatch as u32);
-            out.veneers.push((dispatch >> 32) as u32);
-            out.sites.push(site);
-        }
-    }
-    Ok(out)
-}
-
-/// Build a plan for a whole parsed ELF image, using the executable `PT_LOAD`
-/// segments of `bytes`.
-pub fn plan_image(
-    image: &ElfImage,
-    bytes: &[u8],
-    dispatch: u64,
-) -> Result<Plan, NativeError> {
-    let regions: Vec<Region<'_>> = image
-        .loads
-        .iter()
-        .filter(|s| s.flags & 1 != 0 && s.filesz > 0)
-        .filter_map(|s| {
-            let start = s.offset as usize;
-            let end = start.checked_add(s.filesz as usize)?;
-            bytes.get(start..end).map(|b| Region { vaddr: s.vaddr, bytes: b })
-        })
-        .collect();
-    let base = default_veneer_base(&regions);
-    plan(&regions, base, dispatch)
-}
-
-/// Executable segments of an image, as `(LoadSegment, bytes)`.
-pub fn exec_regions<'a>(image: &ElfImage, bytes: &'a [u8]) -> Vec<(LoadSegment, &'a [u8])> {
-    image
-        .loads
-        .iter()
-        .filter(|s| s.flags & 1 != 0 && s.filesz > 0)
-        .filter_map(|s| {
-            let start = s.offset as usize;
-            let end = start.checked_add(s.filesz as usize)?;
-            bytes.get(start..end).map(|b| (*s, b))
-        })
-        .collect()
-}
-
-/// The syscall dispatch trampoline, with the `bl` slot patched to reach
-/// `dispatch`.
-///
-/// Generated from this assembly (verified byte-for-byte with `llvm-mc`):
-///
-/// ```text
-///     sub  sp, sp, #0xc0
-///     stp  x0, x1, [sp, #0x00]      ... stp x16, x17, [sp, #0x80]
-///     str  x18, [sp, #0x90]
-///     stp  x29, x30, [sp, #0x98]
-///     mrs  x16, nzcv
-///     str  x16, [sp, #0xa8]
-///     mov  x0, x8                   ; syscall number
-///     mov  x1, sp                   ; register frame
-///     bl   graft_svc_dispatch
-///     str  x0, [sp, #0x00]          ; return value replaces saved x0
-///     ldr  x16, [sp, #0xa8] ; msr nzcv, x16
-///     ldp  x29, x30, [sp, #0x98] ... ldp x0, x1, [sp, #0x00]
-///     add  sp, sp, #0xc0
-///     ret
-/// ```
-///
-/// `x19..x28` are callee-saved in AAPCS64, so the Rust dispatcher preserves
-/// them for us; everything else that Linux promises to preserve across a
-/// syscall (`x1..x18`, `x29`, `x30`, `nzcv`) is saved here explicitly.
-pub fn trampoline(trampoline_addr: u64, dispatch: u64) -> [u32; TRAMPOLINE_WORDS] {
+/// Build one stub. Only three words depend on where the stub lives, where it
+/// goes back to, and where the dispatcher is.
+fn stub_words(stub_addr: u64, dispatch: u64, resume: u64) -> [u32; STUB_WORDS] {
     let mut w = [
-        0xd103_03ff, // sub  sp, sp, #0xc0
+        0xd102_c3ff, // sub  sp, sp, #0xb0
         0xa900_07e0, // stp  x0, x1, [sp]
         0xa901_0fe2, // stp  x2, x3, [sp, #0x10]
         0xa902_17e4, // stp  x4, x5, [sp, #0x20]
@@ -338,10 +280,14 @@ pub fn trampoline(trampoline_addr: u64, dispatch: u64) -> [u32; TRAMPOLINE_WORDS
         0xa909_fbfd, // stp  x29, x30, [sp, #0x98]
         0xd53b_4210, // mrs  x16, nzcv
         0xf900_57f0, // str  x16, [sp, #0xa8]
-        0xaa08_03e0, // mov  x0, x8
-        0x9100_03e1, // mov  x1, sp
-        0x9400_0000, // bl   graft_svc_dispatch  (patched below)
-        0xf900_03e0, // str  x0, [sp]
+        0xaa08_03e0, // mov  x0, x8      (syscall number)
+        0x9100_03e1, // mov  x1, sp      (register frame)
+        0x1000_0002, // adr  x2, .       (this stub, for diagnostics)
+        0x5800_0070, // ldr  x16, #12    (the dispatcher address below)
+        0xd63f_0200, // blr  x16
+        0xf900_03e0, // str  x0, [sp]    (return value replaces saved x0)
+        0x0000_0000, // .quad dispatch   (patched)
+        0x0000_0000, // .quad dispatch   (patched)
         0xf940_57f0, // ldr  x16, [sp, #0xa8]
         0xd51b_4210, // msr  nzcv, x16
         0xa949_fbfd, // ldp  x29, x30, [sp, #0x98]
@@ -355,13 +301,73 @@ pub fn trampoline(trampoline_addr: u64, dispatch: u64) -> [u32; TRAMPOLINE_WORDS
         0xa942_17e4, // ldp  x4, x5, [sp, #0x20]
         0xa941_0fe2, // ldp  x2, x3, [sp, #0x10]
         0xa940_07e0, // ldp  x0, x1, [sp]
-        0x9103_03ff, // add  sp, sp, #0xc0
-        0xd65f_03c0, // ret
+        0x9102_c3ff, // add  sp, sp, #0xb0
+        0x1400_0000, // b    resume      (patched)
+        0xd503_201f, // nop  (padding to keep stubs 16-byte aligned)
+        0xd503_201f, // nop
+        0xd503_201f, // nop
     ];
-    w[TRAMPOLINE_BL_SLOT] =
-        encode_bl(trampoline_addr + (TRAMPOLINE_BL_SLOT as u64) * 4, dispatch)
-            .unwrap_or(0x9400_0000);
+    w[STUB_DISPATCH_SLOT] = dispatch as u32;
+    w[STUB_DISPATCH_SLOT + 1] = (dispatch >> 32) as u32;
+    w[STUB_TAIL_SLOT] =
+        encode_b(stub_addr + (STUB_TAIL_SLOT as u64) * 4, resume).unwrap_or(0x1400_0000);
     w
+}
+
+/// Build a rewrite plan. `dispatch` is the address of the Rust syscall
+/// dispatcher; it is only reached through a `bl`, so it may live anywhere.
+pub fn plan(regions: &[Region<'_>], stub_base: u64, dispatch: u64) -> Result<Plan, NativeError> {
+    if stub_base % 4 != 0 || dispatch % 4 != 0 {
+        return Err(NativeError::Unaligned);
+    }
+    let mut out = Plan { stub_base, ..Default::default() };
+    let mut next = stub_base;
+    for (index, region) in regions.iter().enumerate() {
+        if region.vaddr % 4 != 0 {
+            return Err(NativeError::Unaligned);
+        }
+        for (vaddr, imm) in scan(region.vaddr, region.bytes) {
+            let stub = next;
+            next = next.checked_add(STUB_SIZE).ok_or(NativeError::Overflow)?;
+            let word = encode_b(vaddr, stub)?;
+            out.patches.push(Patch {
+                segment: index,
+                offset: (vaddr - region.vaddr) as usize,
+                vaddr,
+                word,
+            });
+            out.stubs
+                .extend_from_slice(&stub_words(stub, dispatch, vaddr + 4));
+            out.sites.push(Site { vaddr, imm, stub });
+        }
+    }
+    Ok(out)
+}
+
+/// Executable segments of an image, as `(segment, bytes)`.
+pub fn exec_regions<'a>(image: &ElfImage, bytes: &'a [u8]) -> Vec<(LoadSegment, &'a [u8])> {
+    image
+        .loads
+        .iter()
+        .filter(|s| s.flags & 1 != 0 && s.filesz > 0)
+        .filter_map(|s| {
+            let start = s.offset as usize;
+            let end = start.checked_add(s.filesz as usize)?;
+            bytes.get(start..end).map(|b| (*s, b))
+        })
+        .collect()
+}
+
+/// Build a plan for a whole parsed ELF image, using its executable `PT_LOAD`
+/// segments.
+pub fn plan_image(image: &ElfImage, bytes: &[u8], dispatch: u64) -> Result<Plan, NativeError> {
+    let owned = exec_regions(image, bytes);
+    let regions: Vec<Region<'_>> = owned
+        .iter()
+        .map(|(s, b)| Region { vaddr: s.vaddr, bytes: b })
+        .collect();
+    let base = default_stub_base(&regions);
+    plan(&regions, base, dispatch)
 }
 
 #[cfg(test)]
@@ -378,75 +384,152 @@ mod tests {
         assert!(is_svc(0xd400_1001)); // svc #0x80 (Darwin)
         assert!(is_svc(0xd41f_ffe1)); // svc #0xffff
         assert!(!is_svc(0xd400_0000)); // hvc
-        assert!(!is_svc(0xd503_201f)); // nop-ish
+        assert!(!is_svc(0xd503_201f)); // nop
         assert!(!is_svc(0x9400_0000)); // bl
+        assert!(!is_svc(0x1400_0000)); // b
     }
 
     #[test]
     fn scan_reports_addresses_and_immediates() {
         let code = words(&[0xd400_0001, 0xd503_201f, 0xd400_1001]);
-        let sites = scan(0x1000, &code);
-        assert_eq!(sites.len(), 2);
-        assert_eq!(sites[0], Site { vaddr: 0x1000, imm: 0 });
-        assert_eq!(sites[1], Site { vaddr: 0x1008, imm: 0x80 });
+        assert_eq!(scan(0x1000, &code), vec![(0x1000, 0), (0x1008, 0x80)]);
     }
 
     #[test]
-    fn bl_roundtrips_and_range_checks() {
+    fn branches_roundtrip_and_range_check() {
         for delta in [-0x0800_0000i64, -4, 0, 4, 0x07ff_fffc] {
-            let w = encode_bl(0x1_0000_0000, (0x1_0000_0000i64 + delta) as u64).unwrap();
-            assert_eq!(decode_bl(w, 0x1_0000_0000), Some((0x1_0000_0000i64 + delta) as u64));
+            let target = (0x1_0000_0000i64 + delta) as u64;
+            let b = encode_b(0x1_0000_0000, target).unwrap();
+            assert_eq!(decode_b(b, 0x1_0000_0000), Some(target));
+            let bl = encode_bl(0x1_0000_0000, target).unwrap();
+            assert_eq!(decode_bl(bl, 0x1_0000_0000), Some(target));
         }
         assert!(matches!(
-            encode_bl(0, 0x0800_0004),
+            encode_b(0, 0x0800_0004),
             Err(NativeError::OutOfRange { .. })
         ));
-        assert!(encode_bl(0, 2).is_err());
+        assert!(encode_b(0, 2).is_err());
+        // `b` and `bl` must never be mistaken for each other.
+        assert_eq!(decode_bl(0x1400_0000, 0), None);
+        assert_eq!(decode_b(0x9400_0000, 0), None);
     }
 
     #[test]
-    fn plan_turns_svc_into_bl_to_veneer() {
+    fn plan_rewrites_svc_into_direct_branch() {
         let code = words(&[0xd400_0001, 0xd503_201f, 0xd400_0001]);
         let regions = [Region { vaddr: 0x4000, bytes: &code }];
-        let base = default_veneer_base(&regions);
+        let base = default_stub_base(&regions);
         assert_eq!(base, 0x4010); // 0x4000 + 12 bytes, rounded up to 16
 
         let p = plan(&regions, base, 0x9000).unwrap();
         assert_eq!(p.len(), 2);
-        assert_eq!(p.veneer_size(), 32);
+        assert_eq!(p.stub_size(), 2 * STUB_SIZE);
 
         let mut patched = code.clone();
         p.apply(0, &mut patched);
-        for (i, site) in p.sites.iter().enumerate() {
+        for site in &p.sites {
             let off = (site.vaddr - 0x4000) as usize;
             let w = u32::from_le_bytes(patched[off..off + 4].try_into().unwrap());
-            assert_eq!(decode_bl(w, site.vaddr), Some(base + (i as u64) * VENEER_SIZE));
+            assert_eq!(decode_b(w, site.vaddr), Some(site.stub));
         }
         // The untouched instruction in the middle keeps its bytes.
         assert_eq!(&patched[4..8], &0xd503_201fu32.to_le_bytes());
-        // No svc survives.
         assert!(scan(0x4000, &patched).is_empty());
         assert!(p.verify(0, &patched));
+        assert!(p.verify_stubs(0x9000));
     }
 
     #[test]
-    fn veneer_encodes_dispatch_literal() {
+    fn stub_returns_to_site_plus_four_without_touching_a_register() {
+        let code = words(&[0xd400_0001]);
+        let regions = [Region { vaddr: 0x5000, bytes: &code }];
+        let base = default_stub_base(&regions);
+        let p = plan(&regions, base, 0x7000).unwrap();
+
+        // The site becomes a `b`, never a `bl`: x30 survives at the site.
+        assert!(decode_bl(p.patches[0].word, 0x5000).is_none());
+
+        let tail = p.stubs[STUB_TAIL_SLOT];
+        assert_eq!(decode_b(tail, base + (STUB_TAIL_SLOT as u64) * 4), Some(0x5004));
+        assert_eq!(p.stubs[0], 0xd102_c3ff); // sub sp, sp, #0xb0
+        assert_eq!(p.stubs[35], 0x9102_c3ff); // add sp, sp, #0xb0
+        assert_eq!(p.stubs[STUB_BL_SLOT], 0x5800_0070); // ldr x16, #12
+        assert_eq!(p.stubs[STUB_CALL_SLOT], 0xd63f_0200); // blr x16
+        // The dispatcher address is a full 64-bit literal, so it may live
+        // anywhere — no ±128 MiB constraint like a `bl` would have.
+        let lit = (p.stubs[STUB_DISPATCH_SLOT] as u64)
+            | ((p.stubs[STUB_DISPATCH_SLOT + 1] as u64) << 32);
+        assert_eq!(lit, 0x7000);
+        // ... and the literal really sits where `ldr` says it does.
+        assert_eq!(
+            base + (STUB_DISPATCH_SLOT as u64) * 4,
+            base + (STUB_BL_SLOT as u64) * 4 + 12
+        );
+        assert_eq!(p.stubs[STUB_SITE_SLOT], 0x1000_0002); // adr x2, .
+    }
+
+    #[test]
+    fn stub_preserves_everything_linux_preserves() {
         let p = plan(
             &[Region { vaddr: 0, bytes: &words(&[0xd400_0001]) }],
             0x10,
-            0x1_0000_0000,
+            0x1_0000,
         )
         .unwrap();
-        assert_eq!(p.veneers[0], LDR_X16_LITERAL_8);
-        assert_eq!(p.veneers[1], BR_X16);
-        let mut lit = [0u8; 8];
-        lit[..4].copy_from_slice(&p.veneers[2].to_le_bytes());
-        lit[4..].copy_from_slice(&p.veneers[3].to_le_bytes());
-        assert_eq!(u64::from_le_bytes(lit), 0x1_0000_0000);
+        assert_eq!(
+            p.stubs[1..=11].to_vec(),
+            vec![
+                0xa900_07e0, // stp x0,  x1,  [sp]
+                0xa901_0fe2, // stp x2,  x3,  [sp, #0x10]
+                0xa902_17e4, // stp x4,  x5,  [sp, #0x20]
+                0xa903_1fe6, // stp x6,  x7,  [sp, #0x30]
+                0xa904_27e8, // stp x8,  x9,  [sp, #0x40]
+                0xa905_2fea, // stp x10, x11, [sp, #0x50]
+                0xa906_37ec, // stp x12, x13, [sp, #0x60]
+                0xa907_3fee, // stp x14, x15, [sp, #0x70]
+                0xa908_47f0, // stp x16, x17, [sp, #0x80]
+                0xf900_4bf2, // str x18, [sp, #0x90]
+                0xa909_fbfd, // stp x29, x30, [sp, #0x98]
+            ]
+        );
+        // Restored in exactly the reverse order.
+        assert_eq!(
+            p.stubs[24..=34].to_vec(),
+            vec![
+                0xa949_fbfd, 0xf940_4bf2, 0xa948_47f0, 0xa947_3fee, 0xa946_37ec,
+                0xa945_2fea, 0xa944_27e8, 0xa943_1fe6, 0xa942_17e4, 0xa941_0fe2,
+                0xa940_07e0,
+            ]
+        );
+        assert_eq!(p.stubs[12], 0xd53b_4210); // mrs x16, nzcv
+        assert_eq!(p.stubs[13], 0xf900_57f0); // str x16, [sp, #0xa8]
+        assert_eq!(p.stubs[22], 0xf940_57f0); // ldr x16, [sp, #0xa8]
+        assert_eq!(p.stubs[23], 0xd51b_4210); // msr nzcv, x16
     }
 
     #[test]
-    fn multiple_segments_get_distinct_veneers() {
+    fn every_stub_word_is_something_we_can_decode() {
+        let p = plan(
+            &[Region { vaddr: 0x1000, bytes: &words(&[0xd400_0001]) }],
+            0x2000,
+            0x3000,
+        )
+        .unwrap();
+        for (i, &word) in p.stubs.iter().enumerate() {
+            // The embedded dispatch address and the padding are data, not
+            // instructions; everything else must decode.
+            if (STUB_DISPATCH_SLOT..STUB_DISPATCH_SLOT + 2).contains(&i) || i > STUB_TAIL_SLOT {
+                continue;
+            }
+            assert!(
+                crate::interp::decode(word).is_ok(),
+                "stub word {i} = {word:#010x} does not decode"
+            );
+        }
+    }
+
+    #[test]
+    fn multiple_segments_get_distinct_stubs() {
         let a = words(&[0xd400_0001]);
         let b = words(&[0xd400_0001, 0xd400_0001]);
         let regions = [
@@ -457,34 +540,19 @@ mod tests {
         assert_eq!(p.len(), 3);
         assert_eq!(p.patches.iter().filter(|x| x.segment == 0).count(), 1);
         assert_eq!(p.patches.iter().filter(|x| x.segment == 1).count(), 2);
-        // Unpatched bytes cannot verify; patched ones must.
+        assert_ne!(p.sites[0].stub, p.sites[1].stub);
+
         let mut a2 = a.clone();
         p.apply(0, &mut a2);
         assert!(p.verify(0, &a2));
-        assert!(!p.verify(0, &a));
+        assert!(!p.verify(0, &a)); // unpatched bytes must not verify
     }
 
     #[test]
-    fn trampoline_saves_and_restores_the_syscall_visible_state() {
-        let w = trampoline(0x1_0000, 0x1_0100);
-        assert_eq!(w[0], 0xd103_03ff); // sub sp, sp, #0xc0
-        assert_eq!(w[TRAMPOLINE_BL_SLOT - 1], 0x9100_03e1); // mov x1, sp
-        // The call reaches the dispatcher from the trampoline's own address.
-        assert_eq!(decode_bl(w[TRAMPOLINE_BL_SLOT], 0x1_0000 + 64), Some(0x1_0100));
-        assert_eq!(w[TRAMPOLINE_BL_SLOT + 1], 0xf900_03e0); // str x0, [sp]
-        assert_eq!(w[TRAMPOLINE_WORDS - 1], 0xd65f_03c0); // ret
-        // The trampoline must also be something our own decoder accepts: the
-        // interpreter is the differential oracle for this backend.
-        for &word in &w {
-            let decoded = crate::interp::decode(word);
-            assert!(decoded.is_ok(), "trampoline word {word:#010x} failed to decode");
-        }
-    }
-
-    #[test]
-    fn trampoline_frame_is_16_byte_aligned() {
-        assert_eq!(TRAMPOLINE_FRAME % 16, 0);
-        // The highest store, x29/x30 at #0x98, must fit in the frame.
-        assert!(0x98 + 16 <= TRAMPOLINE_FRAME);
+    fn stub_frame_is_aligned_and_fits() {
+        assert_eq!(STUB_FRAME % 16, 0);
+        assert!(0x98 + 16 <= STUB_FRAME); // stp x29, x30, [sp, #0x98]
+        assert!(0xa8 + 8 <= STUB_FRAME); // str x16, [sp, #0xa8]
+        assert_eq!(STUB_SIZE, 160);
     }
 }

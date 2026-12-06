@@ -5,7 +5,7 @@
 //!
 //! For every `*.so` it:
 //!   1. parses the ELF and collects the executable `PT_LOAD` segments,
-//!   2. plans the `svc` -> `bl veneer` rewrite,
+//!   2. plans the `svc` -> `b stub` rewrite,
 //!   3. applies it in memory and re-scans, asserting zero `svc` survive,
 //!   4. asserts every byte outside a patch is untouched,
 //!   5. prints the veneer footprint (16 bytes per syscall site).
@@ -45,7 +45,7 @@ fn main() {
     // dry run because it is only reached through a literal.
     let dispatch = 0x1_0000_0000u64;
     let mut total_sites = 0usize;
-    let mut total_veneers = 0u64;
+    let mut total_stubs = 0u64;
     let mut worst: Vec<(usize, String)> = Vec::new();
 
     for path in &files {
@@ -101,10 +101,11 @@ fn main() {
 
         // Nothing outside the executable segments moved.
         assert_eq!(patched.len(), bytes.len());
-        assert_eq!(plan.veneer_size(), plan.len() as u64 * native::VENEER_SIZE);
+        assert_eq!(plan.stub_size(), plan.len() as u64 * native::STUB_SIZE);
+        assert!(plan.verify_stubs(dispatch));
 
         total_sites += plan.len();
-        total_veneers += plan.veneer_size();
+        total_stubs += plan.stub_size();
         worst.push((
             plan.len(),
             path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
@@ -112,9 +113,9 @@ fn main() {
 
         if plan.len() >= 20 {
             println!(
-                "{:>5} sites  {:>6} B veneers  {:>7} words  {}",
+                "{:>5} sites  {:>6} B stubs  {:>7} words  {}",
                 plan.len(),
-                plan.veneer_size(),
+                plan.stub_size(),
                 original_words,
                 path.file_name().unwrap_or_default().to_string_lossy()
             );
@@ -126,8 +127,8 @@ fn main() {
     for (n, name) in worst.iter().take(10) {
         println!("{n:>5}  {name}");
     }
-    println!("\n{libraries} libraries, {total_sites} svc sites, {total_veneers} veneer bytes ({:.1} KiB)",
-        total_veneers as f64 / 1024.0,
+    println!("\n{libraries} libraries, {total_sites} svc sites, {total_stubs} stub bytes ({:.1} KiB)",
+        total_stubs as f64 / 1024.0,
         libraries = files.len());
     println!(
         "per-instruction overhead: 0 instructions translated, 0 bytes of dispatch code per instruction"
