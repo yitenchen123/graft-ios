@@ -545,3 +545,46 @@ if op != 0b1001 { self.mem.write(addr, &new.to_le_bytes()[..n])?; }  // ✗ 又�
 `init` 卡在 libc++ 的 `std::condition_variable` 上，等一个由另一线程完成的事件，
 而整个模拟过程 `clone` 一次都没被调用。这不是指令语义问题，
 是**缺少线程模型**。`TODO.md` 的 P0 已经按这个重新写了。
+
+---
+
+## 第十二节：Logical (immediate) 的 Rn=31 —— bad_alloc 那堵墙也倒了（本轮）
+
+上一节收尾时把卡点判成「缺线程模型、condition_variable 等 signal」。继续往下推后
+发现那是**误判**：真正让 init 退出的是 `std::bad_alloc`，不是 futex 阻塞。
+
+### 定位链（可复现）
+
+1. `GRAFT_TRACE_OUT` 导出全部 81,352 步的 PC + 寄存器。
+2. 在 trace 里搜 `malloc(0x2ffffff6d00030)` 的巨大值，第一次出现在 step 68221，
+   由 step 68220 的 `lsl x0, x8, #3`（libbase.so+0x19638）算出。
+3. `x8` 在前面十几步一路膨胀：`0xffffffcf0002 → 0x1ffffff9e0002 → 0x5fffffeda0006`。
+4. capstone/objdump 反汇编 `0x100195c4` 的 `b201f3e9`，是 `mov x9, #0xaaaaaaaaaaaaaaaa`
+   （`orr x9, xzr, #imm` 的别名，Rn=31）。trace 里 x9 却是 `0xaaaaffffffefefea`——
+   正好等于 `SP | 0xaaaa...`，SP 当时是 `0x7fffffefefe0`。
+
+### 根因与修复
+
+`Insn::LogicalImm` 用 `read_reg()` 读 Rn，把 31 当成了 SP。ARM 规范中
+**Logical (immediate) 的 31 是 XZR（常量 0）**。改成 `read_xzr()` 后：
+
+- x9 变成纯 `0xaaaa...aa`，除法链和 `lsl #3` 得到正常容量，巨大 malloc 消失。
+- `Add/Sub (immediate)` 的 Rn=31 **确实**是 SP，保持在 `read_reg()`——两类指令
+  语义不同，这是本次最容易再次踩坑的地方。
+
+### 验证
+
+- 回归测试 `logical_immediate_rn31_is_xzr_not_sp`：置 SP 为非零，断言结果 == 纯 mask。
+- `cargo test --release`：163 + 10 全绿。
+- `insn_diff.py`：关键编码 `b201f3e9` 0 分歧；1440 条 logical-immediate 混合编码中
+  360 条是 Unicorn 拒收的非法编码，其余无真实字段分歧。
+- init 从 81,352 步（`bad_alloc` 退出）推进到 **200,000 步无退出**，中途持续做真实
+  工作：读 SELinux 策略、`write` 到 `/proc/1/oom_score_adj`、创建 `/dev/.booting`、
+  周期性 mmap。
+
+### 现在的卡点（非阻塞）
+
+`0x10018cf4..0x10018d2c`（libbase）是高频热循环——`std::string` 拼接 + TLS
+（`mrs tpidr_el0`），每次 scudo mmap 后记录日志。mmap 地址仍在增长、文件陆续被读，
+**不是死循环**。下一步加大 step 预算，看是否出现 `openat /system/etc/init/hw/init.rc`
+或 property service 初始化；真正的下一堵墙大概率仍是 P2 的单线程 futex。
