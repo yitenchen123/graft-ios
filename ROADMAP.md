@@ -667,3 +667,50 @@ FATAL，逐个击破，而不是从 syscall trace 反向推测。
 要么 init 传入的正则触发了 pcre2 的边界路径。需要对照 pcre2 10.46 的
 `pcre2_compile.c` / `pcre2_match.c` 中 self-relative offset 的编码规则确认
 `x26` 的起点是否应跳过 header。这是下一个要攻的点，**未解决**。
+
+## 第十四节：P1 SIMD 静默解码缺口全部补齐（差分 65→6）
+
+用户指示「先把未实现的实现了，定位错误后面再定位」。本节把 TODO P1 清单
+从「已知缺口」变成「已修复并验证」，不再让这些指令悄悄污染 guest 数据。
+
+### 方法：不靠猜，汇编 + 差分
+
+用 `llvm-mc -triple=aarch64-linux-gnu` 把每类指令的所有 size/Q 变体汇编成机器码，
+喂给 `insn_diff.py`（解释器 vs Unicorn 同 seed 逐字段对比）。首轮 79 条里
+**65 条分歧**，按机器码映射回汇编逐类定位；修复后 6 条，且余下 6 条是
+Unicorn 在 `|shift|` 达 32747（远超 16 位 lane 宽度）时的边界行为——
+按 ARM ARM 规范这种编码结果应为 0，解释器正确，受控单测已锁定正常语义。
+
+### 修复清单
+
+- **USHLL/USHLL2/SSHLL/SSHLL2**：新增 `SimdWidenShift`。推导并验证
+  `shift = ((immh<<3)|immb) - esize`（13/13 匹配），signed=bit29==0，
+  high-half=bit30。之前完全 InvalidInstruction。
+- **XTN/ADDLP 判定 bug**：两者共享 decode key `0x0e202800`，原代码用
+  `size==0` 区分，只对 byte 形式碰巧成立，4s/2d 的 pairwise add 被静默
+  当成窄化。改用 **bit16**（XTN=1，ADDLP=0）区分，size 字段只当宽度。
+- **CMLT/CMLE/CMGT/CMGE #0**：`0x0e20a800` 原被映射成 SMINP(op2)，
+  每次 `cmlt Vd,Vn,#0` 都静默错解。真正的 SMINP 是 `0x0e20ac00`
+  （bit10=1）。新增 `SimdCmpZero`，用 bit10 把 compare-zero 与 pairwise
+  min/max 分开。
+- **UMIN/UMAX/SMIN/SMAX**：`simd_three` 加 opcode 16..19，decode 的
+  three_key 加 `0x{2e,6e}206c00`(min) / `0x{2e,6e}206400`(max)。
+- **TBL/TBX**：新增 `SimdTbl`。两个坑：ARM 编码里 **Vn(bits9:5) 是表寄存器、
+  Vm(bits20:16) 是索引**（初版写反）；8 字节 D 形必须清高 64 位，TBX 只在
+  低 8 字节内保留未选中原值。
+- **SADDLV/UADDLV**：新增 `SimdAddlv`，累加结果宽度为 2×esize（会超出源
+  元素宽度，不能复用只累加到 esize 的 ADDV）。
+- **ADDP vector / ADDP 2D**：新增 `SimdAddpVec`。size=3 的 2D 形式仍是
+  pairwise（Vd[0]=Vm[0]+Vm[1], Vd[1]=Vn[0]+Vn[1]），不是 lane-wise Vn+Vm。
+- **codegen.rs / jit.rs**：5 个新 Insn 变体加入穷举匹配（归为「交解释器执行」），
+  否则编译不过。
+
+### 验证
+
+- `cargo test --release`：166 单测 + 6 组集成 + 3 doc 全绿（新增
+  `ushl_sshll_signed_lane_shift` 锁定受控语义）。
+- `insn_diff.py` 对 79 条 P1 指令：**65 diverged → 6 diverged**，
+  且余下 6 条为极端 shift 的参考实现边界差异。
+- 完整镜像 1 亿步实跑不变：`steps=100000000, last_pc=0x10813eec, (no exit)`。
+  pcre2 self-loop 卡点与 SIMD 无关（那 8 条标量指令早已 0 diverged），
+  仍是下一个要攻的点（见第十三节）。

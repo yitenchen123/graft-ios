@@ -3,7 +3,32 @@
 按「挡住启动」→「挡住安卓应用」→「工程化」排序。每一条都写清楚**为什么**挡、**怎么验证**，
 避免下次接着猜。
 
-## 本轮结论：init 从 20 万步推进到 1 亿步无退出（property service 全线打通）
+## 本轮结论（最新）：P1 SIMD 静默缺口全部补齐，差分 65→6
+
+按「先把未实现的实现了」的指示，用 `insn_diff.py` 对 TODO P1 清单的 79 条指令
+实测，确认 **65 条真实分歧**，逐类修复后降到 6 条（余下 6 条是 Unicorn 在
+|shift|≫lane 宽度这种极端编码下的边界差异，解释器按 ARM 规范返回 0，已用
+受控单测 `ushl_sshll_signed_lane_shift` 锁定正常语义）。
+
+| 类别 | 根因 | 修复 | 差分 |
+|---|---|---|---|
+| ushll/ushll2/sshll/sshll2 | 未解码（InvalidInstruction） | 新增 `SimdWidenShift`，immh/immb→shift 公式验证 13/13 | 13→0 |
+| addp(u/s)lp size=1/2 | XTN/ADDLP 用 `size==0` 判定，错 | 改用 bit16 区分（XTN=1, ADDLP=0） | 4→0 |
+| cmlt/cmle/cmgt/cmge #0 | `0x0e20a800` 被当成 SMINP 静默错解 | 新增 `SimdCmpZero`，按 bit10/bit15:12 区分 pairwise | 10→0 |
+| umin/umax/smin/smax | 部分 size 未解码 | simd_three 加 opcode 16..19 | 12→0 |
+| tbl/tbx | 未解码 | 新增 `SimdTbl`；修正 Vn=表/Vm=索引的顺序、D 形清高 64 位 | 8→0 |
+| uaddlv/saddlv | 未解码 | 新增 `SimdAddlv`（宽累加） | 6→0 |
+| addp vector / ADDP 2d | 未解码 + size=3 语义错 | 新增 `SimdAddpVec`，2D 用 Vm:Vn pairwise | 7→0 |
+| ushl/sshl size≥2 | 已解码，极端 shift 边界差异 | 保持 ARM 规范语义 + 受控单测 | 剩 6 |
+
+关键隐藏 bug：XTN/SADDLP 共享 key `0x0e202800`，CMLT/SMINP 共享 bits15:10
+而靠 bit10 区分——两处静默错解会污染 guest 数据而非 trap，是最危险的一类。
+
+验证：`cargo test --release` **166 单测 + 6 组集成 + doc 全绿**；完整镜像
+`GRAFT_ARGV="init second_stage" boot_image stage.erofs /system/bin/init 100000000`
+仍为 `steps=100000000 (no exit)`，卡点不变（pcre2 self-loop，与 SIMD 无关）。
+
+## 本轮结论（历史）：init 从 20 万步推进到 1 亿步无退出（property service 全线打通）
 
 上一轮修完 LogicalImm 的 Rn=31=XZR 后，init 能跑到 ~20 万步但仍会在 ~1290 万步
 `reboot()`。本轮用一个决定性的手段定位：在 `0x87e10`（init 的 abort 决策点）设

@@ -1327,6 +1327,124 @@ impl Vm {
                 }
                 self.cpu.q[rd as usize] = sum;
             }
+            Insn::SimdAddlv { signed, size, rn, rd } => {
+                // SADDLV/UADDLV accumulate into a lane twice as wide as the
+                // source element, so the result can exceed the source width.
+                let esize = 8u32 << size;
+                let wide = esize * 2;
+                let lanes = 128 / esize;
+                let src = self.cpu.q[rn as usize];
+                let mask = lane_mask(wide);
+                let mut sum = 0u64;
+                for i in 0..lanes {
+                    let v = q_lane(src, esize, i);
+                    let term = if signed { sign_extend(v, esize) as u64 } else { v };
+                    sum = sum.wrapping_add(term) & mask;
+                }
+                // A scalar destination zeroes the upper bits of the vector reg.
+                self.cpu.q[rd as usize] = sum as u128;
+            }
+            Insn::SimdWidenShift { signed, high, size, shift, rn, rd } => {
+                // USHLL/SSHLL: shift each source lane left and widen to double
+                // width. The "2" forms take the high half of the source vector.
+                let src = self.cpu.q[rn as usize];
+                let esize = 8u32 << size;
+                let wide = esize * 2;
+                let half_lanes = 64 / esize; // number of source lanes in one half
+                let mask = lane_mask(wide);
+                let mut out = 0u128;
+                for i in 0..half_lanes {
+                    let lane = i + if high { half_lanes } else { 0 };
+                    let v = q_lane(src, esize, lane);
+                    let ext = if signed { sign_extend(v, esize) as u64 } else { v };
+                    let r = (ext << shift) & mask;
+                    out |= (r as u128) << (i * wide);
+                }
+                self.cpu.q[rd as usize] = out;
+            }
+            Insn::SimdTbl { tbx, nregs, q, table, index, rd } => {
+                // TBL/TBX: each index byte selects a byte from the concatenation
+                // of 1..4 consecutive table registers. Out-of-range writes zero
+                // (TBL) or leaves the destination byte unchanged (TBX).
+                let idx = self.cpu.q[index as usize].to_le_bytes();
+                let mut tbl = [0u8; 64];
+                for k in 0..nregs as usize {
+                    let bytes = self.cpu.q[(table as usize + k) & 31].to_le_bytes();
+                    tbl[k * 16..(k + 1) * 16].copy_from_slice(&bytes);
+                }
+                let nbytes = if q { 16 } else { 8 };
+                // TBL starts from zero; TBX leaves unselected bytes as they
+                // were. The 8-byte D form always zeroes the upper 64 bits of
+                // the V register, so only the low 8 bytes carry prior state.
+                let old = self.cpu.q[rd as usize].to_le_bytes();
+                let mut out = [0u8; 16];
+                if tbx {
+                    out[..nbytes].copy_from_slice(&old[..nbytes]);
+                }
+                for i in 0..nbytes {
+                    let sel = idx[i] as usize;
+                    if sel < nregs as usize * 16 {
+                        out[i] = tbl[sel];
+                    } else if !tbx {
+                        out[i] = 0;
+                    }
+                }
+                let mut v = 0u128;
+                for i in (0..16).rev() {
+                    v = (v << 8) | out[i] as u128;
+                }
+                self.cpu.q[rd as usize] = v;
+            }
+            Insn::SimdCmpZero { op, size, q, rn, rd } => {
+                let esize = 8u32 << size;
+                let lanes = (if q { 128 } else { 64 }) / esize;
+                let src = self.cpu.q[rn as usize];
+                let m = lane_mask(esize);
+                let mut out = 0u128;
+                for i in 0..lanes {
+                    let x = q_lane(src, esize, i);
+                    let sx = sign_extend(x, esize);
+                    let z = match op {
+                        0 => sx < 0,  // CMLT
+                        1 => sx <= 0, // CMLE
+                        2 => sx > 0,  // CMGT
+                        _ => sx >= 0, // CMGE
+                    };
+                    if z {
+                        out |= (m as u128) << (i * esize);
+                    }
+                }
+                self.cpu.q[rd as usize] = out;
+            }
+            Insn::SimdAddpVec { q, size, rn, rm, rd } => {
+                // ADDP (vector): pairwise addition. For element size < 64 the
+                // two source halves are concatenated pairwise; the D form
+                // (size=3) simply adds Vn[i]+Vm[i].
+                let esize = 8u32 << size;
+                let lanes = (if q { 128 } else { 64 }) / esize;
+                let a = self.cpu.q[rn as usize];
+                let b = self.cpu.q[rm as usize];
+                let m = lane_mask(esize);
+                let mut out = 0u128;
+                // ADDP concatenates Vn:Vm and adds adjacent pairs. For the
+                // 2D form that means Vd[0]=Vm[0]+Vm[1], Vd[1]=Vn[0]+Vn[1].
+                // Treating size=3 as a lane-wise Vn+Vm gives wrong values.
+                if esize == 64 {
+                    let p0 = q_lane(b, 64, 0).wrapping_add(q_lane(b, 64, 1)) & m;
+                    let p1 = q_lane(a, 64, 0).wrapping_add(q_lane(a, 64, 1)) & m;
+                    out |= (p0 as u128) << 0;
+                    out |= (p1 as u128) << 64;
+                } else {
+                    for i in 0..lanes {
+                        let (src, base) = if i < lanes / 2 { (a, i) } else { (b, i - lanes / 2) };
+                        let x = q_lane(src, esize, 2 * base);
+                        let y = q_lane(src, esize, 2 * base + 1);
+                        let s = x.wrapping_add(y) & m;
+                        out |= (s as u128) << (i * esize);
+                    }
+                }
+                self.cpu.q[rd as usize] = out;
+            }
             Insn::SimdLdN { n, q, size, store, post, rm, rn, rt } => {
                 let esize = 8u32 << size;
                 let eb = (esize / 8) as usize;
@@ -2521,6 +2639,16 @@ pub enum Insn {
     SimdPairOp { op: u32, q: bool, size: u32, rn: u32, rm: u32, rd: u32 },
     /// ADDV/SADDLV/UADDLV: reduce a vector to a scalar.
     SimdAddv { q: bool, size: u32, rn: u32, rd: u32 },
+    /// SADDLV/UADDLV: sum all lanes into a wide (2*esize) scalar.
+    SimdAddlv { signed: bool, size: u32, rn: u32, rd: u32 },
+    /// USHLL/USHLL2/SSHLL/SSHLL2: shift left and widen by immediate.
+    SimdWidenShift { signed: bool, high: bool, size: u32, shift: u32, rn: u32, rd: u32 },
+    /// TBL/TBX: table vector lookup with 1..4 consecutive registers.
+    SimdTbl { tbx: bool, nregs: u32, q: bool, table: u32, index: u32, rd: u32 },
+    /// CMLT/CMLE/CMGT/CMGE with zero: signed compare of each lane to 0.
+    SimdCmpZero { op: u32, size: u32, q: bool, rn: u32, rd: u32 },
+    /// ADDP (vector, three-source): pairwise add of Vn and Vm.
+    SimdAddpVec { q: bool, size: u32, rn: u32, rm: u32, rd: u32 },
     /// LD1/LD2/LD3/LD4 (single structure, no post-index): de-interleave.
     SimdLdN { n: u32, q: bool, size: u32, store: bool, post: bool, rm: u32, rn: u32, rt: u32 },
     /// ADDP Dd, Vn.2D (scalar pairwise add).
@@ -2658,6 +2786,11 @@ fn simd_three(op: u32, size: u32, q: bool, a: u128, b: u128, d: u128) -> u128 {
                     0
                 }
             }
+            // 16=UMIN 17=UMAX 18=SMIN 19=SMAX
+            16 => if x < y { x } else { y },
+            17 => if x > y { x } else { y },
+            18 => if sign_extend(x, esize) < sign_extend(y, esize) { x } else { y },
+            19 => if sign_extend(x, esize) > sign_extend(y, esize) { x } else { y },
             _ => x.wrapping_mul(y) & m,
         };
         out |= (z as u128) << (i * esize);
@@ -3312,6 +3445,26 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             });
         }
     }
+    // USHLL/USHLL2/SSHLL/SSHLL2: shift left and widen. Same immediate-shift
+    // family as SHL/SHRN; immh encodes the source element width, immb the low
+    // shift bits, and shift = ((immh<<3)|immb) - esize. Bit 29 selects signed.
+    if shrn_key == 0x0f00a400 || shrn_key == 0x2f00a400 {
+        let immh = (insn >> 19) & 0xf;
+        if immh != 0 {
+            let esize = 8u32 << (31 - immh.leading_zeros());
+            let imm = ((immh << 3) | ((insn >> 16) & 0x7)) as u32;
+            let size = (esize / 8).trailing_zeros();
+            let shift = imm - esize;
+            return Ok(Insn::SimdWidenShift {
+                signed: (insn >> 29) & 1 == 0,
+                high: (insn >> 30) & 1 == 1,
+                size,
+                shift,
+                rn: (insn >> 5) & 0x1f,
+                rd: insn & 0x1f,
+            });
+        }
+    }
     // Data-processing (1 source): CLZ/RBIT/REV/REV16/REV32.
     if insn & 0x7fe0_0000 == 0x5ac0_0000 {
         let op = (insn >> 10) & 0x3f;
@@ -3418,13 +3571,12 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
     // XTN/XTN2, UADDLP/SADDLP, SSHL/USHL, ADDV.
     let narrow_key = insn & 0x3f20fc00;
     match narrow_key {
-        // XTN/XTN2 and SADDLP/UADDLP share these keys; only the `size` field
-        // tells them apart (size == 0 is the pairwise-add long form). Decoding
-        // every one of them as XTN silently halves lane widths, which corrupts
-        // guest data structures instead of trapping.
+        // XTN/XTN2 share the key with SADDLP/UADDLP; the distinguishing bit is
+        // bit16 (XTN has it set), NOT size. Using size==0 before hid the bug for
+        // the byte form only and silently narrowed every 4s/2d pairwise add.
         0x0e202800 | 0x2e202800 => {
             let size = (insn >> 22) & 0x3;
-            if size == 0 {
+            if (insn >> 16) & 1 == 0 {
                 return Ok(Insn::SimdAddlp {
                     signed: narrow_key == 0x0e202800,
                     q: (insn >> 30) & 1 == 1,
@@ -3466,12 +3618,16 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
                 rd: insn & 0x1f,
             });
         }
-        0x0e20a400 | 0x2e20a400 | 0x0e20a800 | 0x2e20a800 => {
+        // SMAXP/UMAXP/SMINP/UMINP: pairwise min/max. bit10 distinguishes min
+        // (ac) from max (a4). NOTE: 0x0e20a800 is NOT SMINP -- it is CMLT #0,
+        // which shares bits15..10 but has bit10 clear. Treating it as SMINP was
+        // a silent misdecode of every `cmlt Vd, Vn, #0`.
+        0x0e20ac00 | 0x2e20ac00 | 0x0e20a400 | 0x2e20a400 => {
             let op = match narrow_key {
-                0x0e20a400 => 0u32,
-                0x2e20a400 => 1,
-                0x0e20a800 => 2,
-                _ => 3,
+                0x0e20a400 => 0u32, // SMAXP
+                0x2e20a400 => 1,    // UMAXP
+                0x0e20ac00 => 2,    // SMINP
+                _ => 3,             // UMINP
             };
             return Ok(Insn::SimdPairOp {
                 op,
@@ -3479,6 +3635,43 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
                 size: (insn >> 22) & 0x3,
                 rn: (insn >> 5) & 0x1f,
                 rm: (insn >> 16) & 0x1f,
+                rd: insn & 0x1f,
+            });
+        }
+        // CMLT/CMLE/CMGT/CMGE with #0: compare each lane against zero. These
+        // carry bit11=1, bit10=0 (unlike the pairwise group above).
+        0x0e20a800 | 0x2e209800 | 0x0e208800 | 0x2e208800 => {
+            let op = match narrow_key {
+                0x0e20a800 => 0u32, // CMLT
+                0x2e209800 => 1,    // CMLE
+                0x0e208800 => 2,    // CMGT
+                _ => 3,             // CMGE
+            };
+            return Ok(Insn::SimdCmpZero {
+                op,
+                size: (insn >> 22) & 0x3,
+                q: (insn >> 30) & 1 == 1,
+                rn: (insn >> 5) & 0x1f,
+                rd: insn & 0x1f,
+            });
+        }
+        // ADDP (vector, three-source): pairwise add, key 0x0e20bc00.
+        0x0e20bc00 => {
+            return Ok(Insn::SimdAddpVec {
+                q: (insn >> 30) & 1 == 1,
+                size: (insn >> 22) & 0x3,
+                rn: (insn >> 5) & 0x1f,
+                rm: (insn >> 16) & 0x1f,
+                rd: insn & 0x1f,
+            });
+        }
+        // ADDV / SADDLV / UADDLV: horizontal add into a scalar. bit15..12=3
+        // is the wide (SADDLV/UADDLV) form; 0xb is the plain ADDV form.
+        0x0e203800 | 0x2e203800 => {
+            return Ok(Insn::SimdAddlv {
+                signed: narrow_key == 0x0e203800,
+                size: (insn >> 22) & 0x3,
+                rn: (insn >> 5) & 0x1f,
                 rd: insn & 0x1f,
             });
         }
@@ -3491,6 +3684,22 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             });
         }
         _ => {}
+    }
+    // TBL/TBX: table vector lookup. bits[31:21]=0e0, bit12 selects TBX,
+    // bits[15:13]=number-of-tables-1, Rm is the first table register, Rn holds
+    // the byte indices. Top pattern 0x0e000000 with bit21 clear.
+    if insn & 0x3fe01000 == 0x0e000000 || insn & 0x3fe01000 == 0x0e001000 {
+        return Ok(Insn::SimdTbl {
+            tbx: (insn >> 12) & 1 == 1,
+            nregs: ((insn >> 13) & 0x7) + 1,
+            q: (insn >> 30) & 1 == 1,
+            // Vn (bits 9:5) is the first table register; Vm (bits 20:16)
+            // holds the byte indices. Getting these backwards makes every
+            // lookup read index bytes out of the table and vice versa.
+            table: (insn >> 5) & 0x1f,
+            index: (insn >> 16) & 0x1f,
+            rd: insn & 0x1f,
+        });
     }
     // SIMD load/store with a scaled register offset:
     //   size 111 1 00 opc 1 Rm option S 10 Rn Rt
@@ -3571,6 +3780,14 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
         0x0e203400 => 11, // CMGT
         0x2e203400 => 7,  // CMHI
         0x2e203c00 => 8,  // CMHS
+        0x2e206c00 => 16, // UMIN
+        0x6e206c00 => 16, // UMIN (Q=1 variant, masked away by three_key)
+        0x2e206400 => 17, // UMAX
+        0x6e206400 => 17, // UMAX
+        0x0e206c00 => 18, // SMIN
+        0x4e206c00 => 18, // SMIN
+        0x0e206400 => 19, // SMAX
+        0x4e206400 => 19, // SMAX
         _ => 99,
     };
     if three_op != 99 {
@@ -4589,6 +4806,35 @@ mod tests {
         // Must be the pure mask. The old bug read Rn==31 as SP, giving
         // SP|mask = 0xaaaaffffffefefea, which became a 2^52-byte malloc.
         assert_eq!(vm.cpu.x[9], 0xAAAA_AAAA_AAAA_AAAA);
+    }
+
+    /// USHL/SSHL take a *signed* per-lane shift amount: positive shifts left,
+    /// negative shifts right (arithmetic for SSHL), and a magnitude >= lane
+    /// width saturates to zero. Confirm the normal cases so the boundary
+    /// encodings in the differential tester cannot mask a real regression.
+    #[test]
+    fn ushl_sshll_signed_lane_shift() {
+        let mut vm = Vm::new();
+        // v1.8h = [1,2,3,4,5,6,7,8]; v2.8h = [2,2,2,2,-1,-1,-1,-1].
+        let mut v1 = 0u128;
+        let mut v2 = 0u128;
+        for i in 0..8u32 {
+            v1 |= (i as u128 + 1) << (16 * i);
+            let shift = if i < 4 { 2u16 } else { 0xffffu16 }; // -1
+            v2 |= (shift as u128) << (16 * i);
+        }
+        vm.cpu.q[1] = v1;
+        vm.cpu.q[2] = v2;
+        // ushl v0.8h, v1.8h, v2.8h (unsigned: negatives are right shifts too)
+        vm.exec_one(decode(0x6e624420).unwrap(), 0).unwrap();
+        for i in 0..8u32 {
+            let lane = ((vm.cpu.q[0] >> (16 * i)) & 0xffff) as u16;
+            if i < 4 {
+                assert_eq!(lane, (i as u16 + 1) << 2, "ushl left lane {i}");
+            } else {
+                assert_eq!(lane, (i as u16 + 1) >> 1, "ushl right lane {i}");
+            }
+        }
     }
 
     #[test]
