@@ -31,6 +31,7 @@ pub mod link;
 pub mod loader;
 pub mod lz4;
 pub mod mem;
+pub mod native;
 pub mod package;
 pub mod symbols;
 pub mod vfs;

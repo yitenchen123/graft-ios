@@ -662,6 +662,21 @@ impl Vm {
                 // MIDR_EL1: report a Cortex-A76 so guest feature probes take a
                 // mainstream path instead of bailing out.
                 (false, 3) => write_xzr(&mut self.cpu, rt as u8, 0x410f_d0b0, true),
+                // NZCV lives in bits 31..28 of the value moved to/from a GPR.
+                (false, 4) => {
+                    let v = (self.cpu.n as u64) << 31
+                        | (self.cpu.z as u64) << 30
+                        | (self.cpu.c as u64) << 29
+                        | (self.cpu.v as u64) << 28;
+                    write_xzr(&mut self.cpu, rt as u8, v, true)
+                }
+                (true, 4) => {
+                    let v = read_xzr(&self.cpu, rt as u8, true);
+                    self.cpu.n = v & (1 << 31) != 0;
+                    self.cpu.z = v & (1 << 30) != 0;
+                    self.cpu.c = v & (1 << 29) != 0;
+                    self.cpu.v = v & (1 << 28) != 0;
+                }
                 // Unknown read-only ID/feature register: zero is the portable
                 // "feature absent" answer and keeps boot moving.
                 (false, 250) => write_xzr(&mut self.cpu, rt as u8, 0, true),
@@ -2730,6 +2745,10 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
         0xd51bd040 => return Ok(Insn::SystemReg { msr: true, reg: 0, rt }),
         0xd53be040 => return Ok(Insn::SystemReg { msr: false, reg: 1, rt }),
         0xd53be000 => return Ok(Insn::SystemReg { msr: false, reg: 2, rt }),
+        // NZCV: setjmp/longjmp and every hand-written trampoline save and
+        // restore the condition flags through this pair.
+        0xd53b4200 => return Ok(Insn::SystemReg { msr: false, reg: 4, rt }),
+        0xd51b4200 => return Ok(Insn::SystemReg { msr: true, reg: 4, rt }),
         0xd5380000 => return Ok(Insn::SystemReg { msr: false, reg: 3, rt }),
         _ => {}
     }

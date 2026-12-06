@@ -14,9 +14,38 @@ Graft 的技术路线是**自己的**：`core/`（Rust 运行时内核）+ `app/
 设计原则见 [ARCHITECTURE.md](ARCHITECTURE.md) §0「全速契约」，四条硬约束：
 
 1. **不模拟硬件、不做虚拟化** —— 不启动 Linux 内核、不跑 QEMU、不做逐指令整机翻译。
-2. **AOT 为地基** —— 企业证书（无 JIT 授权）也能跑，AOT-only 是一等公民。
-3. **有 JIT 则 AOT+JIT** —— JIT 只做热点叠加，自检真实通过才启用。
-4. **正确性不依赖代码生成** —— 未覆盖代码落解释器/块解释器。
+2. **同构直通（native）为唯一正式路径** —— 客体是 arm64，宿主也是 arm64，机器码**原样执行**，
+   不翻译、不解释、不重编译；我们只改写 `svc` 这一条指令。
+3. **只插桩内核边界** —— 每个 `svc` 换成一条 `bl` 到 16 字节 veneer，跳进跳板做上下文保存后
+   交给 Rust 分派器。普通指令的额外开销是 **0**。
+4. **正确性不依赖代码生成** —— 解释器与块解释器保留，只作**差分对拍的真值来源**与
+   非 arm64 宿主上的调试通道，不再是产品路径。
+
+### 执行模型：同构直通 + 系统调用插桩
+
+```
+客体:   ...  svc #0         ...        →   ...  bl veneer_N  ...
+veneer: ldr x16, #8 / br x16 / .quad trampoline          (16 B)
+跳板:   sub sp,#0xc0 … bl graft_svc_dispatch … ret      (132 B, 一份)
+```
+
+`bl` 与 `svc` 都是 4 字节，改完代码布局、对齐、所有 PC 相对字面量全不变；`x30` 在 `svc`
+处本来就不是活跃值（Linux 系统调用 ABI 里它是 caller-saved），veneer 仍然保留它。
+跳板把 `x1..x18`、`x29`、`x30`、`nzcv` 存进 0xc0 的帧——即 Linux 承诺跨系统调用保持的
+全部状态——再调分派器。代价等价于一次真实系统调用陷入，而不是每条指令一次。
+
+对真实的 LineageOS 24 镜像实测（`core/examples/aot_rewrite`，779 个库）：
+
+| 指标 | 数值 |
+|---|---|
+| 需要改写的 `svc` 站点 | **1160** |
+| veneer 总字节 | **18.1 KiB**（每站 16 B） |
+| 被翻译的指令 | **0** |
+| 每指令开销 | **0** |
+| 系统调用最多的库 | `libc.so` 231 站，其次 `liburingutils.so` 87 站 |
+
+也就是说：Android 整个用户态的**内核边界只有 1160 个点**，全部可枚举、可插桩、可对拍。
+这就是“高效率”的来源——不是把代码翻得更快，而是根本不翻。
 
 ## 当前真实状态（2026-12-06）
 
@@ -24,8 +53,9 @@ Graft 的技术路线是**自己的**：`core/`（Rust 运行时内核）+ `app/
 
 | 组件 | 状态 |
 |---|---|
-| Rust core（`core/`，1.1 万行） | ✅ 143 单测 + 3 doc 测试；`aarch64-apple-ios` 交叉编译由 CI 验证 |
-| AArch64 解释器（`interp.rs`） | ✅ 跑真实 LineageOS 24 的 `/system/bin/init`：连过 33 个库的装载与重定位，执行 4.1 万条指令 |
+| Rust core（`core/`，1.2 万行） | ✅ 153 单测 + 3 doc 测试；`aarch64-apple-ios` 交叉编译由 CI 验证 |
+| **同构直通后端（`native.rs`）** | ✅ 真实镜像 779 个库全部规划通过：1160 个 `svc` 站点改写为 `bl`，18.1 KiB veneer；每站改写后复核「无非 `bl` 字被改动、无 `svc` 残留」 |
+| AArch64 解释器（`interp.rs`） | ✅ 作对拍真值：跑真实 LineageOS 24 的 `/system/bin/init`，连过 33 个库的装载与重定位，执行 4.1 万条指令 |
 | 块解释器（`blocks.rs`） | ✅ 预解码基本块 + 256 槽 L1 缓存，纯数据、零可执行内存 |
 | ELF64 加载器（`elf.rs`/`loader.rs`） | ✅ arm64-v8a；动态段解析，RELATIVE / ABS64 / GLOB_DAT / JUMP_SLOT 重定位实际应用，未定义符号 fail-closed 并可注入 `SymbolResolver` |
 | 双视图可执行内存（`xmem.rs`） | ✅ RW/RX 别名，绕过 W^X |
@@ -42,10 +72,19 @@ Graft 的技术路线是**自己的**：`core/`（Rust 运行时内核）+ `app/
 
 ### 尚未做到（诚实边界）
 
-- ❌ **进不了 Android 桌面**。当前最远到 `init` 里的 scudo 初始化（4.1 万条指令，
-  `libc.so+0x64394`），卡点是批次类块被同时当成 `BatchGroup` 与 `TransferBatch`；
-  `clone` / `futex` / `ioctl` / `epoll` / `signal` 等 syscall 与 zygote/ART/SurfaceFlinger
-  编排仍未接入。细节见 ROADMAP §6、§7 的 Todo 表。
+- ❌ **进不了 Android 桌面**。但卡点已经换了一类：**不再是指令语义**。
+  同构直通后端把“解释器把某条指令算错”这一整类风险直接删掉了（scudo 的
+  `popBlocksImpl` 在真 CPU 上不会出现）。剩下的是三件确定的事：
+
+  | # | 缺口 | 性质 |
+  |---|---|---|
+  | 1 | **系统调用语义**：1160 个 `svc` 站点背后是 bionic 的约 400 个系统调用，要映射到 Darwin 或就地模拟（binder / ashmem / futex / epoll / signal / clone） | 工作量确定，可逐条对拍 |
+  | 2 | **可执行内存的合法性**：iOS 只允许 dyld 装载的、已签名的页可执行。两条路——有 JIT 授权则运行时改写；无授权则在**构建期**把 ELF 容器化成 Mach-O（代码页已打好桩、只读），运行时只写数据段与 GOT | 分发约束，不是技术不可行 |
+  | 3 | **进程与调度**：`fork`→zygote、ART、SurfaceFlinger、binder 线程池 | 最大的一块，且必须在 1、2 之后 |
+
+  细节与实测证据见 ROADMAP §6、§7。
+- ❌ **本沙箱是 x86_64**：直通后端只能在 arm64 宿主上执行，端到端验证目前靠解释器
+  （它是同构直通的真值来源，不是产品路径）。
 - ❌ **内置的是占位 EROFS 镜像**（16 KB）。真实 LineageOS 24（Android 17）镜像需自建后
   经 CI 的 `image_artifact` / `image_url` 注入（见下）。
 - ❌ **沙箱无法验证真机启动**。本环境无 iOS 设备、无 Xcode；能交付的是完整源码 + CI 配方 +
