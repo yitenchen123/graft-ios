@@ -145,7 +145,9 @@ pub fn native_kind_in(word: u32, mode: AddressMode) -> NativeKind {
     }
     match decode(word) {
         Err(_) => NativeKind::Boundary,
-        Ok(Insn::Svc(_)) => NativeKind::Boundary,
+        // BRK/HLT must reach the interpreter, which reports the trap instead
+        // of silently copying a `brk` into host code.
+        Ok(Insn::Svc(_)) | Ok(Insn::Trap { .. }) => NativeKind::Boundary,
         Ok(Insn::LoadStore { .. })
         | Ok(Insn::LoadStorePair { .. })
         | Ok(Insn::LoadStoreReg { .. })

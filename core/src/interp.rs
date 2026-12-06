@@ -28,6 +28,8 @@ pub enum InterpError {
     PermissionDenied(u64),
     AlreadyMapped(u64),
     InvalidInstruction(u32),
+    /// BRK/HLT executed by the guest, carrying the encoded immediate.
+    Trap(u32),
     Unsupported(&'static str),
     StepLimit,
     NotExecutable,
@@ -415,6 +417,12 @@ impl Vm {
                     self.cpu.c = false;
                     self.cpu.v = false;
                 }
+            }
+            Insn::Trap { imm } => {
+                // Reached only after the guest's own check failed. Stopping
+                // here keeps the immediate visible instead of reporting the
+                // generic "invalid instruction".
+                return Err(InterpError::Trap(imm));
             }
             Insn::Adr { adrp, rd, imm } => {
                 let base = if adrp { pc & !0xfff } else { pc };
@@ -826,20 +834,25 @@ impl Vm {
                 };
                 write_xzr(&mut self.cpu, rd as u8, val, sf);
             }
-            Insn::CondCmp { sf, negate, rm, cond, rn, nzcv } => {
-                let a = read_xzr(&self.cpu, rn as u8, sf);
-                let b = read_xzr(&self.cpu, rm as u8, sf);
+            Insn::CondCmp { sf, negate, imm_form, rm, cond, rn, nzcv } => {
+                // The whole point of CCMP is: compare only when `cond` holds,
+                // otherwise inject the encoded NZCV. The two branches used to be
+                // swapped, which silently poisoned every flag-consuming branch
+                // that followed a conditional compare.
                 if condition(&self.cpu, cond) {
+                    let a = read_xzr(&self.cpu, rn as u8, sf);
+                    let b = if imm_form {
+                        rm as u64
+                    } else {
+                        read_xzr(&self.cpu, rm as u8, sf)
+                    };
+                    let r = truncate(if negate { a.wrapping_add(b) } else { a.wrapping_sub(b) }, sf);
+                    set_add_sub_flags(&mut self.cpu, a, b, r, !negate, sf);
+                } else {
                     self.cpu.n = nzcv & 8 != 0;
                     self.cpu.z = nzcv & 4 != 0;
                     self.cpu.c = nzcv & 2 != 0;
                     self.cpu.v = nzcv & 1 != 0;
-                } else if negate {
-                    let r = a.wrapping_add(b);
-                    set_add_sub_flags(&mut self.cpu, a, b, r, false, sf);
-                } else {
-                    let r = a.wrapping_sub(b);
-                    set_add_sub_flags(&mut self.cpu, a, b, r, true, sf);
                 }
             }
             Insn::AddSubCarry { sf, sub, set_flags, rm, rn, rd } => {
@@ -2261,7 +2274,9 @@ pub enum Insn {
     /// Data-processing (1 source): 0=CLZ 1=RBIT 2=REV 3=REV16 4=REV32.
     OneSrc { op: u32, sf: bool, rn: u32, rd: u32 },
     /// CCMP/CCMN (register): conditional compare, `negate` selects CCMN.
-    CondCmp { sf: bool, negate: bool, rm: u32, cond: u32, rn: u32, nzcv: u32 },
+    /// `imm_form` means the operand is the 5-bit immediate carried in `rm`,
+    /// not a register number. `negate` selects CCMN (add) over CCMP (subtract).
+    CondCmp { sf: bool, negate: bool, imm_form: bool, rm: u32, cond: u32, rn: u32, nzcv: u32 },
     /// ADC/ADCS/SBC/SBCS: add/subtract with carry.
     AddSubCarry { sf: bool, sub: bool, set_flags: bool, rm: u32, rn: u32, rd: u32 },
     /// EXTR (the `ror` alias): extract from the Rn:Rm pair.
@@ -2286,6 +2301,8 @@ pub enum Insn {
     FpGp { to_gp: bool, sf: bool, rn: u32, rd: u32 },
     /// TBZ/TBNZ.
     Tbz { nonzero: bool, rt: u32, bit: u32, imm: i64 },
+    /// BRK/HLT: a deliberate trap planted by the guest.
+    Trap { imm: u32 },
 }
 
 /// ARM `ExtendReg` for ADD/SUB (extended register) operands.
@@ -2442,6 +2459,12 @@ fn sign_extend(value: u64, bits: u32) -> i64 {
 
 /// Decode one 32-bit AArch64 instruction into the supported subset.
 pub fn decode(insn: u32) -> Result<Insn, InterpError> {
+    // BRK / HLT: opc 001/010 00 10 imm16 000 00. Both are traps; keeping them
+    // out of `InvalidInstruction` makes a failed guest assert say *what* it was.
+    let trap_key = insn & 0xffe0_001f;
+    if trap_key == 0xd420_0000 || trap_key == 0xd440_0000 {
+        return Ok(Insn::Trap { imm: (insn >> 5) & 0xffff });
+    }
     // MOVZ / MOVN / MOVK: sf opc 100101 hw imm16 Rd
     if (insn >> 23) & 0x3f == 0x25 {
         return Ok(Insn::Mov {
@@ -2709,11 +2732,15 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             rd: insn & 0x1f,
         });
     }
-    // UDIV / SDIV.
-    if insn & 0x1fe0fc00 == 0x1ac00800 {
+    // UDIV / SDIV: opcode 2 = UDIV, 3 = SDIV. The mask must leave bit 11 (the
+    // low opcode bit) free. Locking it to 0 could only ever match UDIV, so
+    // every SDIV fell through to "invalid instruction" — and `signed` came from
+    // bit 30, which is not part of this encoding at all.
+    let div_key = insn & 0x1fe0_fc00;
+    if div_key == 0x1ac0_0800 || div_key == 0x1ac0_0c00 {
         return Ok(Insn::Div {
             sf: (insn >> 31) & 1 == 1,
-            signed: (insn >> 30) & 1 == 1,
+            signed: div_key == 0x1ac0_0c00,
             rm: (insn >> 16) & 0x1f,
             rn: (insn >> 5) & 0x1f,
             rd: insn & 0x1f,
@@ -3015,11 +3042,18 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             });
         }
     }
-    // CCMP/CCMN (register form: bit 4 clear).
-    if insn & 0x7fe0_0c10 == 0x7a40_0000 {
+    // CCMP/CCMN. Bit 11 selects the 5-bit immediate over the register operand;
+    // bit 30 selects CCMN (add) over CCMP (subtract). Requiring bit 11 to be
+    // clear only matched the register form, so `ccmp xN, #0` — which is what
+    // compilers emit for every null check — was never decoded.
+    let cc_key = insn & 0x7fe0_0c00;
+    if cc_key == 0x7a40_0800 || cc_key == 0x7a40_0000
+        || cc_key == 0x3a40_0800 || cc_key == 0x3a40_0000
+    {
         return Ok(Insn::CondCmp {
             sf: (insn >> 31) & 1 == 1,
             negate: (insn >> 30) & 1 == 0,
+            imm_form: (insn >> 11) & 1 == 1,
             rm: (insn >> 16) & 0x1f,
             cond: (insn >> 12) & 0xf,
             rn: (insn >> 5) & 0x1f,
@@ -3680,6 +3714,62 @@ fn condition(cpu: &Cpu, cond: u32) -> bool {
 mod tests {
     use super::*;
     use crate::mem::{Prot, GUEST_PAGE};
+
+    #[test]
+    fn sdiv_decodes_and_divides() {
+        // The old pattern locked bit 11 to 0, so only UDIV (0x1ac00800) could
+        // match and SDIV (0x1ac00c00) fell through to "invalid instruction".
+        assert!(matches!(
+            decode(0x9ac90d08),
+            Ok(Insn::Div { sf: true, signed: true, rm: 9, rn: 8, rd: 8 })
+        ));
+        assert!(matches!(
+            decode(0x1ac90908),
+            Ok(Insn::Div { sf: false, signed: false, .. })
+        ));
+
+        let mut vm = Vm::new();
+        vm.cpu.x[8] = (-7i64) as u64;
+        vm.cpu.x[9] = 2;
+        vm.exec_one(decode(0x9ac90d08).unwrap(), 0).unwrap();
+        assert_eq!(vm.cpu.x[8] as i64, -3); // truncates toward zero
+
+        // Division by zero is defined to yield 0, not to trap.
+        vm.cpu.x[9] = 0;
+        vm.exec_one(decode(0x9ac90d08).unwrap(), 0).unwrap();
+        assert_eq!(vm.cpu.x[8], 0);
+    }
+
+    #[test]
+    fn ccmp_compares_only_when_the_condition_holds() {
+        // ccmp x1, #0, #4, eq : 0xfa400824.
+        let mut vm = Vm::new();
+        vm.cpu.x[1] = 5;
+
+        // Z=1 -> condition holds -> flags come from x1 - 0 (C set, Z clear).
+        vm.cpu.z = true;
+        vm.exec_one(decode(0xfa400824).unwrap(), 0).unwrap();
+        assert!(!vm.cpu.z && vm.cpu.c);
+
+        // Z=0 -> condition fails -> NZCV is copied verbatim from the encoding
+        // (#4 sets Z). The two branches used to be swapped, so this is the
+        // regression that mattered.
+        vm.cpu.z = false;
+        vm.cpu.c = false;
+        vm.exec_one(decode(0xfa400824).unwrap(), 0).unwrap();
+        assert!(vm.cpu.z && !vm.cpu.c);
+    }
+
+    #[test]
+    fn brk_and_hlt_are_reported_as_traps() {
+        assert!(matches!(decode(0xd4200020), Ok(Insn::Trap { imm: 1 })));
+        assert!(matches!(decode(0xd4400000), Ok(Insn::Trap { imm: 0 })));
+        let mut vm = Vm::new();
+        assert_eq!(
+            vm.exec_one(decode(0xd42aa060).unwrap(), 0),
+            Err(InterpError::Trap(0x5503))
+        );
+    }
 
     #[test]
     fn decodes_movz() {

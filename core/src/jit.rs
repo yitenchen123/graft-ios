@@ -51,6 +51,7 @@ pub fn classify(word: u32) -> Option<PassthroughStop> {
     };
     match insn {
         Insn::Svc(_) => Some(PassthroughStop::Syscall),
+        Insn::Trap { .. } => Some(PassthroughStop::Unknown),
         Insn::Ret(_)
         | Insn::Branch { .. }
         | Insn::BranchCond { .. }
