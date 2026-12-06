@@ -27,11 +27,20 @@ FATAL 消息，而不是继续猜。每修一个就推进一大截：
 **100,000,000 步 step budget 耗尽，`no exit` / 无 reboot / 无 STOP**（之前是 1290 万步
 reboot）。init 现在进入 libpcre2 的代码区持续运行。
 
-### 剩余卡点（非崩溃）
+### 剩余卡点（P0，已确认真死循环）：libpcre2 10.46 pattern 遍历 self-loop
 
-`0x10813efc`（libpcre2.so 内）在 1 亿步范围末尾是高频区，PC 在 `0x10813ee8..efc`
-之间——可能是 init.rc 的正则匹配循环，或某个服务在等事件。程序**没有退出**，
-下一步加大预算 / 用 `GRAFT_PEEK` 看该循环的状态判断是真死循环还是慢。
+`0x10813efc`（libpcre2.so）1 亿步耗尽于此。已用定点工具确认：
+
+- `GRAFT_BREAK=0x10813f00`（循环出口）1 亿步 **0 次命中**，恒停在 `b.ne`——真死循环。
+- 循环用 `ldrb w11,[x11,#1]` 覆盖 x11 低 32 位，`byte[0x6189..0x618a]=0`
+  使 next-offset=0，x11 永远回到起点 `0x6188`，到不了终点 x9=`0x61db`。
+- **不是解释器 bug**：8 条依赖指令过 `insn_diff.py` 0 diverged；32 位写零扩展正确；
+  `GRAFT_WATCH` 证明 pattern 字节是 pcre2_compile 自己写的。
+- 字节流是 `OP_CHARI(0x1d)`+字符、匹配 `/dev/s...` 的 SELinux/property 正则。
+
+判断：`0x89 00 00 1b` 疑似 4 字节 header，循环起点 `x26` 可能应跳过它从
+`0x618c` 开始，或 init 传入的正则触发 pcre2 10.46 边界路径。**未解决**，
+下一步对照 pcre2 10.46 的 self-relative offset 编码规则确认 x26 起点。详见 ROADMAP 第十三节。
 
 ## 本轮结论（历史）：Logical (immediate) 的 Rn=31 当成 SP，制造出 2^52 字节的 malloc
 

@@ -633,9 +633,37 @@ FATAL，逐个击破，而不是从 syscall trace 反向推测。
   对照上一轮的 1290 万步 reboot，是数量级的跨越。
 - guest 自己的 FATAL 文本现已能通过 `GRAFT_PEEK` 稳定读出。
 
-### 下一步
+### 下一步：libpcre2 10.46 的 pattern 遍历 self-loop（已确认是真死循环）
 
-`0x10813efc` 落在 libpcre2.so（init rc 解析器用正则）。1 亿步末尾 PC 在
-`0x10813ee8..efc` 小范围，可能是正则匹配循环或等事件。加大预算看是否出现
-`openat /system/etc/init/hw/init.rc` / property service 就绪日志；若确认死循环，
-用 `GRAFT_PEEK` 看循环变量判断是哪个正则/状态。
+上一节的"可能等事件"已排除。用定点工具确认了性质：
+
+- `GRAFT_BREAK=0x10813f00`（循环出口）在 1 亿步里 **0 次命中**；
+  `last_pc` 恒停在 `0x10813efc`（`b.ne`）——是真死循环，不是慢匹配。
+- 循环体（libpcre2.so base `0x107d0000`）：
+  ```
+  0x10813ee4 mov  x8, x11
+  0x10813ee8 ldrb w11, [x11, #1]        ; 覆盖 x11 低 32 位
+  0x10813eec ldrb w12, [x8, #2]
+  0x10813ef0 add  x11, x8, x11, lsl #8
+  0x10813ef4 add  x11, x11, x12
+  0x10813ef8 cmp  x11, x9
+  0x10813efc b.ne 0x10813ee4
+  ```
+  起点 x26 = `x10 - rev16(ldurh[x10+1])` = `0x61db - 0x53` = `0x6188`，
+  终点 x9 = x10 = `0x61db`。`ldrb w11,[x11,#1]` 把 x11 低 32 位写成
+  `byte[0x6189]=0`，`add` 后 x11 回到 `0x6188` → 永远 cmp 不等于 x9。
+- **不是解释器 bug**：这 8 条指令逐条过 `insn_diff.py`，0 diverged；
+  `write_reg(sf=false)` 的 32 位写零扩展语义也正确。
+- **pattern 数据是 pcre2_compile 自己写的**：`GRAFT_WATCH` 全程监视
+  `0x6188..0x6190`，写入者 pc 全在 libpcre2.so（`0x107fc984`/`0x10801754`/
+  `0x10802e38`/`0x108043e4`），`byte[0x6189..0x618a]=0` 是它主动写的 2 字节字段。
+- 字节流 `89 00 00 1b 1d 2f 1d 64 1d 65 1d 76 ...` 解码后是
+  `OP_CHARI(0x1d)` + 字符的序列，匹配 `/dev/s...` 一类路径——init 在用
+  property_contexts / SELinux 规则做正则匹配。
+
+判断：pcre2 10.46 把 `byte[0x6189..0x618a]` 当 self-relative next-offset
+读成 0 而自环。要么是这个 pattern 的 opcode 编码起点被算偏了 4 字节
+（`89 00 00 1b` 疑似 4 字节 header，真正 opcode 从 `0x618c` 的 `1d 2f` 开始），
+要么 init 传入的正则触发了 pcre2 的边界路径。需要对照 pcre2 10.46 的
+`pcre2_compile.c` / `pcre2_match.c` 中 self-relative offset 的编码规则确认
+`x26` 的起点是否应跳过 header。这是下一个要攻的点，**未解决**。
