@@ -496,6 +496,22 @@ impl Memory {
         check_prot: bool,
     ) -> Result<(), MemError> {
         let addr = untag(addr);
+        if WRITE_LOG.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut g = WRITE_RING.lock().unwrap();
+            let ring = g.get_or_insert_with(|| std::collections::VecDeque::with_capacity(256));
+            if ring.len() >= 256 {
+                ring.pop_front();
+            }
+            let mut v = [0u8; 8];
+            let n = bytes.len().min(8);
+            v[..n].copy_from_slice(&bytes[..n]);
+            ring.push_back((
+                WATCH_PC.load(std::sync::atomic::Ordering::Relaxed),
+                addr,
+                bytes.len() as u32,
+                u64::from_le_bytes(v),
+            ));
+        }
         let watch = WATCH_ADDR.load(std::sync::atomic::Ordering::Relaxed);
         if watch != 0 && addr <= watch && watch < addr + bytes.len() as u64 {
             eprintln!(
@@ -590,6 +606,12 @@ impl Memory {
 
 /// Address to trace writes to (`GRAFT_WATCH=0x...`), for diagnostics.
 pub static WATCH_ADDR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// When set (`GRAFT_WRITELOG=1`), keep the last 256 writes (pc, addr, len, value).
+pub static WRITE_LOG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Ring buffer backing `WRITE_LOG`; dumped by the boot probe on a fault.
+pub static WRITE_RING: std::sync::Mutex<
+    Option<std::collections::VecDeque<(u64, u64, u32, u64)>>,
+> = std::sync::Mutex::new(None);
 /// PC of the instruction currently executing, published by the interpreter.
 pub static WATCH_PC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 

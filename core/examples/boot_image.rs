@@ -17,6 +17,9 @@ fn main() {
         graft_core::mem::WATCH_ADDR.store(a, std::sync::atomic::Ordering::Relaxed);
         eprintln!("watching writes to {a:#x}");
     }
+    if std::env::var_os("GRAFT_WRITELOG").is_some() {
+        graft_core::mem::WRITE_LOG.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let max_steps: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(200_000);
 
     if image.is_empty() {
@@ -101,8 +104,8 @@ fn main() {
 
     let mut last_pc = linked.vm.cpu.pc;
     let mut steps = 0u64;
-    let mut trace: std::collections::VecDeque<(u64, u32, u64, u64, u64)> =
-        std::collections::VecDeque::with_capacity(64);
+    let mut trace: std::collections::VecDeque<(u64, u32, u64, u64, u64, u64, u64)> =
+        std::collections::VecDeque::with_capacity(256);
     loop {
         if steps >= max_steps {
             println!("step budget exhausted at {last_pc:#x}");
@@ -117,8 +120,11 @@ fn main() {
                     linked.vm.cpu.x[3], linked.vm.cpu.x[8], linked.vm.cpu.x[22], linked.vm.cpu.x[24], linked.vm.cpu.x[26], linked.vm.cpu.x[27]
                 );
             }
-            if trace.len() >= 48 { trace.pop_front(); }
-            trace.push_back((last_pc, w, linked.vm.cpu.x[0], linked.vm.cpu.x[1], linked.vm.cpu.sp));
+            if trace.len() >= 256 { trace.pop_front(); }
+            trace.push_back((
+                last_pc, w, linked.vm.cpu.x[0], linked.vm.cpu.x[1],
+                linked.vm.cpu.x[2], linked.vm.cpu.x[30], linked.vm.cpu.sp,
+            ));
         }
         match linked.vm.step() {
             Ok(()) => {}
@@ -130,14 +136,44 @@ fn main() {
                     other => format!("{other:?}"),
                 };
                 println!("STOP exec at {last_pc:#x}: {es} prot={:?}", linked.vm.mem.prot_at(last_pc));
+                for l in &linked.libraries {
+                    if last_pc >= l.base && last_pc < l.base + l.span {
+                        println!("  at {} +{:#x}", l.soname, last_pc - l.base);
+                        break;
+                    }
+                }
                 for (i, v) in linked.vm.cpu.x.iter().enumerate() {
                     eprint!("x{i}={v:#x} ");
                     if i % 4 == 3 { eprintln!(); }
                 }
                 eprintln!("sp={:#x} lr={:#x}", linked.vm.cpu.sp, linked.vm.cpu.x[30]);
+                for r in [3usize, 21, 22] {
+                    let p = linked.vm.cpu.x[r];
+                    if p == 0 {
+                        continue;
+                    }
+                    let mut hex = String::new();
+                    for i in 0..8u64 {
+                        match linked.vm.mem.read_u64(p + i * 8) {
+                            Ok(v) => hex.push_str(&format!("+{:02x}={:016x} ", i * 8, v)),
+                            Err(_) => hex.push_str(&format!("+{:02x}=?? ", i * 8)),
+                        }
+                    }
+                    eprintln!("mem[x{r}={p:#x}]: {hex}");
+                }
+                if let Ok(g) = graft_core::mem::WRITE_RING.lock() {
+                    if let Some(ring) = g.as_ref() {
+                        println!("--- last {} writes (pc addr len value) ---", ring.len());
+                        for (pc, a, n, v) in ring.iter().rev().take(40) {
+                            println!("  w {a:#x}+{n} = {v:#x}  pc={pc:#x}");
+                        }
+                    }
+                }
                 println!("--- last {} instructions ---", trace.len());
-                for (pc, w, x0, x1, sp) in trace.iter() {
-                    println!("  {pc:#012x}: {w:#010x}  x0={x0:#x} x1={x1:#x} sp={sp:#x}");
+                for (pc, w, x0, x1, x2, lr, sp) in trace.iter() {
+                    println!(
+                        "  {pc:#012x}: {w:#010x}  x0={x0:#x} x1={x1:#x} x2={x2:#x} lr={lr:#x} sp={sp:#x}"
+                    );
                 }
                 break;
             }

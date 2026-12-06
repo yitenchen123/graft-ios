@@ -172,17 +172,53 @@
    不是"右旋后截取"。这条让 scudo 算出了未页对齐的 `MAP_FIXED` 地址。
 8. SIMD 寄存器偏移访存（`str s0, [x0, x3, lsl #2]`、`str q0, [x0, x3]`）。
 
-### 当前卡点
+### 当前卡点（已定位到「同一块被当成两个结构体」）
 
-scudo `SizeClassAllocator64::popBlocksImpl` 里 `Region->NumFreeBlocks` 非 0，
-但 `Region->FreeList` 为 null，随后 `strh` 写地址 8 触发 `PermissionDenied`。
-即：不是解码缺口，而是**分配器内部状态不一致** —— 说明此前某条指令
-（标志位、原子、或 SIMD 存储）算错，把链表头写丢了。
+现场：`libc.so+0x64394` 的 `strh w8,[x22,#8]` 写地址 `0x8` 触发
+`PermissionDenied`，`x22 == 0`。反查 `popBlocksImpl`（`libc.so+0x64318`）：
 
-排查建议：对比 `populateFreeListAndPopBlocks` 里的 `stxr` 循环与
-`ADDS/SUBS` 的 C/V 计算；必要时给 `mem.write` 加"值来源 PC"的记录，
-定位是谁把 `+0x20` 写成 0。
+- `Region = Cache + 0x40 + ClassId*0xc0 = 0x10507880`
+- `Region->FreeListInfo.BlockList`（`Size@+0x20 / First@+0x28 / Last@+0x30`）
+  = `{1, 0x2000a0005000, 0x2000a0005000}` —— 链表非空
+- `BlockList.front()` 就是 `0x2000a0005000`，但它 `+0x8` 是 `0x34`、
+  `+0xc` 起是 13 个 4 字节紧凑指针：**这是一个 TransferBatch，不是 BatchGroup**。
+
+用 `GRAFT_WATCH=105078a8`（BlockList.First 本体）确认：整场只有一次写入，
+`pc=libc.so+0x64e7c`（`pushBlocksImpl` 的 `push_front`），值就是 `0x2000a0005000`。
+也就是说 **BatchGroup 与 TransferBatch 被放在了同一个块上**：批次类（class 0）
+的块分配器把「已用作 BatchGroup 的那块」又当空块发了出去。
+
+这不是解码缺口，也不是「链表头被写丢」，而是 **scudo 批次类块索引/可用性算错**，
+候选点按可能性排序：
+
+1. `PerClass` 空闲栈的 pop：`sub w8,w8,#1 / strh w8,[x19] /
+   and x8,x8,#0xffff / ldr w8,[x20,x8,lsl#2]`（`libc.so+0x64d64`）。
+   若 `strh` 截断或 `and` 的位掩码立即数解错，同一 index 会被取两次。
+2. `adds x24, x9, x8, lsl #4`（`+0x64d9c`）块地址 = 区基址 + 紧凑索引 << 4；
+   若移位被吞，两个不同块会重叠到同一地址，症状与现场一致。
+3. `getSizeByClassId(BatchClassId) == sizeof(TransferBatch)` 与本机
+   `MaxCachedPerBatch = 13` 的自洽性（`0xc + 13*4 = 0x40`）。
 
 工具：`core/examples/boot_image`（启动探针，`GRAFT_TRACE_SYS/PC/RELOC`
 分维度追踪）、`scan_isa`（镜像级指令覆盖）、`check_words`（解码缺口按频次排序，
 当前 0.43%）。
+
+---
+
+## 七、Todo（按执行顺序，做到哪写到哪）
+
+| # | 事项 | 状态 | 验收 |
+|---|---|---|---|
+| 1 | 定位 scudo 批次类双分配（BG 与 TB 同块） | 进行中 | 现场已锁定：`BlockList.First == 0x2000a0005000` 同时是 TransferBatch |
+| 2 | 用单指令级对拍验证 `PerClass` 空闲栈 pop（`sub/strh/and/ldr` 系列） | 待做 | 同一 index 不会被取两次 |
+| 3 | 核对 `adds ... lsl #4` 等紧凑指针寻址的移位语义 | 待做 | 块地址严格按 0x40 递增、无重叠 |
+| 4 | 跑通 scudo 初始化，进到 `init` 的 `Parser::ParseConfig` | 待做 | 能打印 init.rc 解析结果 |
+| 5 | 实现 `fork/execve` 客体语义，起 `ueventd` 二次进程 | 待做 | 子进程被创建且 exec 成功 |
+| 6 | property service（`__system_property_area__` 共享页 + `init.rc` 的 `setprop`） | 待做 | `getprop` 路径可读 |
+| 7 | SELinux 策略加载（`/system/etc/selinux` 二进制策略的 permissive 降级） | 待做 | 不因 `selinux_android_load_policy` 退出 |
+| 8 | 图形栈：Zink（GLES→Vulkan）+ MoltenVK，app 侧 `CAMetalLayer` 对接 | 待做 | 上屏一帧清屏色 |
+| 9 | AOT：把热点基本块落成宿主机器码（先 x86-64 沙箱验证，再 arm64） | 待做 | 吞吐 ≥ 3× 解释器 |
+
+**当前吞吐基线**：解释器 4.1 万条指令约 0.35 s（≈12 万条/秒，含 8 GiB 惰性保留区的
+缺页处理），RSS 155 MB。这个数字离「接近原生」还很远，等启动链路打通后再做优化，
+不要提前优化。
