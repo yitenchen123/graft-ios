@@ -265,7 +265,17 @@ pub fn link_with_resolver(
     let mut stub_page_mapped = false;
     for (li, lib) in libs.iter().enumerate() {
         let mut relocs = lib.image.relocations(&lib.bytes)?;
-        relocs.extend(lib.image.jmprel_relocations(&lib.bytes)?);
+        let jp = lib.image.jmprel_relocations(&lib.bytes)?;
+        if std::env::var_os("GRAFT_TRACE_RELOC").is_some() {
+            eprintln!(
+                "relocs {}: dyn={} jmprel={} rela={:?}/{:?} arel={:?}/{:?} relr={:?}/{:?}",
+                lib.soname, relocs.len(), jp.len(),
+                lib.image.rela_vaddr, lib.image.rela_size,
+                lib.image.android_rel_vaddr, lib.image.android_rel_size,
+                lib.image.relr_vaddr, lib.image.relr_size
+            );
+        }
+        relocs.extend(jp);
         for reloc in relocs {
             let value = match reloc.reloc_type() {
                 R_AARCH64_NONE => continue,
@@ -408,7 +418,13 @@ pub fn link_with_resolver(
                     return Err(InterpError::Elf(ElfError::UnsupportedRelocation(other)));
                 }
             };
-            vm.mem.write(lib.base.wrapping_add(reloc.offset), &value.to_le_bytes())?;
+            let at = lib.base.wrapping_add(reloc.offset);
+            if std::env::var_os("GRAFT_TRACE_RELOC").is_some()
+                && (0x270980..0x270a40).contains(&(at - lib.base))
+            {
+                eprintln!("write {} at {at:#x} = {value:#x}", lib.soname);
+            }
+            vm.mem.write(at, &value.to_le_bytes())?;
         }
     }
 

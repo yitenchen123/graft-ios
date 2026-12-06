@@ -166,7 +166,10 @@ pub(crate) fn setup_initial_stack(vm: &mut Vm, entry: u64) -> Result<(), InterpE
     let stack_base = STACK_TOP - STACK_SIZE;
     vm.mem.map_zeroed(stack_base, STACK_SIZE, Prot::RW)?;
 
-    let mut sp = STACK_TOP;
+    // Leave a small slack below the top of the mapping. bionic's SIMD string
+    // routines align down and load 16-byte chunks; a string butted against
+    // the last byte of the stack page makes those loads run into the guard.
+    let mut sp = STACK_TOP - 0x100;
     let name = b"graft\0";
     sp -= name.len() as u64;
     vm.mem.write(sp, name)?;

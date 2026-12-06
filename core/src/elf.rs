@@ -37,6 +37,9 @@ pub const DT_RELASZ: i64 = 8;
 pub const DT_STRSZ: i64 = 10;
 pub const DT_SYMENT: i64 = 11;
 pub const DT_JMPREL: i64 = 23;
+/// Plain REL table (16-byte entries, implicit addend in the slot).
+pub const DT_REL: i64 = 17;
+pub const DT_RELSZ: i64 = 18;
 pub const DT_HASH: i64 = 4;
 pub const DT_GNU_HASH: i64 = 0x6fff_fef5;
 
@@ -137,6 +140,15 @@ pub struct ElfImage {
     /// Virtual address of the GNU hash table (DT_GNU_HASH), used when no SysV
     /// hash is present (modern Android libraries).
     pub gnu_hash_vaddr: Option<u64>,
+    /// DT_REL / DT_RELSZ: plain REL entries (addend lives in the slot).
+    pub rel_vaddr: Option<u64>,
+    pub rel_size: Option<u64>,
+    /// DT_ANDROID_REL / DT_ANDROID_RELSZ: APS2-packed REL entries.
+    pub android_rel_vaddr: Option<u64>,
+    pub android_rel_size: Option<u64>,
+    /// DT_ANDROID_RELR / DT_ANDROID_RELRSZ: packed relative relocations.
+    pub relr_vaddr: Option<u64>,
+    pub relr_size: Option<u64>,
 }
 
 /// One entry from the dynamic symbol table (`.dynsym`).
@@ -279,6 +291,12 @@ impl ElfImage {
         let mut syment = None;
         let mut rela_vaddr = None;
         let mut rela_size = None;
+        let mut rel_vaddr = None;
+        let mut rel_size = None;
+        let mut android_rel_vaddr = None;
+        let mut android_rel_size = None;
+        let mut relr_vaddr = None;
+        let mut relr_size = None;
         let mut jmprel_vaddr = None;
         let mut jmprel_size = None;
         let mut hash_vaddr = None;
@@ -294,6 +312,15 @@ impl ElfImage {
                 DT_SYMENT => syment = Some(*val),
                 DT_RELA => rela_vaddr = Some(*val),
                 DT_RELASZ => rela_size = Some(*val),
+                DT_REL => rel_vaddr = Some(*val),
+                DT_RELSZ => rel_size = Some(*val),
+                // Android's APS2 packed relocation stream and RELR table. These
+                // carry every non-PLT relocation in modern bionic libraries, so
+                // skipping them leaves .data.rel.ro full of null pointers.
+                0x6000_0011 => android_rel_vaddr = Some(*val),
+                0x6000_0012 => android_rel_size = Some(*val),
+                0x6fff_e000 => relr_vaddr = Some(*val),
+                0x6fff_e001 => relr_size = Some(*val),
                 DT_JMPREL => jmprel_vaddr = Some(*val),
                 DT_PLTRELSZ => jmprel_size = Some(*val),
                 DT_HASH => hash_vaddr = Some(*val),
@@ -323,6 +350,13 @@ impl ElfImage {
         }
 
         let _ = (&header.shoff, header.shentsize, header.shnum);
+        if std::env::var_os("GRAFT_TRACE_RELOC").is_some() {
+            eprintln!(
+                "elfparse: dyn_tags={} rela={:?}/{:?} arel={:?}/{:?} relr={:?}/{:?} jmprel={:?}/{:?}",
+                dynamic.len(), rela_vaddr, rela_size, android_rel_vaddr, android_rel_size,
+                relr_vaddr, relr_size, jmprel_vaddr, jmprel_size
+            );
+        }
         Ok(ElfImage {
             header,
             loads,
@@ -338,6 +372,12 @@ impl ElfImage {
             jmprel_size,
             hash_vaddr,
             gnu_hash_vaddr,
+            rel_vaddr,
+            rel_size,
+            android_rel_vaddr,
+            android_rel_size,
+            relr_vaddr,
+            relr_size,
         })
     }
 
@@ -454,10 +494,20 @@ impl ElfImage {
 
     /// Parse the `.rela.dyn` relocation table (DT_RELA / DT_RELASZ).
     pub fn relocations(&self, bytes: &[u8]) -> Result<Vec<Rela>, ElfError> {
-        match (self.rela_vaddr, self.rela_size) {
-            (Some(vaddr), Some(size)) => self.parse_rela(bytes, vaddr, size),
-            _ => Ok(Vec::new()),
+        let mut out = Vec::new();
+        if let (Some(vaddr), Some(size)) = (self.rela_vaddr, self.rela_size) {
+            out.extend(self.parse_rela(bytes, vaddr, size)?);
         }
+        if let (Some(vaddr), Some(size)) = (self.rel_vaddr, self.rel_size) {
+            out.extend(self.parse_rel(bytes, vaddr, size)?);
+        }
+        if let (Some(vaddr), Some(size)) = (self.android_rel_vaddr, self.android_rel_size) {
+            out.extend(self.parse_android_rel(bytes, vaddr, size)?);
+        }
+        if let (Some(vaddr), Some(size)) = (self.relr_vaddr, self.relr_size) {
+            out.extend(self.parse_relr(bytes, vaddr, size)?);
+        }
+        Ok(out)
     }
 
     /// Parse the `.rela.plt` relocation table (DT_JMPREL / DT_PLTRELSZ).
@@ -496,6 +546,212 @@ impl ElfImage {
                 addend: rd64(j + 16) as i64,
             });
             j += 24;
+        }
+        Ok(out)
+    }
+
+    /// Read the implicit addend of a REL relocation out of the file image.
+    fn slot_addend(&self, bytes: &[u8], vaddr: u64) -> i64 {
+        match self.vaddr_to_offset(vaddr) {
+            Some(off) if off + 8 <= bytes.len() => {
+                let mut b = [0u8; 8];
+                b.copy_from_slice(&bytes[off..off + 8]);
+                u64::from_le_bytes(b) as i64
+            }
+            _ => 0,
+        }
+    }
+
+    /// Plain REL entries: 16 bytes each, addend taken from the target slot.
+    fn parse_rel(&self, bytes: &[u8], vaddr: u64, size: u64) -> Result<Vec<Rela>, ElfError> {
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let offset = self
+            .vaddr_to_offset(vaddr)
+            .ok_or(ElfError::BadProgramHeader)?;
+        let size = usize::try_from(size).map_err(|_| ElfError::BadProgramHeader)?;
+        let end = offset.checked_add(size).ok_or(ElfError::BadProgramHeader)?;
+        if end > bytes.len() {
+            return Err(ElfError::BadProgramHeader);
+        }
+        let rd64 = |off: usize| {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&bytes[off..off + 8]);
+            u64::from_le_bytes(b)
+        };
+        let mut out = Vec::with_capacity(size / 16);
+        let mut j = offset;
+        while j + 16 <= end {
+            let at = rd64(j);
+            let info = rd64(j + 8);
+            out.push(Rela {
+                offset: at,
+                info,
+                addend: self.slot_addend(bytes, at),
+            });
+            j += 16;
+        }
+        Ok(out)
+    }
+
+    /// Decode Android's APS2 packed relocation stream (DT_ANDROID_REL).
+    ///
+    /// The stream is "APS2" followed by a run of SLEB128 values grouped so that
+    /// a batch of relocations can share an offset delta, an `r_info` and an
+    /// addend. Android's own linker emits this for every non-PLT relocation in
+    /// prebuilt system libraries, which is why a plain `.rela.dyn` reader sees
+    /// nothing at all for them.
+    fn parse_android_rel(
+        &self,
+        bytes: &[u8],
+        vaddr: u64,
+        size: u64,
+    ) -> Result<Vec<Rela>, ElfError> {
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let offset = self
+            .vaddr_to_offset(vaddr)
+            .ok_or(ElfError::BadProgramHeader)?;
+        let size = usize::try_from(size).map_err(|_| ElfError::BadProgramHeader)?;
+        let end = offset.checked_add(size).ok_or(ElfError::BadProgramHeader)?;
+        if end > bytes.len() || size < 4 {
+            return Err(ElfError::BadProgramHeader);
+        }
+        if &bytes[offset..offset + 4] != b"APS2" {
+            return Err(ElfError::BadProgramHeader);
+        }
+        let mut cur = offset + 4;
+        let mut sleb = |cur: &mut usize| -> Result<i64, ElfError> {
+            let mut result: i64 = 0;
+            let mut shift = 0u32;
+            loop {
+                if *cur >= end {
+                    return Err(ElfError::BadProgramHeader);
+                }
+                let byte = bytes[*cur];
+                *cur += 1;
+                result |= ((byte & 0x7f) as i64) << shift;
+                shift += 7;
+                if byte & 0x80 == 0 {
+                    if shift < 64 && byte & 0x40 != 0 {
+                        result |= -1i64 << shift;
+                    }
+                    return Ok(result);
+                }
+            }
+        };
+
+        let reloc_count = sleb(&mut cur)?;
+        let mut reloc_offset = sleb(&mut cur)?;
+        let mut out = Vec::new();
+        let mut remaining = reloc_count;
+        let mut info: i64 = 0;
+        let mut addend: i64 = 0;
+        while remaining > 0 {
+            let group_size = sleb(&mut cur)?;
+            let flags = sleb(&mut cur)?;
+            const GROUPED_BY_INFO: i64 = 1;
+            const GROUPED_BY_OFFSET_DELTA: i64 = 2;
+            const GROUPED_BY_ADDEND: i64 = 4;
+            const HAS_ADDEND: i64 = 8;
+
+            let grouped_offset = flags & GROUPED_BY_OFFSET_DELTA != 0;
+            let grouped_info = flags & GROUPED_BY_INFO != 0;
+            let grouped_addend = flags & GROUPED_BY_ADDEND != 0;
+            let has_addend = flags & HAS_ADDEND != 0;
+
+            let offset_delta = if grouped_offset { sleb(&mut cur)? } else { 0 };
+            if grouped_info {
+                info = sleb(&mut cur)?;
+            }
+            if grouped_addend && has_addend {
+                addend = sleb(&mut cur)?;
+            }
+
+            for _ in 0..group_size {
+                if grouped_offset {
+                    reloc_offset = reloc_offset.wrapping_add(offset_delta);
+                } else {
+                    reloc_offset = reloc_offset.wrapping_add(sleb(&mut cur)?);
+                }
+                // r_info is *not* a running delta: every non-grouped entry
+                // stores it in full. Accumulating here multiplies symbol
+                // indices and turns relocations into garbage.
+                if !grouped_info {
+                    info = sleb(&mut cur)?;
+                }
+                if has_addend && !grouped_addend {
+                    addend = addend.wrapping_add(sleb(&mut cur)?);
+                }
+                let at = reloc_offset as u64;
+                out.push(Rela {
+                    offset: at,
+                    info: info as u64,
+                    // DT_ANDROID_RELA always carries explicit addends; a group
+                    // without HAS_ADDEND means "addend is zero", not "read the
+                    // slot" (that rule only applies to plain REL tables).
+                    addend: if has_addend { addend } else { 0 },
+                });
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Decode DT_ANDROID_RELR: alternating addresses and 63-bit bitmaps.
+    fn parse_relr(&self, bytes: &[u8], vaddr: u64, size: u64) -> Result<Vec<Rela>, ElfError> {
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let offset = self
+            .vaddr_to_offset(vaddr)
+            .ok_or(ElfError::BadProgramHeader)?;
+        let size = usize::try_from(size).map_err(|_| ElfError::BadProgramHeader)?;
+        let end = offset.checked_add(size).ok_or(ElfError::BadProgramHeader)?;
+        if end > bytes.len() {
+            return Err(ElfError::BadProgramHeader);
+        }
+        let rd64 = |off: usize| {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&bytes[off..off + 8]);
+            u64::from_le_bytes(b)
+        };
+        let mut out = Vec::new();
+        let mut base: u64 = 0;
+        let mut j = offset;
+        while j + 8 <= end {
+            let entry = rd64(j);
+            j += 8;
+            if entry & 1 == 0 {
+                base = entry;
+                out.push(Rela {
+                    offset: base,
+                    info: R_AARCH64_RELATIVE as u64,
+                    addend: self.slot_addend(bytes, base),
+                });
+                base = base.wrapping_add(8);
+            } else {
+                let mut bits = entry >> 1;
+                let mut k = 0u64;
+                while bits != 0 {
+                    if bits & 1 != 0 {
+                        let at = base.wrapping_add(k * 8);
+                        out.push(Rela {
+                            offset: at,
+                            info: R_AARCH64_RELATIVE as u64,
+                            addend: self.slot_addend(bytes, at),
+                        });
+                    }
+                    bits >>= 1;
+                    k += 1;
+                }
+                base = base.wrapping_add(63 * 8);
+            }
         }
         Ok(out)
     }

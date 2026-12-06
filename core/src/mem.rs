@@ -298,6 +298,11 @@ impl Memory {
     ///
     /// The range is rounded outward to page boundaries. Every covered page
     /// must already exist; silently protecting a hole would hide loader bugs.
+    /// Permissions of the page containing `addr`, for diagnostics.
+    pub fn prot_at(&self, addr: u64) -> Option<Prot> {
+        self.pages.get(&align_down(addr, GUEST_PAGE)).map(|p| p.prot)
+    }
+
     pub fn protect(&mut self, addr: u64, len: u64, prot: Prot) -> Result<(), MemError> {
         if len == 0 {
             return Ok(());
@@ -437,6 +442,9 @@ impl Memory {
         if len == 0 {
             return Ok(Vec::new());
         }
+        // AArch64 Top Byte Ignore: bits 63:56 of a data address are a pointer
+        // tag on Android (MTE / heap tagging), not part of the address.
+        let addr = untag(addr);
         let end = addr
             .checked_add(len as u64)
             .ok_or(MemError::InvalidRange)?;
@@ -460,7 +468,12 @@ impl Memory {
                         out.resize(out.len() + take, 0);
                     }
                     Some(_) => return Err(MemError::PermissionDenied(cur)),
-                    None => return Err(MemError::Unmapped(cur)),
+                    None => {
+                        if std::env::var_os("GRAFT_DEBUG_MEM").is_some() {
+                            eprintln!("read fail: addr={addr:#x} len={len} cur={cur:#x} end={end:#x} page={page_base:#x}");
+                        }
+                        return Err(MemError::Unmapped(cur));
+                    }
                 },
             }
             cur += take as u64;
@@ -482,6 +495,7 @@ impl Memory {
         bytes: &[u8],
         check_prot: bool,
     ) -> Result<(), MemError> {
+        let addr = untag(addr);
         if bytes.is_empty() {
             return Ok(());
         }
@@ -533,11 +547,11 @@ impl Memory {
         if addr % 4 != 0 {
             return Err(MemError::BadAlignment(addr));
         }
-        let required = if self.exec_anywhere {
-            Prot::READ
-        } else {
-            Prot::READ.union(Prot::EXEC)
-        };
+        // AArch64 images routinely mark code segments PF_X without PF_R
+        // (execute-only, relying on the MMU to allow fetch). Instruction
+        // fetch therefore checks EXEC alone -- requiring READ here made every
+        // call into an execute-only library trap with PermissionDenied.
+        let required = if self.exec_anywhere { Prot(0) } else { Prot::EXEC };
         let b = self.read_with_prot(addr, 4, required)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
@@ -558,6 +572,11 @@ impl Memory {
         }
         self.write(addr, &value.to_le_bytes())
     }
+}
+
+/// Strip the AArch64 pointer tag (TBI): bits 63:56 are ignored on access.
+fn untag(addr: u64) -> u64 {
+    addr & 0x00ff_ffff_ffff_ffff
 }
 
 /// A guest virtual memory area.

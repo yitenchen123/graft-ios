@@ -105,6 +105,13 @@ fn main() {
         }
         last_pc = linked.vm.cpu.pc;
         if let Ok(w) = linked.vm.mem.fetch_u32(last_pc) {
+            if std::env::var_os("GRAFT_TRACE_PC").is_some() {
+                eprintln!(
+                    "PC {last_pc:#x} {w:#010x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x8={:#x} x22={:#x} x24={:#x} x26={:#x} x27={:#x}",
+                    linked.vm.cpu.x[0], linked.vm.cpu.x[1], linked.vm.cpu.x[2],
+                    linked.vm.cpu.x[3], linked.vm.cpu.x[8], linked.vm.cpu.x[22], linked.vm.cpu.x[24], linked.vm.cpu.x[26], linked.vm.cpu.x[27]
+                );
+            }
             if trace.len() >= 48 { trace.pop_front(); }
             trace.push_back((last_pc, w, linked.vm.cpu.x[0], linked.vm.cpu.x[1], linked.vm.cpu.sp));
         }
@@ -117,7 +124,7 @@ fn main() {
                     }
                     other => format!("{other:?}"),
                 };
-                println!("STOP exec at {last_pc:#x}: {es}");
+                println!("STOP exec at {last_pc:#x}: {es} prot={:?}", linked.vm.mem.prot_at(last_pc));
                 for (i, v) in linked.vm.cpu.x.iter().enumerate() {
                     eprint!("x{i}={v:#x} ");
                     if i % 4 == 3 { eprintln!(); }

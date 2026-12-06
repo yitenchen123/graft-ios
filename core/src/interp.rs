@@ -354,6 +354,18 @@ impl Vm {
                 };
                 write_xzr(&mut self.cpu, rd as u8, val, sf);
             }
+            Insn::Crc32 { castagnoli, size, rn, rm, rd } => {
+                let poly = if castagnoli { 0x82f6_3b78u32 } else { 0xedb8_8320 };
+                let mut crc = self.cpu.x[rn as usize] as u32;
+                let data = read_xzr(&self.cpu, rm as u8, size == 3);
+                for i in 0..(1u32 << size) {
+                    crc ^= ((data >> (8 * i)) & 0xff) as u32;
+                    for _ in 0..8 {
+                        crc = if crc & 1 == 1 { (crc >> 1) ^ poly } else { crc >> 1 };
+                    }
+                }
+                write_xzr(&mut self.cpu, rd as u8, crc as u64, false);
+            }
             Insn::ShiftVar { sf, op, rn, rm, rd } => {
                 let a = read_xzr(&self.cpu, rn as u8, sf);
                 let bits = if sf { 64 } else { 32 };
@@ -849,6 +861,26 @@ impl Vm {
                 };
                 write_xzr(&mut self.cpu, rd as u8, val, sf);
             }
+            Insn::SimdLdStReg { store, bytes, shift, extend, rn, rm, rt } => {
+                let base = if rn == 31 { self.cpu.sp } else { self.cpu.x[rn as usize] };
+                let raw = self.cpu.x[rm as usize];
+                // option: 010 UXTW, 011 LSL, 110 SXTW, 111 SXTX.
+                let index = match extend {
+                    0b010 => (raw as u32 as u64) << shift,
+                    0b110 => (raw as u32 as i32 as i64 as u64) << shift,
+                    _ => raw << shift,
+                };
+                let addr = base.wrapping_add(index);
+                if store {
+                    let raw = self.cpu.q[rt as usize].to_le_bytes();
+                    self.mem.write(addr, &raw[..bytes as usize])?;
+                } else {
+                    let raw = self.mem.read(addr, bytes as usize)?;
+                    let mut buf = [0u8; 16];
+                    buf[..raw.len()].copy_from_slice(&raw);
+                    self.cpu.q[rt as usize] = u128::from_le_bytes(buf);
+                }
+            }
             Insn::SimdLdSt { store, bytes, pre, post, imm, rn, rt } => {
                 let base = if rn == 31 { self.cpu.sp } else { self.cpu.x[rn as usize] };
                 let addr = if post { base } else { base.wrapping_add(imm as u64) };
@@ -856,7 +888,15 @@ impl Vm {
                     let raw = self.cpu.q[rt as usize].to_le_bytes();
                     self.mem.write(addr, &raw[..bytes as usize])?;
                 } else {
-                    let raw = self.mem.read(addr, bytes as usize)?;
+                    let raw = match self.mem.read(addr, bytes as usize) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            if std::env::var_os("GRAFT_DEBUG_MEM").is_some() {
+                                eprintln!("simd ld pc={pc:#x} rn={rn} rt={rt} bytes={bytes} addr={addr:#x} err={e:?}");
+                            }
+                            return Err(e.into());
+                        }
+                    };
                     let mut buf = [0u8; 16];
                     buf[..raw.len()].copy_from_slice(&raw);
                     self.cpu.q[rt as usize] = u128::from_le_bytes(buf);
@@ -922,11 +962,12 @@ impl Vm {
             Insn::SimdThree { op, size, q, rn, rm, rd } => {
                 let a = self.cpu.q[rn as usize];
                 let b = self.cpu.q[rm as usize];
-                self.cpu.q[rd as usize] = simd_three(op, size, q, a, b);
+                let d = self.cpu.q[rd as usize];
+                self.cpu.q[rd as usize] = simd_three(op, size, q, a, b, d);
             }
             Insn::SimdCmeqZero { size, q, rn, rd } => {
                 let a = self.cpu.q[rn as usize];
-                self.cpu.q[rd as usize] = simd_three(6, size, q, a, 0);
+                self.cpu.q[rd as usize] = simd_three(6, size, q, a, 0, 0);
             }
             Insn::SimdMovi { q, rd, value } => {
                 let mask = if q { u128::MAX } else { 0xffff_ffff_ffff_ffff };
@@ -1006,6 +1047,24 @@ impl Vm {
                 } else {
                     out
                 };
+            }
+            Insn::SimdInsGeneral { size, index, rn, rd } => {
+                let esize = 8u32 << size;
+                let mask = lane_mask(esize) as u128;
+                let shift = index * esize;
+                let v = read_xzr(&self.cpu, rn as u8, size == 3) as u128;
+                let lane = (v & mask) << shift;
+                let hole = !(mask << shift);
+                self.cpu.q[rd as usize] = (self.cpu.q[rd as usize] & hole) | lane;
+            }
+            Insn::SimdMovOut { signed, size, index, rn, rd } => {
+                let esize = 8u32 << size;
+                let mut v = q_lane(self.cpu.q[rn as usize], esize, index);
+                if signed {
+                    let sh = 64 - esize;
+                    v = ((((v << sh) as i64) >> sh) as u64) & lane_mask(esize);
+                }
+                write_xzr(&mut self.cpu, rd as u8, v, false);
             }
             Insn::SimdNarrow { op, q, size, rn, rm, rd } => {
                 let dst_esize = 8u32 << size;
@@ -1125,26 +1184,63 @@ impl Vm {
                 }
                 self.cpu.q[rd as usize] = sum;
             }
-            Insn::SimdLdN { n, q, size, rm, rn, rt } => {
+            Insn::SimdLdN { n, q, size, store, post, rm, rn, rt } => {
                 let esize = 8u32 << size;
+                let eb = (esize / 8) as usize;
                 let count = (if q { 128 } else { 64 }) / esize;
                 let base = if rn == 31 { self.cpu.sp } else { self.cpu.x[rn as usize] };
-                let addr = base.wrapping_add(rm as u64);
-                let total = (n * count * (esize / 8)) as usize;
-                let raw = self.mem.read(addr, total)?;
-                for k in 0..n {
-                    let mut reg = 0u128;
-                    for i in 0..count {
-                        let off = ((i * n + k) * (esize / 8)) as usize;
-                        let mut v = 0u64;
-                        for byte in 0..(esize / 8) as usize {
-                            v |= (raw[off + byte] as u64) << (byte * 8);
-                        }
-                        reg |= (v as u128) << (i * esize);
+                let total = (n * count * (esize / 8)) as u64;
+                // Rm == 31 selects the immediate form, where the post-index
+                // amount is exactly the number of bytes transferred. Anything
+                // else is a register offset held in Xm.
+                let post_bytes = if post {
+                    if rm == 31 {
+                        total
+                    } else {
+                        self.cpu.x[rm as usize]
                     }
-                    let idx = (rt + k) % 32;
-                    self.cpu.q[idx as usize] =
-                        if q { reg } else { reg & 0xffff_ffff_ffff_ffff };
+                } else {
+                    0
+                };
+                if store {
+                    let mut raw = vec![0u8; total as usize];
+                    for k in 0..n {
+                        let idx = (rt + k) % 32;
+                        let reg = self.cpu.q[idx as usize].to_le_bytes();
+                        for i in 0..count {
+                            let off = ((i * n + k) as usize) * eb;
+                            let src = i as usize * eb;
+                            raw[off..off + eb].copy_from_slice(&reg[src..src + eb]);
+                        }
+                    }
+                    self.mem.write(base, &raw)?;
+                } else {
+                    let raw = self.mem.read(base, total as usize)?;
+                    for k in 0..n {
+                        let mut reg = 0u128;
+                        for i in 0..count {
+                            let off = ((i * n + k) as usize) * eb;
+                            let mut v = 0u64;
+                            for byte in 0..eb {
+                                v |= (raw[off + byte] as u64) << (byte * 8);
+                            }
+                            reg |= (v as u128) << (i * esize);
+                        }
+                        let idx = (rt + k) % 32;
+                        self.cpu.q[idx as usize] = if q {
+                            reg
+                        } else {
+                            reg & 0xffff_ffff_ffff_ffff
+                        };
+                    }
+                }
+                if post {
+                    let next = base.wrapping_add(post_bytes);
+                    if rn == 31 {
+                        self.cpu.sp = next;
+                    } else {
+                        self.cpu.x[rn as usize] = next;
+                    }
                 }
             }
             Insn::SimdWidenAdd { signed, q, size, rn, rm, rd } => {
@@ -1854,7 +1950,7 @@ impl Vm {
     /// request returns `ENODEV` instead of pretending a zero page is the file.
     fn sys_mmap(&mut self, addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
         let r = self.sys_mmap_inner(addr, len, prot, flags, fd, off);
-        if std::env::var_os("GRAFT_TRACE_SYS").is_some() && r < 0 {
+        if std::env::var_os("GRAFT_TRACE_SYS").is_some() {
             eprintln!(
                 "mmap(addr={addr:#x}, len={len:#x}, prot={prot}, flags={flags:#x}, fd={fd}, off={off:#x}) = {r}"
             );
@@ -2066,6 +2162,8 @@ pub enum Insn {
     SystemReg { msr: bool, reg: u32, rt: u32 },
     /// SIMD&FP load/store (unsigned offset / pre/post imm9).
     SimdLdSt { store: bool, bytes: u32, pre: bool, post: bool, imm: i64, rn: u32, rt: u32 },
+    /// SIMD load/store with a scaled register offset (`str s0, [x0, x3, lsl #2]`).
+    SimdLdStReg { store: bool, bytes: u32, shift: u32, extend: u32, rn: u32, rm: u32, rt: u32 },
     /// SIMD&FP LDP/STP.
     SimdLdStPair { store: bool, bytes: u32, pre: bool, post: bool, imm: i64, rt: u32, rt2: u32, rn: u32 },
     /// SMOV/UMOV: copy a vector element into a general-purpose register.
@@ -2094,6 +2192,10 @@ pub enum Insn {
     SimdAddlp { signed: bool, q: bool, size: u32, rn: u32, rd: u32 },
     /// SSHL/USHL: per-lane shift by a signed lane count.
     SimdUshl { signed: bool, q: bool, size: u32, rn: u32, rm: u32, rd: u32 },
+    /// INS (general): `mov Vd.T[i], Rn`.
+    SimdInsGeneral { size: u32, index: u32, rn: u32, rd: u32 },
+    /// UMOV/SMOV: move a vector lane into a general register.
+    SimdMovOut { signed: bool, size: u32, index: u32, rn: u32, rd: u32 },
     /// ADDHN/RADDHN/SUBHN/RSUBHN: add/sub and take the high half.
     SimdNarrow { op: u32, q: bool, size: u32, rn: u32, rm: u32, rd: u32 },
     /// SMAXP/UMAXP/SMINP/UMINP: pairwise max/min.
@@ -2101,11 +2203,13 @@ pub enum Insn {
     /// ADDV/SADDLV/UADDLV: reduce a vector to a scalar.
     SimdAddv { q: bool, size: u32, rn: u32, rd: u32 },
     /// LD1/LD2/LD3/LD4 (single structure, no post-index): de-interleave.
-    SimdLdN { n: u32, q: bool, size: u32, rm: u32, rn: u32, rt: u32 },
+    SimdLdN { n: u32, q: bool, size: u32, store: bool, post: bool, rm: u32, rn: u32, rt: u32 },
     /// ADDP Dd, Vn.2D (scalar pairwise add).
     SimdAddpScalar { rn: u32, rd: u32 },
     /// Variable shift: `lslv`/`lsrv`/`asrv`/`rorv` (data-processing 2-source).
     ShiftVar { sf: bool, op: u32, rn: u32, rm: u32, rd: u32 },
+    /// CRC32/CRC32C accumulate (`crc32b/h/w/x`, `crc32cb/ch/cw/cx`).
+    Crc32 { castagnoli: bool, size: u32, rn: u32, rm: u32, rd: u32 },
     /// Load/store exclusive (`ldxr`/`stxr` and acquire/release forms).
     /// A single guest thread means every store-exclusive succeeds.
     Exclusive { load: bool, size: u32, rs: u32, rt: u32, rn: u32 },
@@ -2170,7 +2274,7 @@ fn q_lane(v: u128, esize: u32, idx: u32) -> u64 {
 
 /// Vector integer ALU on same-width lanes.
 /// 0=ADD 1=SUB 2=AND 3=ORR 4=EOR 5=BIC 6=CMEQ 7=CMHI 8=CMHS 9=MUL
-fn simd_three(op: u32, size: u32, q: bool, a: u128, b: u128) -> u128 {
+fn simd_three(op: u32, size: u32, q: bool, a: u128, b: u128, d: u128) -> u128 {
     let esize = 8u32 << size;
     let lanes = if q { 128 / esize } else { 64 / esize };
     let m = lane_mask(esize);
@@ -2178,6 +2282,7 @@ fn simd_three(op: u32, size: u32, q: bool, a: u128, b: u128) -> u128 {
     for i in 0..lanes {
         let x = q_lane(a, esize, i);
         let y = q_lane(b, esize, i);
+        let c = q_lane(d, esize, i);
         let z = match op {
             0 => x.wrapping_add(y) & m,
             1 => x.wrapping_sub(y) & m,
@@ -2185,6 +2290,11 @@ fn simd_three(op: u32, size: u32, q: bool, a: u128, b: u128) -> u128 {
             3 => x | y,
             4 => x ^ y,
             5 => x & !y,
+            // ORN / BSL / BIT / BIF read the destination as a third source.
+            12 => (x | !y) & m,
+            13 => (x & c) | (y & !c & m),
+            14 => (x & y) | (c & !y & m),
+            15 => (x & !y & m) | (c & y),
             6 => {
                 if x == y {
                     m
@@ -2303,6 +2413,16 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
     if insn & 0x7fe0_0000 == 0x1ac0_0000 {
         // opcode 8..11 are LSLV/LSRV/ASRV/RORV (0..3 are UDIV/SDIV/CRC).
         let op = (insn >> 10) & 0x3f;
+        // 0b010000..0b010011 = CRC32B/H/W/X, 0b010100..0b010111 = CRC32C*.
+        if (0x10..=0x17).contains(&op) {
+            return Ok(Insn::Crc32 {
+                castagnoli: op >= 0x14,
+                size: (op - 0x10) & 0x3,
+                rn: (insn >> 5) & 0x1f,
+                rm: (insn >> 16) & 0x1f,
+                rd: insn & 0x1f,
+            });
+        }
         if (8..=11).contains(&op) {
             return Ok(Insn::ShiftVar {
                 sf: (insn >> 31) & 1 == 1,
@@ -2859,22 +2979,63 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             rd: insn & 0x1f,
         });
     }
+    // Advanced SIMD copy: INS (general) / UMOV / SMOV.
+    if insn & 0xbfe0_0000 == 0x0e00_0000 {
+        let imm5 = (insn >> 16) & 0x1f;
+        let imm4 = (insn >> 11) & 0xf;
+        let (size, index) = match imm5 {
+            v if v & 0xf == 0b1000 => (3u32, v >> 4),
+            v if v & 0x7 == 0b100 => (2, v >> 3),
+            v if v & 0x3 == 0b10 => (1, v >> 2),
+            v if v & 1 == 1 => (0, v >> 1),
+            _ => (4, 0),
+        };
+        if size < 4 {
+            match imm4 {
+                // `ins Vd.T[i], Rn`
+                0b0011 if (insn >> 15) & 1 == 0 && (insn >> 10) & 1 == 1 => {
+                    return Ok(Insn::SimdInsGeneral {
+                        size,
+                        index,
+                        rn: (insn >> 5) & 0x1f,
+                        rd: insn & 0x1f,
+                    });
+                }
+                // `umov Wd, Vn.T[i]` (imm4 = 0b0111) and `smov` (0b0101).
+                0b0111 | 0b0101 if (insn >> 15) & 1 == 0 && (insn >> 10) & 1 == 1 => {
+                    return Ok(Insn::SimdMovOut {
+                        signed: imm4 == 0b0101,
+                        size,
+                        index,
+                        rn: (insn >> 5) & 0x1f,
+                        rd: insn & 0x1f,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
     // XTN/XTN2, UADDLP/SADDLP, SSHL/USHL, ADDV.
     let narrow_key = insn & 0x3f20fc00;
     match narrow_key {
-        0x0e202800 => {
+        // XTN/XTN2 and SADDLP/UADDLP share these keys; only the `size` field
+        // tells them apart (size == 0 is the pairwise-add long form). Decoding
+        // every one of them as XTN silently halves lane widths, which corrupts
+        // guest data structures instead of trapping.
+        0x0e202800 | 0x2e202800 => {
+            let size = (insn >> 22) & 0x3;
+            if size == 0 {
+                return Ok(Insn::SimdAddlp {
+                    signed: narrow_key == 0x0e202800,
+                    q: (insn >> 30) & 1 == 1,
+                    size,
+                    rn: (insn >> 5) & 0x1f,
+                    rd: insn & 0x1f,
+                });
+            }
             return Ok(Insn::SimdXtn {
                 q: (insn >> 30) & 1 == 1,
-                size: (insn >> 22) & 0x3,
-                rn: (insn >> 5) & 0x1f,
-                rd: insn & 0x1f,
-            });
-        }
-        0x0e202800 | 0x2e202800 => {
-            return Ok(Insn::SimdAddlp {
-                signed: narrow_key == 0x0e202800,
-                q: (insn >> 30) & 1 == 1,
-                size: (insn >> 22) & 0x3,
+                size,
                 rn: (insn >> 5) & 0x1f,
                 rd: insn & 0x1f,
             });
@@ -2931,21 +3092,59 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
         }
         _ => {}
     }
-    // LD1/LD2/LD3/LD4 (single structure, offset form).
-    if insn & 0x3f20_0000 == 0x0c00_0000 && (insn >> 30) & 1 == 1 {
+    // SIMD load/store with a scaled register offset:
+    //   size 111 1 00 opc 1 Rm option S 10 Rn Rt
+    // `str s0, [x0, x3, lsl #2]` shows up in libc's memcpy/memmove paths.
+    if insn & 0x3f20_0c00 == 0x3c20_0800 {
+        let size = (insn >> 30) & 0x3;
+        let opc = (insn >> 22) & 0x3;
+        {
+            let option = (insn >> 13) & 0x7;
+            let scaled = (insn >> 12) & 1 == 1;
+            return Ok(Insn::SimdLdStReg {
+                store: opc & 1 == 0,
+                // opc 2/3 are the 128-bit `q` forms (`str q0, [x0, x3]`).
+                bytes: if opc >= 2 { 16 } else { 1u32 << size },
+                // S selects "shift by the access size"; without it the register
+                // is used unscaled, and `option` only says how to extend it.
+                shift: if scaled { size } else { 0 },
+                extend: option,
+                rn: (insn >> 5) & 0x1f,
+                rm: (insn >> 16) & 0x1f,
+                rt: insn & 0x1f,
+            });
+        }
+    }
+
+    // LD1..LD4 / ST1..ST4 (multiple structures). The layout is
+    //   bits 29..24 = 001100, bit 23 = post-index, bit 22 = load,
+    //   bits 20..16 = Rm, bits 15..12 = opcode, bits 11..10 = size.
+    // Getting the load bit wrong makes a store silently execute as a load,
+    // and dropping the writeback leaves `ld1 {v1.16b}, [x2], #16` spinning
+    // on the same address forever -- which is exactly what strnlen did.
+    if insn & 0x3f00_0000 == 0x0c00_0000 {
         let opcode = (insn >> 12) & 0xf;
         let n = match opcode {
-            0b0111 => 1u32,
+            0b0111 | 0b1010 | 0b0110 | 0b0010 => 1u32,
             0b1000 => 2, // LD2
             0b0100 => 3, // LD3
             0b0000 => 4, // LD4
             _ => 0,
         };
+        // 0b1010/0b0110/0b0010 are the "one type, N registers" forms of LD1.
+        let n = match opcode {
+            0b1010 => 2,
+            0b0110 => 3,
+            0b0010 => 4,
+            _ => n,
+        };
         if n != 0 {
             return Ok(Insn::SimdLdN {
                 n,
-                q: true,
+                q: (insn >> 30) & 1 == 1,
                 size: (insn >> 10) & 0x3,
+                store: (insn >> 22) & 1 == 0,
+                post: (insn >> 23) & 1 == 1,
                 rm: (insn >> 16) & 0x1f,
                 rn: (insn >> 5) & 0x1f,
                 rt: insn & 0x1f,
@@ -2984,18 +3183,25 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             rd: insn & 0x1f,
         });
     }
-    // Logical three-same: AND/ORR/EOR/BIC.
-    let logic_key = insn & 0x3fa0fc00;
-    let logic_op = match logic_key {
-        0x0e201c00 => 2u32,
-        0x0ea01c00 => 3,
-        0x2e201c00 => 4,
-        0x2ea01c00 => 5,
-        _ => 99,
-    };
-    if logic_op != 99 {
+    // Logical three-same. With opcode 0b00011 the pair (U, size<1:0>) picks
+    // the operation, and the four logical ops all work on byte lanes:
+    //   size 00 -> AND / EOR     size 01 -> BIC / BSL
+    //   size 10 -> ORR / BIT     size 11 -> ORN / BIF
+    if insn & 0x1f20_0c00 == 0x0e20_0c00 {
+        let u = (insn >> 29) & 1;
+        let sz = (insn >> 22) & 0x3;
+        let op = match (u, sz) {
+            (0, 0) => 2u32,  // AND
+            (1, 0) => 4,     // EOR
+            (0, 1) => 5,     // BIC
+            (1, 1) => 13,    // BSL
+            (0, 2) => 3,     // ORR
+            (1, 2) => 14,    // BIT
+            (0, _) => 12,    // ORN
+            (_, _) => 15,    // BIF
+        };
         return Ok(Insn::SimdThree {
-            op: logic_op,
+            op,
             size: 0,
             q: (insn >> 30) & 1 == 1,
             rn: (insn >> 5) & 0x1f,
@@ -3219,26 +3425,36 @@ fn bitfield_value(sf: bool, opc: u32, immr: u32, imms: u32, src: u64, dst: u64) 
     let immr = immr & (bits - 1);
     let imms = imms & (bits - 1);
     let v = src & m;
-    // UBFM/SBFM extract bits [imms:immr]; when imms < immr the field wraps
-    // around the top of the register, which is a rotate-right by `immr`.
-    let (field, field_bits) = if imms >= immr {
-        (v >> immr, imms - immr + 1)
-    } else {
-        (((v >> immr) | (v << (bits - immr))) & m, imms + 1)
-    };
-    let field_mask = if field_bits >= bits {
-        m
-    } else {
-        (1u64 << field_bits) - 1
-    };
+    // Two layouts:
+    //   imms >= immr -> bits [imms:immr] of the source, right aligned.
+    //   imms <  immr -> the low (imms+1) bits, moved up by (bits - immr).
+    //                  This is what UBFIZ/SBFIZ/BFI encode (#lsb, #width), and
+    //                  getting it wrong shifts a field by the wrong amount.
+    if imms >= immr {
+        let width = imms - immr + 1;
+        let field = (v >> immr) & if width >= bits { m } else { (1u64 << width) - 1 };
+        return match opc {
+            2 => field, // UBFM
+            0 => (sign_extend(field, width as u32) as u64) & m, // SBFM
+            // BFM: replace the low `width` bits of the destination.
+            _ => {
+                let keep = if width >= bits { 0 } else { !((1u64 << width) - 1) };
+                (dst & keep & m) | field
+            }
+        };
+    }
+    let width = imms + 1;
+    let shift = bits - immr;
+    let field = (v & ((1u64 << width) - 1)) & m;
     match opc {
-        2 => field & field_mask, // UBFM
-        0 => {
-            // SBFM: sign-extend the extracted field.
-            let shift = 64 - field_bits;
-            (((field << shift) as i64) >> shift) as u64 & m
+        2 => (field << shift) & m, // UBFIZ
+        // SBFIZ: sign-extend the inserted field so the upper bits fill in.
+        0 => (((sign_extend(field, width as u32) as u64) << shift) & m),
+        // BFI: insert into the destination, keeping everything else.
+        _ => {
+            let mask = ((1u64 << width) - 1) << shift;
+            (dst & !mask & m) | ((field << shift) & mask)
         }
-        _ => (dst & !field_mask) | (field & field_mask), // BFM (approximation)
     }
 }
 
@@ -3248,9 +3464,21 @@ fn bitfield_value(sf: bool, opc: u32, immr: u32, imms: u32, src: u64, dst: u64) 
 /// stored by `movi`. Returns `None` for `mvni`-style inverted forms that this
 /// minimal model does not need yet.
 fn advsimd_expand_imm(imm8: u8, cmode: u32, op: u32) -> Option<u128> {
-    // 64-bit: cmode == 0b1110 -> zero (op=0) or all ones (op=1).
+    // cmode 1110: op=0 replays the byte across all 16 lanes (`movi v.16b`),
+    // op=1 places it in the top byte of each 64-bit lane (`movi v.2d`). The
+    // two differ only when imm8 != 0, so treating op=1 as "all ones" silently
+    // fills an entire `movi v0.2d, #0` destination with 0xff.
     if cmode == 0b1110 {
-        return Some(if op == 1 { u128::MAX } else { 0 });
+        let mut out = 0u128;
+        if op == 1 {
+            let lane = (imm8 as u128) << 56;
+            out = lane | (lane << 64);
+        } else {
+            for i in 0..16 {
+                out |= (imm8 as u128) << (i * 8);
+            }
+        }
+        return Some(out);
     }
     if cmode >= 0b1100 {
         // 32-bit replication (cmode 1100/1101).

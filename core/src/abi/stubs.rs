@@ -30,6 +30,15 @@ pub const STUB_BASE: u64 = 0x0F00_0000;
 /// ```
 pub const TLSDESC_RESOLVER: u64 = STUB_BASE + 0x10;
 
+/// `__loader_shared_globals()`: bionic's linker publishes a zero-initialised
+/// struct that libc locks while it fills in its own globals. We do not run
+/// ld-android.so, so the trampoline returns a real (writable, zeroed) scratch
+/// page instead of NULL — `__libc_init_globals` then locks `+0x488` inside it.
+pub const LOADER_GLOBALS_STUB: u64 = STUB_BASE + 0x20;
+
+/// Backing storage for the struct above (32 KiB, outside every load base).
+pub const LOADER_GLOBALS: u64 = 0x0F20_0000;
+
 /// Import names served by the zero-returning trampoline.
 const STUBBED: [&str; 7] = [
     "backtrace",              // C symbol
@@ -54,6 +63,9 @@ pub fn is_stubbed(name: &str) -> bool {
 
 /// Address handed to the linker for a stubbed symbol.
 pub fn stub_address(name: &str) -> Option<u64> {
+    if name == "__loader_shared_globals" {
+        return Some(LOADER_GLOBALS_STUB);
+    }
     if is_stubbed(name) {
         Some(STUB_BASE)
     } else {
@@ -77,11 +89,20 @@ pub fn install(vm: &mut crate::interp::Vm) -> Result<(), InterpError> {
         0x40, 0x00, 0x01, 0x8b, // add x0, x2, x1
         0xc0, 0x03, 0x5f, 0xd6, // ret
     ];
+    // entry 2 (offset 0x20): `__loader_shared_globals` -> LOADER_GLOBALS.
+    let mut loader: [u8; 16] = [
+        0x40, 0x00, 0x00, 0x58, // ldr x0, #8
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+        0, 0, 0, 0, 0, 0, 0, 0, // .quad LOADER_GLOBALS
+    ];
+    loader[8..16].copy_from_slice(&LOADER_GLOBALS.to_le_bytes());
     let mut page = vec![0u8; 4096];
     page[..code.len()].copy_from_slice(&code);
     page[0x10..0x10 + tlsdesc.len()].copy_from_slice(&tlsdesc);
+    page[0x20..0x20 + loader.len()].copy_from_slice(&loader);
     vm.mem.map_with_prot(STUB_BASE, page, Prot::RW)?;
     vm.mem.protect(STUB_BASE, 4096, Prot::RX)?;
+    vm.mem.map_zeroed(LOADER_GLOBALS, 0x8000, Prot::RW)?;
     Ok(())
 }
 
