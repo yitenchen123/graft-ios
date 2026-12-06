@@ -144,16 +144,45 @@
 
 | 阶段 | 状态 | 证据 |
 |---|---|---|
-| EROFS 解析（压缩 inode / 目录 / 符号链接） | 通过 | 771 个 lib64 条目、76 个 init.rc 可读 |
+| EROFS 解析（压缩 inode / 目录 / 符号链接） | 通过 | 1278 个 inode、778 个 lib64 条目、76 个 init.rc 可读 |
 | ELF 链接（33 个库，TLS + 版本化符号） | 通过 | `boot_image` 打印全部 base/span |
-| IFUNC 解析（strlen/memcpy 等） | 通过 | `R_AARCH64_IRELATIVE` + `STT_GNU_IFUNC` 调用 |
-| bionic 启动 → scudo 初始化 | 进行中 | init 执行 1.7 万条指令后进入 scudo |
+| Android 打包重定位（APS2）+ RELR | 通过 | libbase/init 无 `.rela.dyn`，vtable/typeinfo 现在非空 |
+| IFUNC 解析（strlen/memcpy 等） | 通过 | `R_AARCH64_IRELATIVE` + `STT_GNU_IFUNC` 在装载期调用 |
+| bionic 启动 → C++ 静态构造 → scudo | 进行中 | init 连续执行 4.1 万条指令后进入 scudo 尺寸类分配器 |
 | init.rc 解析 / zygote / system_server | 未开始 | 依赖上一阶段 |
 
-当前卡点：scudo 以 `mmap(addr=0x2000d0002008, len=0x40100, prot=WRITE,
-flags=MAP_FIXED|MAP_PRIVATE|MAP_ANON)` 申请内存，地址未按页对齐（真实内核同样
-返回 EINVAL）。下一步先确认该地址是 scudo 的布局计算还是解释器某条指令算错，
-再决定是补指令还是补 mmap 语义。
+### 本轮修复的真实缺陷
 
-工具：`core/examples/boot_image`（启动探针）、`scan_isa`（镜像指令覆盖率）、
-`check_words`（解码缺口按频次排序）。
+1. **打包重定位未解码**（影响面最大）。现代 bionic 库不产生 `.rela.dyn`，
+   只发 `DT_ANDROID_RELA`（APS2，SLEB128 分组）和 `DT_ANDROID_RELR`。
+   只读 `SHT_RELA` 的装载器一条也应用不上，`.data.rel.ro` 全是 0，
+   第一次虚调用就跳进地址 0 的 ELF 头。已实现两种格式；
+   注意 `r_info` 是整值写入，不是增量（累积会把符号索引变成垃圾）。
+2. **`DT_REL` / `DT_RELSZ` 未定义**，在 `match` 里被当成不可反驳绑定，
+   把后面的 `DT_JMPREL`、`DT_ANDROID_RELA`、`DT_RELR`、hash 全部遮蔽。
+   一个拼写就把 PLT 一起废掉了。
+3. **只执行段取指被拒**。AArch64 镜像常把代码段标成 `PF_X` 而无 `PF_R`，
+   取指却要求 `R|X`，于是每次进 libc++ 都 `PermissionDenied`。
+4. **LD1..LD4/ST1..ST4 结构访存**：忽略 load 位（store 当成 load 执行）、
+   没有后索引回写，`ld1 {v1.16b}, [x2], #16` 原地打转 —— 这就是 strnlen 死循环。
+5. **AND/BIC/ORR/ORN/EOR/BSL/BIT/BIF** 由 `(U, size<1:0>)` 决定；
+   BSL/BIT/BIF 需要把目的寄存器当第三操作数（原来按 AND/BIC 执行）。
+6. **XTN 与 SADDLP 共用一个解码键**，全部路由到 XTN，把求和悄悄变成截半。
+7. **UBFIZ/SBFIZ/BFI/UBFM/SBFM/BFM**：`imms < immr` 是"左移插入字段"，
+   不是"右旋后截取"。这条让 scudo 算出了未页对齐的 `MAP_FIXED` 地址。
+8. SIMD 寄存器偏移访存（`str s0, [x0, x3, lsl #2]`、`str q0, [x0, x3]`）。
+
+### 当前卡点
+
+scudo `SizeClassAllocator64::popBlocksImpl` 里 `Region->NumFreeBlocks` 非 0，
+但 `Region->FreeList` 为 null，随后 `strh` 写地址 8 触发 `PermissionDenied`。
+即：不是解码缺口，而是**分配器内部状态不一致** —— 说明此前某条指令
+（标志位、原子、或 SIMD 存储）算错，把链表头写丢了。
+
+排查建议：对比 `populateFreeListAndPopBlocks` 里的 `stxr` 循环与
+`ADDS/SUBS` 的 C/V 计算；必要时给 `mem.write` 加"值来源 PC"的记录，
+定位是谁把 `+0x20` 写成 0。
+
+工具：`core/examples/boot_image`（启动探针，`GRAFT_TRACE_SYS/PC/RELOC`
+分维度追踪）、`scan_isa`（镜像级指令覆盖）、`check_words`（解码缺口按频次排序，
+当前 0.43%）。
