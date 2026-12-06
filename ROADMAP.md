@@ -428,3 +428,51 @@ ABI 忠实度，这个交易是划算的。
 剩余缺口里频率最高的真实指令是 SIMD/浮点（`dup`、`cmge #0`、`ld1r`、`fadd .2d`、
 `fmul by element`、`fccmp`、`scvtf`），它们的位域规则不统一，需要逐组对照
 `llvm-mc` 验证，不能再靠心算掩码。
+
+---
+
+## 十、差分指令测试器：把「解释器和硬件不一致」变成可测的（2026-12-06 13:xx）
+
+前九节一直在靠人肉读反汇编猜语义，效率太低。这一节补的是**方法**：
+`core/examples/insn_diff.rs` + `tools/isa/insn_diff.py` 组成一个单指令差分器。
+
+- Rust 侧从固定种子铺 32 KiB 确定性内存、随机化 `x0..x30`/`SP`/`NZCV`/`q0..q31`，
+  在窗口正中执行**一条**指令，输出 PC/SP/NZCV/全部 X/Q 寄存器以及整块内存的 FNV 哈希；
+- Python 侧用 Unicorn 做同一件事，逐字段比对。谁错、错在哪个字段，一行就看得到。
+
+拿 bionic 自己的 `libc.so` 反汇编里 **20,000 条唯一编码**跑一遍：
+
+| 结果 | 数量 | 说明 |
+|---|---|---|
+| 完全一致（含 SIMD 与整块内存哈希） | 19,755 | 98.8% |
+| 分歧 | 245 | 见下 |
+
+分歧分类，以及这一轮真修掉的：
+
+| 类别 | 现象 | 处理 |
+|---|---|---|
+| `rev16` 16 条 | 做成了整寄存器字节反转 | **真 bug**：单源操作码顺序是 RBIT/REV16/REV32/REV/CLZ/CLS，代码把 0x01 映射成 REV，整族错位一格。已修 |
+| `movi` 若干 | `movi v0.2s, #1` 变成字节复制 | **真 bug**：立即数展开表被写成了「高位为偶就按 8 位复制」，实际是 `cmode<3:1>` 选宽度与移位。已按表重写 |
+| `stxr/stlxr` 15 条 | 无监视器也照样写入 | **真 bug**：注释写着「单线程，监视器必然还在」。已实现真正的独占监视器（地址匹配才成功，否则返回 1 且不写内存） |
+| `shrn/xtn` 11 条 | 我们清零高 64 位，Unicorn 保留 | **不是 bug**：写 64 位 SIMD 目标时架构上高 64 位归零，是 Unicorn 没建模 |
+| `rev` 25 条 | `sf=0` 的 REV32 | **不是 bug**：该编码未分配，capstone/Unicorn 各自妥协 |
+| `ushll/ushll2/ushl/addp/uaddlp/tbl/cmlt/mvn/umin` | 结果恒 0 或错 | **真缺口**：这些 SIMD 编码解到了别的组，且**静默返回 0**。这是最危险的一类，下一节列为待办 |
+
+指令修复对启动的影响：**依旧是 0**。`init` 还是停在 20,120 条。
+这再次确认卡点不是指令语义，而是别的东西——下一节给出新的定位。
+
+### scudo 卡点的新结论（推翻了第九节的一个猜测）
+
+之前认为「`RegionInfo[2].BlockList.First` 指向了另一个 region 的块」= 跨 region 破坏。
+**这个判断是错的**：`BatchGroup` 本来就住在 batch class 的 region 里，却被链进**各尺寸类**的
+`BlockList`，所以「类 1 的 BlockList 里有一个 batch region 的块」完全合法。
+
+用 `GRAFT_WATCH_LO=0x105075a8` 抓到唯一一次写入 `BlockList.First` 的指令是 libc+0x64e7c
+（`pushBlocksImpl` 的 `str x24,[x27]`），x24 由 `RegionBeg + (compactPtr << 4)` 解压而来，
+解压基址就是 batch region 的 `RegionBeg = 0x2000a0005000`——一切都对。
+
+真正的毒在别处：同一个块 `0x2000a0005000` 的 `BG->Batches`（+0x18/+0x20/+0x28）被写成
+`Size=4, First=Batches 自身`。`First` 指回自己只可能来自
+`CreateGroup()` 连续两次 `getBatchClassBlock()` **返回了同一个块**——batch class 的块被
+重复分配了一次。下一步要查的是本地缓存 `PerClass.Count/Entries` 的出入账
+（`refill` @ libc+0x6415c、`drain` @ +0x64910）。

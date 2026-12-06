@@ -303,6 +303,15 @@ impl Memory {
         self.pages.get(&align_down(addr, GUEST_PAGE)).map(|p| p.prot)
     }
 
+    /// Every materialised page, for differential testing against a reference
+    /// emulator. Returns `(guest_page, bytes)` in ascending address order.
+    pub fn snapshot_pages(&self) -> Vec<(u64, Vec<u8>)> {
+        self.pages
+            .iter()
+            .map(|(&addr, page)| (addr, page.data.to_vec()))
+            .collect()
+    }
+
     pub fn protect(&mut self, addr: u64, len: u64, prot: Prot) -> Result<(), MemError> {
         if len == 0 {
             return Ok(());
@@ -512,6 +521,21 @@ impl Memory {
                 u64::from_le_bytes(v),
             ));
         }
+        let (lo, hi) = (
+            WATCH_LO.load(std::sync::atomic::Ordering::Relaxed),
+            WATCH_HI.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        if lo != 0 && addr < hi && lo < addr + bytes.len() as u64 {
+            let n = bytes.len().min(8);
+            let mut b = [0u8; 8];
+            b[..n].copy_from_slice(&bytes[..n]);
+            eprintln!(
+                "RANGE write {addr:#x}+{} pc={:#x} value={:#x}",
+                bytes.len(),
+                WATCH_PC.load(std::sync::atomic::Ordering::Relaxed),
+                u64::from_le_bytes(b)
+            );
+        }
         let watch = WATCH_ADDR.load(std::sync::atomic::Ordering::Relaxed);
         if watch != 0 && addr <= watch && watch < addr + bytes.len() as u64 {
             eprintln!(
@@ -606,6 +630,9 @@ impl Memory {
 
 /// Address to trace writes to (`GRAFT_WATCH=0x...`), for diagnostics.
 pub static WATCH_ADDR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Half-open range to trace writes to (`GRAFT_WATCH_LO`/`GRAFT_WATCH_HI`).
+pub static WATCH_LO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WATCH_HI: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// When set (`GRAFT_WRITELOG=1`), keep the last 256 writes (pc, addr, len, value).
 pub static WRITE_LOG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Ring buffer backing `WRITE_LOG`; dumped by the boot probe on a fault.

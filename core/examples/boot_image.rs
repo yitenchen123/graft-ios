@@ -21,7 +21,21 @@ fn main() {
         .ok()
         .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
         .unwrap_or(0);
+    let hexvar = |k: &str| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0)
+    };
+    graft_core::mem::WATCH_LO.store(hexvar("GRAFT_WATCH_LO"), std::sync::atomic::Ordering::Relaxed);
+    graft_core::mem::WATCH_HI.store(hexvar("GRAFT_WATCH_HI"), std::sync::atomic::Ordering::Relaxed);
     let mut break_hits = 0u32;
+    let mut snap_hits = 0u32;
+    let snap_pc = hexvar("GRAFT_SNAP");
+    let trace_out = std::env::var("GRAFT_TRACE_OUT").ok();
+    let mut trace_file = trace_out.as_ref().map(|p| {
+        std::fs::File::create(p).expect("create trace file")
+    });
     if std::env::var_os("GRAFT_WRITELOG").is_some() {
         graft_core::mem::WRITE_LOG.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -117,6 +131,33 @@ fn main() {
             break;
         }
         last_pc = linked.vm.cpu.pc;
+        if let Some(f) = trace_file.as_mut() {
+            use std::io::Write;
+            let c = &linked.vm.cpu;
+            let _ = write!(f, "{:x}", last_pc);
+            for i in 0..31 {
+                let _ = write!(f, " {:x}", c.x[i]);
+            }
+            let nzcv = (c.n as u64) << 3 | (c.z as u64) << 2 | (c.c as u64) << 1 | c.v as u64;
+            let _ = write!(f, " {:x} {:x}", c.sp, nzcv);
+            for i in 0..32 {
+                let _ = write!(f, " {:x}", c.q[i]);
+            }
+            let _ = writeln!(f);
+        }
+        if snap_pc != 0 && last_pc == snap_pc {
+            snap_hits += 1;
+            let want: u32 = std::env::var("GRAFT_SNAP_HIT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1);
+            if snap_hits == want {
+                let path = std::env::var("GRAFT_SNAP_OUT").expect("GRAFT_SNAP_OUT");
+                dump_snapshot(&linked.vm, &path);
+                println!("snapshot written to {path} at {last_pc:#x} (hit {snap_hits})");
+                return;
+            }
+        }
         if let Ok(w) = linked.vm.mem.fetch_u32(last_pc) {
             if std::env::var_os("GRAFT_TRACE_PC").is_some() {
                 eprintln!(
@@ -142,7 +183,7 @@ fn main() {
                     }
                 }
                 eprintln!("sp={:#x}", linked.vm.cpu.sp);
-                for r in [19usize, 21, 22, 24, 25] {
+                for r in [4usize, 9, 19, 21, 22, 24, 25] {
                     let p = linked.vm.cpu.x[r];
                     if p == 0 {
                         continue;
@@ -178,6 +219,18 @@ fn main() {
                     other => format!("{other:?}"),
                 };
                 println!("STOP exec at {last_pc:#x}: {es} prot={:?}", linked.vm.mem.prot_at(last_pc));
+                if let Ok(spec) = std::env::var("GRAFT_STOP_DUMP") {
+                    if let Some((a, l)) = spec.split_once(':') {
+                        let a = u64::from_str_radix(a.trim_start_matches("0x"), 16).unwrap_or(0);
+                        let l = u64::from_str_radix(l.trim_start_matches("0x"), 16).unwrap_or(0);
+                        for off in (0..l).step_by(8) {
+                            match linked.vm.mem.read_u64(a + off) {
+                                Ok(v) if v != 0 => println!("  dump +{off:03x} = {v:016x}"),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 for l in &linked.libraries {
                     if last_pc >= l.base && last_pc < l.base + l.span {
                         println!("  at {} +{:#x}", l.soname, last_pc - l.base);
@@ -244,9 +297,51 @@ fn main() {
     } else {
         println!("steps={steps} last_pc={last_pc:#x} (no exit)");
     }
+    if let Some(path) = std::env::var_os("GRAFT_DUMP_FINAL") {
+        use std::io::Write;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&path).expect("create dump"));
+        let mut n = 0u64;
+        for (addr, data) in linked.vm.mem.snapshot_pages() {
+            if addr >= 0x2000_0000_0000 && addr < 0x2000_b000_0000 {
+                f.write_all(&addr.to_le_bytes()).unwrap();
+                f.write_all(&data).unwrap();
+                n += 1;
+            }
+        }
+        f.flush().unwrap();
+        println!("final dump written to {:?} ({n} pages)", path);
+    }
     let out = String::from_utf8_lossy(&linked.vm.output).to_string();
     if !out.is_empty() {
         println!("--- guest output ({} bytes) ---", linked.vm.output.len());
         println!("{}", out.chars().take(4000).collect::<String>());
     }
+}
+
+/// Serialise CPU state plus every materialised page so a reference emulator
+/// (Unicorn) can replay the same instruction stream from an identical state.
+fn dump_snapshot(vm: &graft_core::interp::Vm, path: &str) {
+    use std::io::Write;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path).expect("create snapshot"));
+    let c = &vm.cpu;
+    let nzcv = (c.n as u64) << 3 | (c.z as u64) << 2 | (c.c as u64) << 1 | c.v as u64;
+    f.write_all(b"GRAFTSNP1").unwrap();
+    f.write_all(&c.pc.to_le_bytes()).unwrap();
+    f.write_all(&c.sp.to_le_bytes()).unwrap();
+    f.write_all(&nzcv.to_le_bytes()).unwrap();
+    f.write_all(&c.tls.to_le_bytes()).unwrap();
+    f.write_all(&c.fpcr.to_le_bytes()).unwrap();
+    for i in 0..31 {
+        f.write_all(&c.x[i].to_le_bytes()).unwrap();
+    }
+    for i in 0..32 {
+        f.write_all(&c.q[i].to_le_bytes()).unwrap();
+    }
+    let pages = vm.mem.snapshot_pages();
+    f.write_all(&(pages.len() as u64).to_le_bytes()).unwrap();
+    for (addr, data) in pages {
+        f.write_all(&addr.to_le_bytes()).unwrap();
+        f.write_all(&data).unwrap();
+    }
+    f.flush().unwrap();
 }

@@ -97,6 +97,17 @@ const DEFAULT_HEAP_BASE: u64 = 0x0000_7fff_0000_0000;
 /// Anonymous `mmap` cursor. Sits between the loaded image/heap and the stack.
 const MMAP_BASE: u64 = 0x0000_2000_0000_0000;
 
+/// Where `CLOCK_MONOTONIC` starts counting from, in seconds.
+///
+/// Linux starts the monotonic clock at *boot*, which on a real device is a
+/// small number of seconds. Returning a wall-clock value (1.7e9) instead makes
+/// any consumer that computes `now - last_checkpoint` conclude that decades
+/// have elapsed — that is exactly what scudo's `releaseToOSMaybe` does, so it
+/// immediately hands pages back to the OS and recycles `BatchGroup`s that are
+/// still live. One second after "boot" keeps the value comfortably non-zero
+/// (consumers divide by it) while staying in the range Linux produces.
+const BOOT_EPOCH_SECS: u64 = 1;
+
 /// Thread lifecycle inside one guest address space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadState {
@@ -170,6 +181,11 @@ pub struct Vm {
     /// Why the running thread is about to be parked (consumed by the switch).
     pub pending_wait_addr: u64,
     pub pending_wait_fd: bool,
+    /// Address of the last `LDXR`/`LDAXR`: the exclusive monitor. A
+    /// store-exclusive must fail when no matching monitor is held, otherwise
+    /// mis-paired LL/SC sequences write through and corrupt lock-free
+    /// structures such as scudo's freelist.
+    pub exclusive: Option<u64>,
 }
 
 impl Default for Vm {
@@ -203,6 +219,7 @@ impl Vm {
             restart_syscall: false,
             pending_wait_addr: 0,
             pending_wait_fd: false,
+            exclusive: None,
         }
     }
 
@@ -736,13 +753,22 @@ impl Vm {
                     let mut buf = [0u8; 8];
                     buf[..n].copy_from_slice(&b);
                     let v = u64::from_le_bytes(buf);
+                    // Arm the monitor: only a store-exclusive to this exact
+                    // address may succeed next.
+                    self.exclusive = Some(addr);
                     write_xzr(&mut self.cpu, rt as u8, v, size == 3);
                 } else {
-                    let v = read_xzr(&self.cpu, rt as u8, size == 3);
-                    self.mem.write(addr, &v.to_le_bytes()[..n])?;
-                    // Single thread: the exclusive monitor is always still
-                    // held, so the store succeeds (status 0).
-                    write_xzr(&mut self.cpu, rs as u8, 0, true);
+                    let held = self.exclusive == Some(addr);
+                    self.exclusive = None;
+                    if held {
+                        let v = read_xzr(&self.cpu, rt as u8, size == 3);
+                        self.mem.write(addr, &v.to_le_bytes()[..n])?;
+                        write_xzr(&mut self.cpu, rs as u8, 0, true);
+                    } else {
+                        // Monitor not held: report failure and leave memory
+                        // untouched, exactly like the hardware store-exclusive.
+                        write_xzr(&mut self.cpu, rs as u8, 1, true);
+                    }
                 }
             }
             Insn::AtomicRmw { op, size, rs, rt, rn } => {
@@ -1005,9 +1031,12 @@ impl Vm {
                 self.cpu.q[rd as usize] = simd_three(6, size, q, a, 0, 0);
             }
             Insn::SimdMovi { q, rd, value } => {
-                let mask = if q { u128::MAX } else { 0xffff_ffff_ffff_ffff };
-                self.cpu.q[rd as usize] =
-                    (self.cpu.q[rd as usize] & !mask) | (value & mask);
+                // A 64-bit destination zeroes bits 127:64 of the SIMD register.
+                self.cpu.q[rd as usize] = if q {
+                    value
+                } else {
+                    value & 0xffff_ffff_ffff_ffff
+                };
             }
             Insn::SimdShiftImm { logical_right, size, q, imm, rn, rd } => {
                 let esize = 8u32 << size;
@@ -1864,9 +1893,18 @@ impl Vm {
                 self.cpu.x[0] = 8;
             }
             SYS_CLOCK_GETTIME => {
-                // Synthetic monotonic clock derived from executed steps.
+                // CLOCK_REALTIME starts at the epoch; CLOCK_MONOTONIC must start
+                // near zero (or, like Linux, at boot time). Reporting a wall
+                // clock as monotonic makes consumers such as scudo's
+                // release-to-OS heuristic believe decades have passed since the
+                // last checkpoint, so they release pages immediately.
+                let monotonic = a0 == 1 || a0 == 4; // CLOCK_MONOTONIC / _RAW
                 let mut ts = [0u8; 16];
-                let sec = 1_700_000_000u64 + self.steps / 1000;
+                let sec = if monotonic {
+                    BOOT_EPOCH_SECS + self.steps / 1000
+                } else {
+                    1_700_000_000u64 + self.steps / 1000
+                };
                 let nsec = (self.steps % 1000) * 1_000_000;
                 ts[..8].copy_from_slice(&sec.to_le_bytes());
                 ts[8..].copy_from_slice(&nsec.to_le_bytes());
@@ -1911,6 +1949,9 @@ impl Vm {
                 // guest can probe optional features and fall back gracefully.
                 self.cpu.x[0] = ENOSYS as u64;
             }
+        }
+        if std::env::var_os("GRAFT_TRACE_SYS").is_some() {
+            eprintln!("  -> ret {:#x}", self.cpu.x[0] as i64);
         }
         Ok(())
     }
@@ -3025,12 +3066,16 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
     // Data-processing (1 source): CLZ/RBIT/REV/REV16/REV32.
     if insn & 0x7fe0_0000 == 0x5ac0_0000 {
         let op = (insn >> 10) & 0x3f;
+        // Opcode order is RBIT, REV16, REV32, REV, CLZ, CLS — *not* the order
+        // of the `OneSrc` enum. Mapping 0x01 to REV instead of REV16 made every
+        // `rev16` do a full byte swap, which silently corrupts endianness
+        // conversions (`bswap`, network headers, UTF-16 paths).
         let op = match op {
-            0x04 => 0u32, // CLZ
-            0x00 => 1,    // RBIT
-            0x01 => 2,    // REV
-            0x02 => 3,    // REV16
-            0x03 => 4,    // REV32
+            0x00 => 1u32, // RBIT
+            0x01 => 3,    // REV16
+            0x02 => 4,    // REV32
+            0x03 => 2,    // REV
+            0x04 => 0,    // CLZ
             _ => 99,
         };
         if op != 99 {
@@ -3567,51 +3612,66 @@ fn bitfield_value(sf: bool, opc: u32, immr: u32, imms: u32, src: u64, dst: u64) 
 /// ARM `DecodeBitMasks` for logical-immediate instructions (AND/ORR/EOR/ANDS
 /// with N:immr:imms). Returns the replicated/rotated immediate.
 /// Expand an AdvSIMD modified immediate (`cmode`/`op`) into the 128-bit value
-/// stored by `movi`. Returns `None` for `mvni`-style inverted forms that this
-/// minimal model does not need yet.
+/// stored by `movi`.
+///
+/// The encoding is a table, not a formula: `cmode<3:1>` selects the element
+/// width and the left shift, `cmode<0>` picks between the two shifts of a pair
+/// and `op` complements the result (`mvni`). Getting this wrong is silent —
+/// `movi v0.2s, #1` decodes through `cmode = 0` and must produce
+/// `0x0000_0001_0000_0001`, not a byte-replicated pattern.
 fn advsimd_expand_imm(imm8: u8, cmode: u32, op: u32) -> Option<u128> {
-    // cmode 1110: op=0 replays the byte across all 16 lanes (`movi v.16b`),
-    // op=1 places it in the top byte of each 64-bit lane (`movi v.2d`). The
-    // two differ only when imm8 != 0, so treating op=1 as "all ones" silently
-    // fills an entire `movi v0.2d, #0` destination with 0xff.
-    if cmode == 0b1110 {
+    let imm = imm8 as u128;
+
+    // Repeat a `bits`-wide pattern until the register is full.
+    fn replicate(pattern: u128, bits: u32) -> u128 {
         let mut out = 0u128;
-        if op == 1 {
-            let lane = (imm8 as u128) << 56;
-            out = lane | (lane << 64);
-        } else {
-            for i in 0..16 {
-                out |= (imm8 as u128) << (i * 8);
+        let mut i = 0u32;
+        while i < 128 / bits {
+            out |= pattern << (i * bits);
+            i += 1;
+        }
+        out
+    }
+
+    let value = match cmode >> 1 {
+        // 32-bit element, LSL #0/#8/#16/#24.
+        0..=3 => replicate((imm << ((cmode >> 1) * 8)) & 0xffff_ffff, 32),
+        // 16-bit element, LSL #0.
+        4 => replicate(imm & 0xffff, 16),
+        // 16-bit element, LSL #8.
+        5 => replicate((imm << 8) & 0xffff, 16),
+        // 32-bit element, LSL #0 (cmode 1100) or #8 (cmode 1101).
+        6 => replicate((imm << ((cmode & 1) * 8)) & 0xffff_ffff, 32),
+        // cmode 1110/op=0: byte replication. cmode 1110/op=1: `movi Vd.2D`,
+        // which places imm8 in bits 15:8 of each 64-bit lane. cmode 1111/op=1:
+        // eight-bit bitmask, each output byte 0xff when its input bit is set.
+        _ => {
+            if cmode == 0b1110 {
+                if op == 0 {
+                    replicate(imm & 0xff, 8)
+                } else {
+                    let lane = (imm & 0xff) << 8;
+                    lane | (lane << 64)
+                }
+            } else if cmode == 0b1111 && op == 1 {
+                let mut out = 0u128;
+                for i in 0..8 {
+                    if imm8 >> i & 1 == 1 {
+                        out |= 0xffu128 << (i * 8);
+                    }
+                }
+                out
+            } else {
+                return None;
             }
         }
-        return Some(out);
+    };
+
+    // `op = 1` below cmode 1110 is `mvni`: the same expansion, ones-complemented.
+    if op == 1 && cmode < 0b1110 {
+        return Some(!value);
     }
-    if cmode >= 0b1100 {
-        // 32-bit replication (cmode 1100/1101).
-        let v = (imm8 as u32) << ((cmode & 1) * 8);
-        let v = v as u64;
-        let w = (v as u128) | ((v as u128) << 32);
-        return Some(w);
-    }
-    if cmode & 1 == 0 {
-        // 8-bit replication, shifted by (cmode>>1)*8 within the byte lane.
-        let shift = (cmode >> 1) * 8;
-        let b = ((imm8 as u128) << shift) & 0xff;
-        let mut out = 0u128;
-        for i in 0..16 {
-            out |= b << (i * 8);
-        }
-        Some(out)
-    } else {
-        // 16-bit replication: high byte is imm8, low byte is 0x00 or 0xFF.
-        let lo = if cmode & 2 != 0 { 0xffu16 } else { 0x00 };
-        let v = ((imm8 as u16) << 8) | lo;
-        let mut out = 0u128;
-        for i in 0..8 {
-            out |= (v as u128) << (i * 16);
-        }
-        Some(out)
-    }
+    Some(value)
 }
 
 fn decode_bitmask_immediate(sf: bool, n: u32, imms: u32, immr: u32) -> u64 {
@@ -3838,6 +3898,70 @@ mod tests {
         assert!(matches!(decode(0x6f00e400), Ok(Insn::SimdMovi { q: true, .. })));
     }
 
+    /// The AdvSIMD modified-immediate table is easy to get subtly wrong: a
+    /// byte-replicated answer for a 32-bit lane looks plausible and is never
+    /// flagged. These are the encodings bionic actually emits.
+    #[test]
+    fn advsimd_modified_immediates_follow_the_encoding_table() {
+        let run = |word: u32| {
+            let mut vm = Vm::new();
+            vm.mem.map_zeroed(0x1000, 0x2000, Prot::RWX).unwrap();
+            vm.mem.write(0x1000, &word.to_le_bytes()).unwrap();
+            vm.cpu.pc = 0x1000;
+            vm.step().unwrap();
+            vm.cpu.q[word as usize & 0x1f]
+        };
+        // movi v0.2s, #1 -> 0x0000000100000001, upper half of Q zeroed.
+        assert_eq!(run(0x0f00_0420), 0x0000_0001_0000_0001);
+        // movi v0.8b, #1 -> byte replication.
+        assert_eq!(run(0x0f00_e420), 0x0101_0101_0101_0101);
+        // movi v0.16b, #0 stays a broadcast.
+        assert_eq!(run(0x4f00_e400), 0);
+        // movi v1.2s, #0x42, lsl #24.
+        assert_eq!(run(0x0f02_6441), 0x4200_0000_4200_0000);
+    }
+
+    /// REV16 must swap bytes inside each halfword, not the whole register: the
+    /// opcode order is RBIT, REV16, REV32, REV, CLZ, CLS.
+    #[test]
+    fn rev16_swaps_bytes_within_halfwords() {
+        let mut vm = Vm::new();
+        vm.mem.map_zeroed(0x1000, 0x2000, Prot::RWX).unwrap();
+        // rev w9, w10
+        vm.mem.write(0x1000, &0x5ac0_0549u32.to_le_bytes()).unwrap();
+        vm.cpu.pc = 0x1000;
+        vm.cpu.x[10] = 0x1234_5678;
+        vm.step().unwrap();
+        assert_eq!(vm.cpu.x[9], 0x3412_7856);
+    }
+
+    /// A store-exclusive without a matching load-exclusive must not write.
+    #[test]
+    fn store_exclusive_requires_a_matching_monitor() {
+        let mut vm = Vm::new();
+        vm.mem.map_zeroed(0x1000, 0x2000, Prot::RWX).unwrap();
+        vm.mem.write(0x1000, &0xdead_beefu32.to_le_bytes()).unwrap();
+        // stxr w1, w0, [x2]
+        vm.cpu.x[0] = 0x1111_1111;
+        vm.cpu.x[2] = 0x1000;
+        vm.cpu.pc = 0x2000;
+        vm.mem.write(0x2000, &0x8801_0041u32.to_le_bytes()).unwrap();
+        vm.step().unwrap();
+        assert_eq!(vm.cpu.x[1], 1, "no monitor: store must report failure");
+        assert_eq!(&vm.mem.read(0x1000, 4).unwrap(), &0xdead_beefu32.to_le_bytes());
+
+        // ldxr w0, [x2] then stxr w1, w3, [x2] succeeds.
+        vm.mem.write(0x2000, &0x885f_7c40u32.to_le_bytes()).unwrap(); // ldxr w0,[x2]
+        vm.cpu.pc = 0x2000;
+        vm.step().unwrap();
+        vm.cpu.x[3] = 0x2222_2222;
+        vm.mem.write(0x2000, &0x8801_0043u32.to_le_bytes()).unwrap(); // stxr w1,w3,[x2]
+        vm.cpu.pc = 0x2000;
+        vm.step().unwrap();
+        assert_eq!(vm.cpu.x[1], 0, "monitor held: store must succeed");
+        assert_eq!(&vm.mem.read(0x1000, 4).unwrap(), &0x2222_2222u32.to_le_bytes());
+    }
+
     #[test]
     fn decodes_svc() {
         assert!(matches!(decode(0xd4000001), Ok(Insn::Svc(0))));
@@ -4062,8 +4186,22 @@ mod tests {
         let mut vm = Vm::new();
         let p = 0x300000u64;
         vm.mem.map_zeroed(p, 0x1000, Prot::RW).unwrap();
+
+        // CLOCK_MONOTONIC counts from boot, so it must be small and non-zero —
+        // reporting a wall clock here makes scudo's release-to-OS heuristic
+        // believe decades have elapsed and drop live pages.
         assert_eq!(syscall(&mut vm, SYS_CLOCK_GETTIME, [1, p, 0, 0, 0, 0]), 0);
+        let mono = vm.mem.read_u64(p).unwrap();
+        assert!((1..1000).contains(&mono), "monotonic clock should start near boot, got {mono}");
+
+        // CLOCK_REALTIME is a wall clock and must look like one.
+        assert_eq!(syscall(&mut vm, SYS_CLOCK_GETTIME, [0, p, 0, 0, 0, 0]), 0);
         assert!(vm.mem.read_u64(p).unwrap() >= 1_700_000_000);
+
+        // Monotonic time never runs backwards between two calls.
+        assert_eq!(syscall(&mut vm, SYS_CLOCK_GETTIME, [1, p, 0, 0, 0, 0]), 0);
+        assert!(vm.mem.read_u64(p).unwrap() >= mono);
+
         assert_eq!(syscall(&mut vm, SYS_GETTIMEOFDAY, [p, 0, 0, 0, 0, 0]), 0);
         assert!(vm.mem.read_u64(p).unwrap() >= 1_700_000_000);
     }
