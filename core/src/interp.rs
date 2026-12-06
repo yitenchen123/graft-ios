@@ -3148,11 +3148,17 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             rd: insn & 0x1f,
         });
     }
-    // UDIV / SDIV: opcode 2 = UDIV, 3 = SDIV. The mask must leave bit 11 (the
-    // low opcode bit) free. Locking it to 0 could only ever match UDIV, so
-    // every SDIV fell through to "invalid instruction" — and `signed` came from
-    // bit 30, which is not part of this encoding at all.
-    let div_key = insn & 0x1fe0_fc00;
+    // UDIV / SDIV: opcode 2 = UDIV, 3 = SDIV. The mask must leave bit 10 (the
+    // signed/opcode bit) free so UDIV and SDIV are distinct, but it MUST lock
+    // bit 30..29 as well. The old mask 0x1fe0_fc00 left bit 29 free, so every
+    // `rev Wd,Wn` (0x5AC0_xxxx) collided with UDIV (0x1AC0_0800): PCRE2's
+    // link-patching loop does `rev w9,w9; lsr w9,w9,#16` to build a big-endian
+    // BRA->KET link, and the mis-decoded `udiv w9,w9,wzr` produced 0. The link
+    // was written as 0, so pcre2 match spun forever at its GETLINK loop.
+    // 0x7fe0_fc00 locks sf(31) and opcode bits[28:21], cleanly separating DIV
+    // (0x1AC0_08xx/0x1AC0_0Cxx) from the Data-processing-1-source family
+    // (REV/REV16/REV32/CLZ/RBIT, 0x5AC0_xxxx / 0xDAC0_xxxx).
+    let div_key = insn & 0x7fe0_fc00;
     if div_key == 0x1ac0_0800 || div_key == 0x1ac0_0c00 {
         return Ok(Insn::Div {
             sf: (insn >> 31) & 1 == 1,
@@ -4835,6 +4841,23 @@ mod tests {
                 assert_eq!(lane, (i as u16 + 1) >> 1, "ushl right lane {i}");
             }
         }
+    }
+
+    #[test]
+    fn rev32_w_zero_extends() {
+        // `rev w9, w9` (5ac00929) on a 32-bit zero-extended value must
+        // byte-swap the low word and leave the high word clear. PCRE2's
+        // link-patching loop relies on this: rev(0x53) >> 16 must be 0x53,
+        // otherwise the BRA->KET link is written as 0 and match loops forever.
+        let mut vm = Vm::new();
+        vm.cpu.x[9] = 0x53;
+        let insn = decode(0x5ac0_0929).unwrap();
+        assert!(
+            matches!(insn, Insn::OneSrc { op: 4, sf: false, .. }),
+            "rev must decode as OneSrc, not Div: {insn:?}"
+        );
+        vm.exec_one(insn, 0).unwrap();
+        assert_eq!(vm.cpu.x[9], 0x5300_0000, "rev w9,w9 of 0x53");
     }
 
     #[test]

@@ -52,20 +52,26 @@ FATAL 消息，而不是继续猜。每修一个就推进一大截：
 **100,000,000 步 step budget 耗尽，`no exit` / 无 reboot / 无 STOP**（之前是 1290 万步
 reboot）。init 现在进入 libpcre2 的代码区持续运行。
 
-### 剩余卡点（P0，已确认真死循环）：libpcre2 10.46 pattern 遍历 self-loop
+### ~~剩余卡点 P0：libpcre2 self-loop~~ —— 已解决（根因是 DIV/REV 解码冲突）
 
-`0x10813efc`（libpcre2.so）1 亿步耗尽于此。已用定点工具确认：
+**上一节的判断"不是解释器 bug"是错的。** 真正的根因：DIV 解码 mask
+`0x1fe0_fc00` 没锁 bit29，导致 `rev w9,w9`（`0x5ac00929`）被误匹配成
+`udiv w9,w9,wzr`（两者 div_key 都是 `0x1ac00800`），9/0=0。PCRE2 编译结束时
+用 `rev w9,w9; lsr w9,w9,#16` 把 BRA→KET link 转成 big-endian，结果 w9 变 0，
+link 被写成 `00 00`，match 时在 GETLINK 循环 `0x10813efc` 自环。
 
-- `GRAFT_BREAK=0x10813f00`（循环出口）1 亿步 **0 次命中**，恒停在 `b.ne`——真死循环。
-- 循环用 `ldrb w11,[x11,#1]` 覆盖 x11 低 32 位，`byte[0x6189..0x618a]=0`
-  使 next-offset=0，x11 永远回到起点 `0x6188`，到不了终点 x9=`0x61db`。
-- **不是解释器 bug**：8 条依赖指令过 `insn_diff.py` 0 diverged；32 位写零扩展正确；
-  `GRAFT_WATCH` 证明 pattern 字节是 pcre2_compile 自己写的。
-- 字节流是 `OP_CHARI(0x1d)`+字符、匹配 `/dev/s...` 的 SELinux/property 正则。
+- 定位链：`GRAFT_PEEK` 读出 link=`0` 而 KET back-link=`0x53`；
+  `GRAFT_WATCH` 抓到 `pc=0x108043e4` 写 0；`GRAFT_BREAK` 逐级确认
+  `rev` 前后 w9 都是 `0x53`（未生效）；单测 `rev32_w_zero_extends` 复现
+  `decode(0x5ac00929) == Div` 而非 `OneSrc`。
+- 修复：DIV mask `0x1fe0_fc00` → `0x7fe0_fc00`（锁 sf/bit30..29）。
+- 验证：`cargo test --release` 167 全绿；REV/REV16/REV32/UDIV/SDIV 七条
+  `insn_diff` 全 ok；完整镜像实跑 **24,560,385 步走到 `exit_group(127)`**
+  （退出前 `reboot(RB_POWER_OFF)`，是合成镜像缺 second-stage 的预期 shutdown），
+  不再是 1 亿步自环。详见 ROADMAP 第十五节。
 
-判断：`0x89 00 00 1b` 疑似 4 字节 header，循环起点 `x26` 可能应跳过它从
-`0x618c` 开始，或 init 传入的正则触发 pcre2 10.46 边界路径。**未解决**，
-下一步对照 pcre2 10.46 的 self-relative offset 编码规则确认 x26 起点。详见 ROADMAP 第十三节。
+**当前状态**：init 初始化链已全线打通。下一个工作项是给合成镜像补齐
+second-stage 目标（zygote / init.rc 后续），属镜像构造而非解释器。
 
 ## 本轮结论（历史）：Logical (immediate) 的 Rn=31 当成 SP，制造出 2^52 字节的 malloc
 

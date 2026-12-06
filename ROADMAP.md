@@ -714,3 +714,64 @@ Unicorn 在 `|shift|` 达 32747（远超 16 位 lane 宽度）时的边界行为
 - 完整镜像 1 亿步实跑不变：`steps=100000000, last_pc=0x10813eec, (no exit)`。
   pcre2 self-loop 卡点与 SIMD 无关（那 8 条标量指令早已 0 diverged），
   仍是下一个要攻的点（见第十三节）。
+
+## 第十五节：定位并修复真正的启动卡点 —— DIV/REV 解码冲突（`rev` 被解成 `udiv`）
+
+这是整个项目至此最重要的一个解释器 bug。第十三节的 pcre2 self-loop
+和第十四节遗留的 P0 卡点，根因**不是** pcre2 数据、不是 SIMD、不是边界
+语义，而是一条 AArch64 指令被静默错解。
+
+### 定位链（全程定点工具,不靠猜）
+
+1. `GRAFT_PEEK=10813ee4:r11:0:16` 在循环入口 dump 出 pattern 字节：
+   `0x6188: 89 00 00 1b`（`0x89`=OP_SBRAPOS/BRA），link 字段
+   `byte[0x6189..0x618a] = 00 00`（= self-loop），而 KET 的 back-link
+   却是正确的 `0x0053`。x9 终点 = `0x61db` = `0x6188+0x53`。
+2. `GRAFT_WATCH=0x20017000618a` 抓到写 0 的指令：`pc=0x108043e4`
+   （`sturh w9,[x11,#1]`）。反汇编上下文是 PCRE2 编译结束后的
+   link 回填循环：`sub w9,w8,w11; ldurh w10,[x11,#1]; rev w9,w9;
+   lsr w9,w9,#16; sturh w9,[x11,#1]; sub x11,x11,x10; cbnz w10,loop`。
+3. `GRAFT_BREAK` 逐级抓 w9：
+   - `0x108043d8`（rev 前）：x9=`0x53` ✓（`sub` 结果正确）
+   - `0x108043dc`（lsr 前，即 rev 后）：x9 仍是 `0x53` ✗
+     —— **`rev w9,w9` 没有生效**。
+4. 单元测试 `rev32_w_zero_extends` 复现：`decode(0x5ac00929)` 竟返回
+   **`Div { sf:false, signed:false, rm:0, rn:9, rd:9 }`** —— `rev w9,w9`
+   被解成了 `udiv w9, w9, wzr`，9/0=0，所以 w9 变 0，`lsr` 后写入的
+   link 就是 0。
+
+### 根因
+
+`core/src/interp.rs` 中 DIV 的 decode mask 是 `0x1fe0_fc00`，**没有锁住
+bit 29**。DIV 编码是 `0x1AC0_08xx/0x1AC0_0Cxx`，而 `rev Wd,Wn` 是
+`0x5AC0_xxxx`；两者在 bit29 不同（DIV=0, REV=1）。mask 放过 bit29 后：
+
+```
+rev w9,w9 = 0x5ac00929 & 0x1fe0fc00 = 0x1ac00800 = UDIV key
+```
+
+于是所有 `rev`/`rev16`/`rev32` 只要 Rm 字段恰好为 0 就被吞进 DIV 分支，
+再也不会走到 Data-processing(1-source) 的 REV 解码。这解释了为什么
+ROADMAP 早期"修过 REV16"却仍出错——那次只改了 OneSrc 内部的 op 映射，
+但 REV 指令压根到不了 OneSrc。
+
+### 修复
+
+DIV mask `0x1fe0_fc00` → `0x7fe0_fc00`（额外锁住 sf/bit30..29）。
+修复后：
+- `rev w9,w9` → `OneSrc{op:4}` → `0x53` 正确变为 `0x53000000`；
+- UDIV/SDIV（w/x, signed/unsigned）全部仍正确解码；
+- 新增回归测试 `rev32_w_zero_extends`（断言 decode 变体 + 执行结果）。
+
+### 验证
+
+- `cargo test --release`：167 单测 + 集成 + doc 全绿。
+- `insn_diff`：REV/REV16/REV32/UDIV/SDIV 七条编码全部 `ok`。
+- 完整镜像实跑（`GRAFT_ARGV="init second_stage" boot_image stage.erofs /system/bin/init`）：
+  **init 不再 self-loop，24,560,385 步走到 `exit_group(127)` 正常退出**。
+  退出前 syscall 序列含 `reboot(RB_POWER_OFF, 0xfee1dead)` + `exit_group(127)`，
+  是合成镜像缺 second-stage 目标时 init 的预期 shutdown 路径，不是崩溃。
+  对比修复前：1 亿步恒停 `0x10813efc`（pcre2 GETLINK 自环）。
+  一个 mask 位的修复把卡点从"永不前进"变成"走完整个 init 初始化链"。
+- 下一步：给合成镜像补齐 second-stage 目标（zygote / init.rc 后续），
+  让 init 从 shutdown 转为继续启动 Android 用户态；这属于镜像构造而非解释器。
