@@ -371,3 +371,28 @@ ABI 忠实度，这个交易是划算的。
 
 **吞吐基线**：直通后端每指令 0 开销，只剩系统调用边界；解释器仍是 ~12 万条/秒，
 作为对拍基线保留，不再优化。
+
+---
+
+## 八、CI 状态（2026-12-06 11:41，已转绿）
+
+连续三次 `failure` 的根因只有一个字符级拼写错误，`core` job 一直是绿的：
+
+| 项 | 结果 |
+|---|---|
+| 失败点 | `app/Graft/Design/GraftTheme.swift:135` `repeatForever(autoreturns:)` |
+| 编译器原文 | `error: incorrect argument label in call (have 'autoreturns:', expected 'autoreverses:')` |
+| 修复 | `689af77`，`repeatForever(autoreverses: false)` |
+| 复跑 | run `47604354872`：`Rust core` ✅、`Build IPA` ✅ |
+| 产物 | `Graft-trollstore` 7.63 MiB（unsigned IPA）、`graft-core-ios` 6.60 MiB |
+
+`core` job 在 CI 上本来就通过，且验证的东西比本地多：
+
+- `cargo test`（**debug** 模式，154 项）——本地此前只跑 `--release`，debug 的溢出检查是另一套；
+- `tools/aotc` 构建；
+- `cargo build --release --target aarch64-apple-ios`（真 iOS 交叉编译，sandbox 里装不了这个 target）。
+
+`runs-on: xcode-27` 是自托管 runner，标签有效，不是排队问题。
+
+**教训**：CI 的失败信息必须自己去看日志，不要靠猜。这三次红跟 Rust core、跟镜像、跟指令集**毫无关系**，
+只是一个 Swift 参数标签写错；如果先入为主去改 core，会白改一遍。
