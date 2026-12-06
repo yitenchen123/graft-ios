@@ -133,7 +133,7 @@ fn main() {
         }
         if break_pc != 0 && last_pc == break_pc {
             break_hits += 1;
-            if break_hits <= 6 {
+            if break_hits <= 40 {
                 eprintln!("== break #{break_hits} at {last_pc:#x} ==");
                 for i in 0..31 {
                     eprint!("x{i}={:#x} ", linked.vm.cpu.x[i]);
@@ -155,6 +155,16 @@ fn main() {
                         }
                     }
                     eprintln!("mem[x{r}={p:#x}]: {hex}");
+                    if r == 19 {
+                        let mut line = String::new();
+                        for off in (0..0xc0).step_by(8) {
+                            match linked.vm.mem.read_u64(p + off) {
+                                Ok(v) if v != 0 => line.push_str(&format!("+{off:02x}={v:x} ")),
+                                _ => {}
+                            }
+                        }
+                        eprintln!("  regionfields: {line}");
+                    }
                 }
             }
         }

@@ -456,19 +456,25 @@ impl Vm {
                     set_add_sub_flags(&mut self.cpu, a, b, result, sub, sf);
                 }
             }
-            Insn::LoadStorePair { load, sf, pre, post, imm, rt, rt2, rn } => {
+            Insn::LoadStorePair { load, sf, signed, pre, post, imm, rt, rt2, rn } => {
+                // LDPSW loads two 32-bit words and sign-extends each into its
+                // 64-bit destination; every other form has sf's width.
                 let scale = if sf { 8u64 } else { 4 };
+                let widen = |raw: &[u8]| -> u64 {
+                    let mut buf = [0u8; 8];
+                    buf[..raw.len()].copy_from_slice(raw);
+                    let v = u64::from_le_bytes(buf);
+                    if signed { (v as u32 as i32) as i64 as u64 } else { v }
+                };
                 let base = if rn == 31 { self.cpu.sp } else { self.cpu.x[rn as usize] };
                 let addr = if post { base } else { base.wrapping_add(imm as u64) };
                 if load {
                     let raw = self.mem.read(addr, scale as usize)?;
-                    let mut buf = [0u8; 8];
-                    buf[..raw.len()].copy_from_slice(&raw);
-                    write_xzr(&mut self.cpu, rt as u8, u64::from_le_bytes(buf), sf);
+                    let v1 = widen(&raw);
+                    write_xzr(&mut self.cpu, rt as u8, v1, sf || signed);
                     let raw2 = self.mem.read(addr.wrapping_add(scale), scale as usize)?;
-                    let mut buf2 = [0u8; 8];
-                    buf2[..raw2.len()].copy_from_slice(&raw2);
-                    write_xzr(&mut self.cpu, rt2 as u8, u64::from_le_bytes(buf2), sf);
+                    let v2 = widen(&raw2);
+                    write_xzr(&mut self.cpu, rt2 as u8, v2, sf || signed);
                 } else {
                     let v1 = read_xzr(&self.cpu, rt as u8, sf).to_le_bytes();
                     self.mem.write(addr, &v1[..scale as usize])?;
@@ -2148,7 +2154,7 @@ pub enum Insn {
     /// ADD/SUB (extended register), e.g. `add x8, x29, w14, sxtw`.
     AddSubExt { sf: bool, sub: bool, set_flags: bool, option: u32, imm3: u32, rm: u32, rn: u32, rd: u32 },
     /// LDP/STP, 32/64-bit, signed offset / pre-index / post-index.
-    LoadStorePair { load: bool, sf: bool, pre: bool, post: bool, imm: i64, rt: u32, rt2: u32, rn: u32 },
+    LoadStorePair { load: bool, sf: bool, signed: bool, pre: bool, post: bool, imm: i64, rt: u32, rt2: u32, rn: u32 },
     /// LDR/STR (register offset), zero-extend loads.
     LoadStoreReg { store: bool, size: u32, rn: u32, rt: u32, rm: u32, option: u32, scale: bool },
     /// UBFM/SBFM/BFM — the encoding behind MOV/LSL/LSR/ASR/UBFX/SBFX.
@@ -2578,11 +2584,15 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
     if (insn >> 26) & 1 == 0 && insn & 0x3a000000 == 0x28000000 {
         let opc = (insn >> 30) & 0x3;
         let mode = (insn >> 23) & 0x3;
-        let sf = opc == 2;
+        // opc 00 = 32-bit pair, 01 = LDPSW, 10/11 = 64-bit pair. Reading the
+        // width from `opc == 2` alone made LDP X (opc 11) a 32-bit load and
+        // silently dropped the high half of every pointer it touched.
+        let sf = opc >= 2;
         let scale = if sf { 8i64 } else { 4 };
         return Ok(Insn::LoadStorePair {
             load: (insn >> 22) & 1 == 1,
             sf,
+            signed: opc == 1,
             // Pair addressing modes (bits 24:23): 0=no-allocate, 1=post-index,
             // 2=signed offset, 3=pre-index.
             pre: mode == 3,
@@ -3663,6 +3673,32 @@ mod tests {
                 assert_eq!(rd, 0);
                 assert_eq!(imm16, 1);
             }
+            other => panic!("unexpected: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn load_store_pair_widths() {
+        // opc 00 = 32-bit, 01 = LDPSW (sign-extending), 10 = 64-bit. Deriving
+        // the width from `opc == 2` alone left LDPSW loading two zero-extended
+        // words, which bionic uses for its 32-bit pointer tables.
+        match decode(0xa9400861).unwrap() {
+            Insn::LoadStorePair { load, sf, signed, rt, rt2, .. } => {
+                assert!(load && sf && !signed);
+                assert_eq!((rt, rt2), (1, 2));
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
+        match decode(0x29400861).unwrap() {
+            Insn::LoadStorePair { sf, signed, .. } => assert!(!sf && !signed),
+            other => panic!("unexpected: {:?}", other),
+        }
+        match decode(0x69400861).unwrap() {
+            Insn::LoadStorePair { sf, signed, .. } => assert!(!sf && signed),
+            other => panic!("unexpected: {:?}", other),
+        }
+        match decode(0xa9000861).unwrap() {
+            Insn::LoadStorePair { load, sf, .. } => assert!(!load && sf),
             other => panic!("unexpected: {:?}", other),
         }
     }

@@ -195,6 +195,45 @@ scudo 的 `populateFreeListAndPopBlocks` 正是用这个向量化循环
 `BlockList.first` 指向的仍是 `BatchGroup` 与 `TransferBatch` 共用的那一个块。
 也就是：**数据结构不再是垃圾，剩下的是批次类块「该不该还回去」的时序问题。**
 
+### 对标 Andarium / Kernarium：为什么它"有实现"却搬不过来（2026-12-06 复核）
+
+去读了 [imxieyi/Kernarium](https://github.com/imxieyi/Kernarium)（Andarium 的开源上游，
+Android 客户端在 `Andarium/`，镜像生产在 `android/lineage-24/`）的架构文档与全部 138 个
+AOSP 补丁。结论是清楚的，也是我们必须正面承认的：
+
+| 维度 | Kernarium / Andarium | Graft（我们） |
+|---|---|---|
+| 内核 | mainline 6.18 LTS 编成**原生 arm64**，链接 iOS 运行时（UML 式用户态内核） | **没有内核**，syscall 由我们伪造 |
+| 用户态执行 | iSH 风格线程化解释器（可开 JIT 时走 JIT） | 自研 AArch64 解释器 + JIT 地基 |
+| `mmap`/原子/TLS | 由真内核处理，语义 100% 真实 | 我们自己实现，语义要靠对拍逼近 |
+| 镜像 | cuttlefish 衍生的产品树，138 个补丁 | 原版 LineageOS 24 `system.erofs` |
+| scudo | 只打了一个**性能**补丁 | 卡在这里 |
+
+关键证据：`android/lineage-24/patches/projects/p0035/series/scudo-start-the-primary-regions-of-the-size-classes-512-KiB-further-.patch`
+是他们对 scudo 的唯一改动，内容是给每个 size class 的 region 加 `ClassId * 512 KiB`
+偏移，**只是为了让模拟器的软件 TLB 不冲突**（`RegionClassOffset`，默认 0，仅 64 位
+Android 配置启用）。补丁说明里写得很直白：这是给 "a software TLB of an emulator"
+用的。也就是说，**他们的 scudo 在正确性上完全不需要改，因为底下是真内核**。
+
+这解释了我们为什么在 `popBlocksImpl` 里打转：不是指令解码不够，而是「没有内核」这件事
+会在分配器的不变量上收账。Andarium 的代码在这个位置没有可抄的东西——它压根没有
+`sys_mmap`、没有 `TBI`、没有「惰性保留区」。
+
+可以借的只有两样，且都是方法论级别：
+
+1. `darwin/cpu/arm64/cpu_state.hpp` 的独占监视器：`exclusive_address` / `exclusive_key` /
+   `exclusive_value` 三元组，外加 JIT 的 reservation 寿命统计。我们目前是「单线程
+   `stxr` 永远成功」，语义够用，但缺少 key 校验，多线程一开就得补。
+2. `tests/unit/arm64/*.tsv` 的指令目录 + corpus：每条编码都要有代表用例，且必须同时过
+   gadget 与 JIT 两条通道，缺用例直接失败。我们目前是「跑镜像时撞到才补」，覆盖率
+   靠 `scan_isa` 事后统计，这是被动补，容易漏。
+
+**战略含义**：Andarium 证明了「在 iOS 上跑真 Android 镜像」的可行形态是
+「原生内核 + 解释用户态」。我们选的「无内核纯用户态」在 `init` 之前都还成立，一旦进
+bionic 就要把内核的内存语义逐条重建（scudo → linker namespace → property → SELinux →
+binder → zygote）。这不是不可能，但要按「重建一个 Linux 内存子系统」估工，而不是按
+「再补几条指令」估工。
+
 ### 当前卡点（已定位到「同一块被当成两个结构体」）
 
 现场：`libc.so+0x64394` 的 `strh w8,[x22,#8]` 写地址 `0x8` 触发
@@ -211,16 +250,36 @@ scudo 的 `populateFreeListAndPopBlocks` 正是用这个向量化循环
 也就是说 **BatchGroup 与 TransferBatch 被放在了同一个块上**：批次类（class 0）
 的块分配器把「已用作 BatchGroup 的那块」又当空块发了出去。
 
-这不是解码缺口，也不是「链表头被写丢」，而是 **scudo 批次类块索引/可用性算错**，
-候选点按可能性排序：
+这不是解码缺口，也不是「链表头被写丢」。这一轮把几个假设逐个证伪，最后拿到了写入序列：
 
-1. `PerClass` 空闲栈的 pop：`sub w8,w8,#1 / strh w8,[x19] /
-   and x8,x8,#0xffff / ldr w8,[x20,x8,lsl#2]`（`libc.so+0x64d64`）。
-   若 `strh` 截断或 `and` 的位掩码立即数解错，同一 index 会被取两次。
-2. `adds x24, x9, x8, lsl #4`（`+0x64d9c`）块地址 = 区基址 + 紧凑索引 << 4；
-   若移位被吞，两个不同块会重叠到同一地址，症状与现场一致。
-3. `getSizeByClassId(BatchClassId) == sizeof(TransferBatch)` 与本机
-   `MaxCachedPerBatch = 13` 的自洽性（`0xc + 13*4 = 0x40`）。
+- **不是地址算坏**：三个 slot 的 `RegionBeg`（`+0x10`）都落在自己的 `MemMap` 里
+  （基址 `+0x48`、容量 `+0x50 = 256 MiB`）。例如 class 2：`beg=0x20001000a000`，
+  `mmap=[0x200010001000, +0x10000000)`。`shuffle()` 的 16 字节拷贝没把结构搬错。
+- **不是宽度截断**：`LDP X` / `LDPSW` 的宽度判定这一轮修了（见下），故障点不变。
+- **是「同一块被发了两次」**。对 `0x2000a0005000` 开 `GRAFT_WRITELOG=1`，按时间顺序：
+
+  | 序 | 写入 | 含义 |
+  |---|---|---|
+  | 1 | `+0x18=3, +0x20=0x2000a0005d20` | 合法的 BatchGroup：3 个 Batch，队首 0x5d20 |
+  | 2 | `+0x08=0` | 同一块被当成 TransferBatch `clear()` |
+  | 3 | `+0x00=0x2000a0005d20` | `Next` |
+  | 4 | `+0x18=4, +0x20=0x2000a0005000` | `Batches.push_front(TB)`，**TB 就是 BG 自己** |
+  | 5 | `+0x0c..+0x38` 十三个紧凑指针 | 又把这块当 Batch 填满 |
+  | 6 | `+0x08=13` | `Count = 13` |
+
+  第 4 步的 `First == 自身` 只能来自 `CreateGroup()` 里两次 `getBatchClassBlock()`
+  返回同一个块；而这块在第 1 步已经是在用的 BG。也就是说：**一个仍被 `BlockList`
+  引用的块，同时躺在 `PerClass[BatchClassId].Entries` 空闲数组里。**
+
+下一步盯 `libc.so+0x64f10`（`ldrh Count / sub 1 / strh / and 0xffff / ldr Entries[i]`）
+与 `refill`（`libc.so+0x6415c`），确认 `Count` 和 `Entries` 的一致性。
+
+### 本轮另一个真实修复：LDP 的宽度与 LDPSW
+
+`LDP/STP` 的 `opc` 不是「等于 2 才是 64 位」：`00` 是 32 位对，`01` 是 `LDPSW`
+（两个 32 位字**符号扩展**进 64 位寄存器），`10/11` 是 64 位对。原实现把
+`LDPSW` 按 32 位零扩展加载，bionic 里 32 位指针表会因此读错。已改成分离的
+`sf`/`signed`，并补了四种形式的回归测试（测试 145 项全绿）。
 
 工具：`core/examples/boot_image`（启动探针，`GRAFT_TRACE_SYS/PC/RELOC`
 分维度追踪）、`scan_isa`（镜像级指令覆盖）、`check_words`（解码缺口按频次排序，
@@ -232,15 +291,16 @@ scudo 的 `populateFreeListAndPopBlocks` 正是用这个向量化循环
 
 | # | 事项 | 状态 | 验收 |
 |---|---|---|---|
-| 1 | 定位 scudo 批次类双分配（BG 与 TB 同块） | 进行中 | 现场已锁定：`BlockList.First == 0x2000a0005000` 同时是 TransferBatch |
-| 2 | 用单指令级对拍验证 `PerClass` 空闲栈 pop（`sub/strh/and/ldr` 系列） | 待做 | 同一 index 不会被取两次 |
-| 3 | 核对 `adds ... lsl #4` 等紧凑指针寻址的移位语义 | 待做 | 块地址严格按 0x40 递增、无重叠 |
+| 1 | 定位 scudo 批次类双分配（BG 与 TB 同块） | 已定位 | 写入序列证明 `CreateGroup()` 两次拿到同一块：它已是在用 BG |
+| 2 | 修 `PerClass` 空闲栈：`Count` 与 `Entries` 一致性（`+0x64f10` / `refill +0x6415c`） | 进行中 | 同一块不会被发两次 |
+| 3 | 核对 `adds ... lsl #4` 等紧凑指针寻址的移位语义 | 已排除 | `RegionBeg` 均在自身 `MemMap` 内，`adds` 解码已对拍 |
 | 4 | 跑通 scudo 初始化，进到 `init` 的 `Parser::ParseConfig` | 待做 | 能打印 init.rc 解析结果 |
 | 5 | 实现 `fork/execve` 客体语义，起 `ueventd` 二次进程 | 待做 | 子进程被创建且 exec 成功 |
 | 6 | property service（`__system_property_area__` 共享页 + `init.rc` 的 `setprop`） | 待做 | `getprop` 路径可读 |
 | 7 | SELinux 策略加载（`/system/etc/selinux` 二进制策略的 permissive 降级） | 待做 | 不因 `selinux_android_load_policy` 退出 |
 | 8 | 图形栈：Zink（GLES→Vulkan）+ MoltenVK，app 侧 `CAMetalLayer` 对接 | 待做 | 上屏一帧清屏色 |
 | 9 | AOT：把热点基本块落成宿主机器码（先 x86-64 沙箱验证，再 arm64） | 待做 | 吞吐 ≥ 3× 解释器 |
+| 10 | 决策：是否引入 UML 式原生内核（Andarium 路线），还是继续补用户态内核语义 | 待定 | 给出两条路的工期与风险对比 |
 
 **当前吞吐基线**：解释器 4.1 万条指令约 0.35 s（≈12 万条/秒，含 8 GiB 惰性保留区的
 缺页处理），RSS 155 MB。这个数字离「接近原生」还很远，等启动链路打通后再做优化，
