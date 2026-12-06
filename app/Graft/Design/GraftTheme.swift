@@ -132,7 +132,7 @@ struct StatusDot: View {
             )
             .onAppear {
                 guard pulsing else { return }
-                withAnimation(.easeOut(duration: 1.4).repeatForever(autoreturns: false)) {
+                withAnimation(.easeOut(duration: 1.4).repeatForever(autoreverses: false)) {
                     on = true
                 }
             }
