@@ -263,6 +263,12 @@ pub enum Fd {
     /// them so the guest's own log lines reach the host terminal. Without
     /// this, every `LOG(FATAL)` reads as a silent `exit(127)`.
     LogSocket,
+    /// A `socket(AF_UNIX)` connected to a local service socket such as
+    /// `/dev/socket/property_service`. bionic writes the property-change
+    /// notification here after it has already committed the value into the
+    /// shared prop_area mmap, so absorbing the write is enough for readers to
+    /// observe the new value. Silently discards writes and reports writable.
+    PropertySocket,
     /// A `socket(AF_UNIX)` that has not been connected to anywhere yet.
     Unconnected,
     /// `eventfd2` counter.
@@ -527,6 +533,7 @@ impl GuestFs {
             Fd::PipeWrite(c) => Fd::PipeWrite(Arc::clone(c)),
             Fd::Socket { rx, tx } => Fd::Socket { rx: Arc::clone(rx), tx: Arc::clone(tx) },
             Fd::LogSocket => Fd::LogSocket,
+            Fd::PropertySocket => Fd::PropertySocket,
             Fd::Unconnected => Fd::Unconnected,
             Fd::Event(c) => Fd::Event(Arc::clone(c)),
             Fd::Epoll(i) => Fd::Epoll(*i),
@@ -554,10 +561,15 @@ impl GuestFs {
                 if path == "/dev/socket/logdw" || path.ends_with("/logdw") {
                     *slot = Fd::LogSocket;
                     0
+                } else if path.contains("property_service") || path.contains("/socket/") {
+                    // bionic's __system_property_set commits the value into the
+                    // shared prop_area first, then connects here to notify the
+                    // property service. Accepting the connection silently lets
+                    // setprop succeed and readers observe the value via mmap.
+                    *slot = Fd::PropertySocket;
+                    0
                 } else {
-                    // Accept the connection but stay inert: nothing else is
-                    // listening, and reporting success keeps optional probes
-                    // (property service, netd) from aborting at startup.
+                    // No peer for other local sockets (netd, zygote, ...).
                     ECONNREFUSED
                 }
             }
@@ -684,6 +696,7 @@ impl GuestFs {
             Some(Fd::Epoll(_)) => (false, false),
             Some(Fd::Out) => (false, true),
             Some(Fd::LogSocket) => (false, true),
+            Some(Fd::PropertySocket) => (false, true),
             Some(Fd::Unconnected) => (false, false),
             None => (false, false),
         }
@@ -764,6 +777,7 @@ impl GuestFs {
             | Some(Fd::PipeWrite(_))
             | Some(Fd::Epoll(_))
             | Some(Fd::LogSocket)
+            | Some(Fd::PropertySocket)
             | Some(Fd::Unconnected)
             | None => Err(EBADF),
         }
@@ -785,6 +799,7 @@ impl GuestFs {
             | Fd::Socket { .. }
             | Fd::Event(_)
             | Fd::LogSocket
+            | Fd::PropertySocket
             | Fd::Unconnected => return ESPIPE,
             Fd::Dir { .. } | Fd::Epoll(_) => return EINVAL,
         };
@@ -850,6 +865,11 @@ impl GuestFs {
                 emit_android_log(data);
                 data.len() as i64
             }
+            Some(Fd::PropertySocket) => {
+                // Notification only; the value already lives in the prop_area
+                // mmap. Absorb it so setprop reports success.
+                data.len() as i64
+            }
             Some(Fd::Unconnected) => ENOTCONN,
             Some(Fd::Mounted { .. }) => EROFS,
             Some(Fd::Dir { .. }) => EBADF,
@@ -892,7 +912,7 @@ impl GuestFs {
     /// `fstat(fd)`.
     pub fn fstat(&self, fd: u64) -> Result<Stat, i64> {
         match self.fds.get(&fd) {
-            Some(Fd::Out) | Some(Fd::PipeWrite(_)) | Some(Fd::LogSocket) | Some(Fd::Unconnected) => Ok(Stat {
+            Some(Fd::Out) | Some(Fd::PipeWrite(_)) | Some(Fd::LogSocket) | Some(Fd::PropertySocket) | Some(Fd::Unconnected) => Ok(Stat {
                 mode: 0o020666,
                 size: 0,
                 ino: fd,
@@ -971,6 +991,7 @@ impl GuestFs {
             | Some(Fd::PipeWrite(_))
             | Some(Fd::Socket { .. })
             | Some(Fd::LogSocket)
+            | Some(Fd::PropertySocket)
             | Some(Fd::Unconnected)
             | Some(Fd::Event(_))
             | Some(Fd::Epoll(_))

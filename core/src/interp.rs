@@ -2290,9 +2290,28 @@ impl Vm {
                 self.mem.write(a0, &bytes)?;
                 self.cpu.x[0] = n as u64;
             }
-            SYS_PRCTL | SYS_MADVISE | SYS_SET_ROBUST_LIST | SYS_IOCTL => {
-                // Thread naming, VMA naming, robust-list registration and
-                // stdio ioctls are all accepted as no-ops.
+            SYS_PRCTL => {
+                // bionic/libc's __capability_probe enumerates capabilities by
+                // calling prctl(PR_CAPBSET_READ=23, cap) from CAP_LAST_CAP+1 and
+                // stopping when the kernel reports an invalid capability as
+                // -1/EPERM (`tbz w0,#31,loop`). Returning 0 unconditionally
+                // makes that loop spin forever (observed: 14.5M iterations
+                // stuck at pc=0xb8c80). Linux CAP_LAST_CAP is 40 on modern
+                // kernels; anything above that is invalid. Valid caps are
+                // reported as present (1) so init sees a normal capability set.
+                const PR_CAPBSET_READ: u64 = 23;
+                const CAP_LAST_CAP: u64 = 40;
+                if a0 == PR_CAPBSET_READ && a1 > CAP_LAST_CAP {
+                    self.cpu.x[0] = u64::MAX; // -1 EPERM: end of enumeration
+                } else if a0 == PR_CAPBSET_READ {
+                    self.cpu.x[0] = 1; // capability present
+                } else {
+                    // Thread/VMA naming and other prctls are not modelled.
+                    self.cpu.x[0] = 0;
+                }
+            }
+            SYS_MADVISE | SYS_SET_ROBUST_LIST | SYS_IOCTL => {
+                // Advice, robust-list registration and stdio ioctls are no-ops.
                 self.cpu.x[0] = 0;
             }
             SYS_SCHED_GETAFFINITY => {
@@ -4861,6 +4880,20 @@ mod tests {
         assert_eq!(syscall(&mut vm, SYS_GETRLIMIT, [3, rlim, 0, 0, 0, 0]), 0);
         assert_eq!(vm.mem.read_u64(rlim).unwrap(), u64::MAX);
         assert_eq!(vm.mem.read_u64(rlim + 8).unwrap(), u64::MAX);
+    }
+
+    #[test]
+    fn prctl_capbset_read_terminates_enumeration() {
+        use crate::abi::syscalls::*;
+        let mut vm = Vm::new();
+        // bionic's capability probe: PR_CAPBSET_READ(23, cap). Valid caps are
+        // reported present; cap > CAP_LAST_CAP(40) must look like -1 (bit31 set)
+        // so the `tbz w0,#31,loop` in init terminates instead of spinning.
+        assert_eq!(syscall(&mut vm, SYS_PRCTL, [23, 40, 0, 0, 0, 0]), 1);
+        assert_eq!(syscall(&mut vm, SYS_PRCTL, [23, 41, 0, 0, 0, 0]), -1);
+        assert_eq!(syscall(&mut vm, SYS_PRCTL, [23, 1000, 0, 0, 0, 0]), -1);
+        // Other prctls remain harmless no-ops.
+        assert_eq!(syscall(&mut vm, SYS_PRCTL, [15, 0, 0, 0, 0, 0]), 0);
     }
 
     #[test]

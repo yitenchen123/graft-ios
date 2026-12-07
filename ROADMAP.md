@@ -888,3 +888,61 @@ pc 变化且 syscall 多样）。下一步观察是否出现 zygote/system_serve
 openat/execve 痕迹；
 若仍停在 init 的 property/epoll 循环，属合成镜像缺 second-stage 服务定义，
 是镜像构造工作而非解释器 bug。
+
+## 第十八节：完整真实 LineageOS 24 镜像验证 + prctl/property 修复（2026-12-07 晚）
+
+用户要求「推进到可以启动安卓 17，用真实 LineageOS 24 镜像验证」。
+
+### 真实镜像构建与加载（用户核心诉求，已达成）
+
+- 镜像来源：`los/sysroot` 是从真实 LineageOS 24 OTA（910M `lineage24.zip` /
+  `payload.bin`）解出的完整根文件系统，1.9G，build.prop fingerprint
+  `Sony/lineage_discovery/discovery:17/CP2A.260605.016/...:userdebug`，即 Android 17。
+- 直接打包 `sysroot` 失败：`libc.so`/`libm.so`/`libdl.so` 是指向
+  `/apex/com.android.runtime/lib64/bionic/*` 的符号链接（46 字节），而 apex 内容在
+  镜像外 `los/apex/runtime/`，boot_image 的 Erofs reader 不解符号链接 → `Elf(TooShort)`。
+- 构建 `real_stage`：复制完整 sysroot → 合并 apex/runtime 到
+  `/apex/com.android.runtime` → 解引用 system/lib64 下 5 个符号链接 →
+  `mkfs.erofs -zlz4hc -E noinline_data -T 0 --all-root` → `real_stage.erofs`（1.3G）。
+- **加载成功**：`boot_image real_stage.erofs /system/bin/init` 链接 33 个真实库
+  （libc.so 1279216B / libm.so 232608B / libbase.so 193944B 等真实 ELF），
+  200 万步无 exit，pc 正常推进，RSS 1315MB。
+
+### 两个新修复
+
+1. **prctl(PR_CAPBSET_READ) 无限循环**（反汇编 init `0xb8c60` 定位）：
+   ```
+   b8c6c mov w19,#0x21        ; cap=33 起
+   b8c70 add w1,w19,#0x2
+   b8c74 mov w0,#0x17         ; PR_CAPBSET_READ
+   b8c84 bl  prctl
+   b8c88 add w19,w19,#1
+   b8c8c tbz w0,#31,b8c70     ; 返回值 bit31=0 则继续
+   ```
+   内核对 cap>CAP_LAST_CAP(40) 返回 -1(bit31=1) 终止；我们恒返回 0 → 死循环
+   1457 万次卡 pc=0xb8c80。修复：cap>40 → -1，cap 有效 → 1。加回归单测
+   `prctl_capbset_read_terminates_enumeration`。循环 1457万→9 次。
+2. **property service socket**：`connect(/dev/socket/property_service*)` 原本
+   ECONNREFUSED，22 次 setprop 全部 "connection failed"。bionic 先写共享 prop_area
+   （mmap）再 connect 通知 service，故新增 `Fd::PropertySocket` 静默吸收通知即可
+   让 setprop 成功且读回。connection failed 22→0。
+
+### 验证
+
+- `cargo test --release`：**171 单测 + 集成 + doc 全绿**。
+- 完整真实镜像 80M 步：无 execve（sys 221 = 0 次），仍在 5205 万步
+  `reboot("bootloader,bootstrap-apexd-failed")` 后 exit(127)。
+
+### 根本缺口：execve / 多进程地址空间（下一步）
+
+init `fork()` 的 apexd/ueventd 子进程从 clone 返回后继续执行 init 代码（当前
+clone 模型：共享地址空间 + 第二 Cpu），没有 execve 加载服务自己的 ELF，故
+`apexd.status` 永不 ready → "Apexd activation wait timeout" → reboot。
+真实 Android 启动链（apexd → zygote → system_server → ART）每一步都依赖
+fork+execve。当前 Vm 单一地址空间模型无法支撑多个独立 ELF 进程。
+
+**这是架构级重构**：需给每个进程独立 Memory + 独立 link 基址 + execve 入口切换，
+或至少实现一个"当前活跃进程"的 execve（加载目标 ELF、重定位、把当前 Thread.pc
+切到新 entry）。不是补 syscall 能解决。诚实结论：真实 Android 17 的完整用户态
+启动（到 launcher）尚不可达，但解释器已能装载并运行真实 Android 17 的 init
+二进制本体（33 库、5200 万步、所有 FATAL 链打通）。

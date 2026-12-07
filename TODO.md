@@ -3,7 +3,36 @@
 按「挡住启动」→「挡住安卓应用」→「工程化」排序。每一条都写清楚**为什么**挡、**怎么验证**，
 避免下次接着猜。
 
-## 本轮结论（最新）：init 首次跑满 3 亿步不再 abort —— 打通 FATAL 链（5 个缺口）
+## 本轮结论（最新·2026-12-07 晚）：完整真实 LineageOS 24（Android 17）镜像首次成功加载链接 + 修复 prctl 无限循环 / property socket
+
+用户要求「用真实的 LineageOS 24 镜像验证」。完成：
+
+1. **完整真实镜像构建**：从 `los/sysroot`（1.9G 完整根文件系统，fingerprint
+   `Sony/lineage_discovery/discovery:17/CP2A...`）合并 `los/apex/runtime` 到
+   `/apex/com.android.runtime`，解引用 system/lib64 下 5 个指向 apex 的符号链接
+   （libc/libm/libdl 等），`mkfs.erofs -zlz4hc` 打包成 `real_stage.erofs`（1.3G）。
+   注意：直接打包未解引用的 sysroot 会因 libc.so 是 46 字节符号链接而 `Elf(TooShort)`。
+2. **真实镜像加载链接成功**：`boot_image real_stage.erofs /system/bin/init` 链接
+   **33 个真实库**（libc.so 1.27M、libm.so 232K、libbase.so 193K 全部真实 ELF），
+   init 跑 200 万步无 exit。这证明解释器能装载真实 Android 17 二进制，不只是合成镜像。
+3. **修复 prctl capability 探测无限循环**（重大 bug）：反汇编 init `0xb8c60` 发现
+   bionic 用 `prctl(PR_CAPBSET_READ=23, cap)` 从 cap=33 递增探测，`tbz w0,#31,loop`
+   靠内核对非法 cap 返回 -1 终止。我们恒返回 0 → 死循环 **1457 万次**卡在 pc=0xb8c80。
+   修复：cap>40 返回 -1。循环降到 9 次，init 推进到 4861 万步新阶段。
+4. **修复 property service socket**：`connect(/dev/socket/property_service*)` 原本
+   ECONNREFUSED，导致所有 setprop "connection failed"（22 次）。bionic 先写共享
+   prop_area 再 connect 通知，故新增 `Fd::PropertySocket` 静默接收通知 →
+   "connection failed" 降到 0。
+
+**仍存的根本缺口（诚实记录）**：完整真实镜像和精简镜像都在 5205 万步
+`reboot("bootloader,bootstrap-apexd-failed")`。根因：解释器**没有 execve**（sys 221
+从未被调用）。init `fork()` 出的 apexd/ueventd 子进程从 clone 返回后继续执行 init
+代码，无法加载自己的 ELF，故 `apexd.status` 永不 ready → init 等超时 → reboot。
+当前 Vm 是**单一共享地址空间**模型，execve 需要每进程独立地址空间 + 重定位 +
+pc 切换，属架构级重构。这是「启动完整 Android」（zygote/system_server/ART）的
+硬性前提，非简单补 syscall 可解。
+
+## 上一轮结论：init 首次跑满 3 亿步不再 abort —— 打通 FATAL 链（5 个缺口）
 
 延续「先把未实现的实现了」。用 FATAL 决策点断点（`GRAFT_BREAK=0x87e10` +
 `GRAFT_BREAK_X2=6`）dump 出 init 自己的 LOG(FATAL) 字符串（x19），逐条修复，
