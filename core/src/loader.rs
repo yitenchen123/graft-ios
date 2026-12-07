@@ -160,6 +160,21 @@ pub static INIT_ARGV: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::ne
 /// Graft does not know a real program path yet, so it uses the stable name
 /// `graft` rather than pretending argv[0] came from the host.
 pub(crate) fn setup_initial_stack(vm: &mut Vm, entry: u64) -> Result<(), InterpError> {
+    let args: Vec<String> = INIT_ARGV
+        .get()
+        .cloned()
+        .unwrap_or_else(|| vec![String::from("graft")]);
+    setup_initial_stack_with(vm, entry, &args)
+}
+
+/// Build the initial stack with an explicit argv — used by `execve`, whose
+/// arguments come from the guest's old stack and therefore must be captured
+/// *before* the address space is replaced.
+pub(crate) fn setup_initial_stack_with(
+    vm: &mut Vm,
+    entry: u64,
+    args: &[String],
+) -> Result<(), InterpError> {
     const AT_NULL: u64 = 0;
     const AT_PAGESZ: u64 = 6;
     const AT_ENTRY: u64 = 9;
@@ -179,10 +194,6 @@ pub(crate) fn setup_initial_stack(vm: &mut Vm, entry: u64) -> Result<(), InterpE
     // Push each argument string, then remember where it landed. Blobs are
     // written in reverse so argv[0] ends up at the lowest address, which keeps
     // the printed layout readable.
-    let args: Vec<String> = INIT_ARGV
-        .get()
-        .cloned()
-        .unwrap_or_else(|| vec![String::from("graft")]);
     let mut arg_ptrs: Vec<u64> = vec![0; args.len()];
     for (i, arg) in args.iter().enumerate().rev() {
         let mut bytes = arg.clone().into_bytes();

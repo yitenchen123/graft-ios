@@ -400,7 +400,9 @@ tmpfs /mnt tmpfs rw,seclabel,nosuid 0 0
                 }
             }
         }
-        match linked.vm.step() {
+        // step_scheduled (not step) so fork/clone'd children actually run —
+        // a service's execve only fires once the scheduler switches to it.
+        match linked.vm.step_scheduled() {
             Ok(()) => {}
             Err(e) => {
                 let es = match &e {

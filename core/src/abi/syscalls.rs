@@ -65,6 +65,7 @@ pub const SYS_BRK: u64 = 214;
 pub const SYS_MUNMAP: u64 = 215;
 pub const SYS_SET_TID_ADDRESS: u64 = 96;
 pub const SYS_CLONE: u64 = 220;
+pub const SYS_EXECVE: u64 = 221;
 pub const SYS_MMAP: u64 = 222;
 pub const SYS_MPROTECT: u64 = 226;
 pub const SYS_CLOCK_GETTIME: u64 = 113;
@@ -263,12 +264,16 @@ pub enum Fd {
     /// them so the guest's own log lines reach the host terminal. Without
     /// this, every `LOG(FATAL)` reads as a silent `exit(127)`.
     LogSocket,
-    /// A `socket(AF_UNIX)` connected to a local service socket such as
-    /// `/dev/socket/property_service`. bionic writes the property-change
-    /// notification here after it has already committed the value into the
-    /// shared prop_area mmap, so absorbing the write is enough for readers to
-    /// observe the new value. Silently discards writes and reports writable.
-    PropertySocket,
+    /// A `socket(AF_UNIX)` connected to `/dev/socket/property_service`.
+    ///
+    /// bionic's `__system_property_set` does `send(fd, prop_msg)` then
+    /// `recv(fd, prop_msg)` — the real property_service echoes the message
+    /// back as an ACK. Returning EBADF on the read makes every setprop log
+    /// "recv failed: Bad file descriptor" and, critically, makes init's
+    /// `apexd.status=ready` write fail to complete. The channel echoes each
+    /// written `prop_msg` so the ACK round-trip succeeds; the value itself
+    /// already lives in the shared prop_area mmap.
+    PropertySocket(Arc<Channel>),
     /// A `socket(AF_UNIX)` that has not been connected to anywhere yet.
     Unconnected,
     /// `eventfd2` counter.
@@ -409,6 +414,19 @@ impl GuestFs {
     }
 
     /// Size of a guest file, if present.
+    /// Read a whole regular file by path from the in-memory files or the
+    /// mounted filesystems. Used by `execve` to load the target ELF image.
+    pub fn read_path(&self, path: &str) -> Option<Vec<u8>> {
+        let p = crate::vfs::normalize(path);
+        if let Some(data) = self.files.get(&p) {
+            return Some(data.clone());
+        }
+        // Guard against files we cannot stat, then read to EOF. Sources clamp
+        // the length themselves, so usize::MAX is the safe "read it all".
+        self.mounts.stat(&p)?;
+        self.mounts.read_at(&p, 0, usize::MAX)
+    }
+
     pub fn file_size(&self, path: &str) -> Option<usize> {
         let path = vfs::normalize(path);
         if let Some(data) = self.files.get(&path) {
@@ -533,7 +551,7 @@ impl GuestFs {
             Fd::PipeWrite(c) => Fd::PipeWrite(Arc::clone(c)),
             Fd::Socket { rx, tx } => Fd::Socket { rx: Arc::clone(rx), tx: Arc::clone(tx) },
             Fd::LogSocket => Fd::LogSocket,
-            Fd::PropertySocket => Fd::PropertySocket,
+            Fd::PropertySocket(c) => Fd::PropertySocket(Arc::clone(c)),
             Fd::Unconnected => Fd::Unconnected,
             Fd::Event(c) => Fd::Event(Arc::clone(c)),
             Fd::Epoll(i) => Fd::Epoll(*i),
@@ -563,10 +581,10 @@ impl GuestFs {
                     0
                 } else if path.contains("property_service") || path.contains("/socket/") {
                     // bionic's __system_property_set commits the value into the
-                    // shared prop_area first, then connects here to notify the
-                    // property service. Accepting the connection silently lets
-                    // setprop succeed and readers observe the value via mmap.
-                    *slot = Fd::PropertySocket;
+                    // shared prop_area first, then does send()+recv() on this
+                    // socket. The real service echoes the prop_msg back as an
+                    // ACK; our channel does the same so setprop completes.
+                    *slot = Fd::PropertySocket(Channel::new());
                     0
                 } else {
                     // No peer for other local sockets (netd, zygote, ...).
@@ -696,7 +714,7 @@ impl GuestFs {
             Some(Fd::Epoll(_)) => (false, false),
             Some(Fd::Out) => (false, true),
             Some(Fd::LogSocket) => (false, true),
-            Some(Fd::PropertySocket) => (false, true),
+            Some(Fd::PropertySocket(c)) => (!c.is_empty(), true),
             Some(Fd::Unconnected) => (false, false),
             None => (false, false),
         }
@@ -772,12 +790,20 @@ impl GuestFs {
                 }
                 Ok(rx.take(count))
             }
+            // property_service ACK: the message bionic just sent is echoed
+            // back. If nothing has been sent yet, behave like a blocking
+            // stream socket with no data (EAGAIN) rather than a bad fd.
+            Some(Fd::PropertySocket(c)) => {
+                if c.is_empty() {
+                    return Err(EAGAIN);
+                }
+                Ok(c.take(count))
+            }
             Some(Fd::Dir { .. }) => Err(EISDIR),
             Some(Fd::Out)
             | Some(Fd::PipeWrite(_))
             | Some(Fd::Epoll(_))
             | Some(Fd::LogSocket)
-            | Some(Fd::PropertySocket)
             | Some(Fd::Unconnected)
             | None => Err(EBADF),
         }
@@ -799,7 +825,7 @@ impl GuestFs {
             | Fd::Socket { .. }
             | Fd::Event(_)
             | Fd::LogSocket
-            | Fd::PropertySocket
+            | Fd::PropertySocket(_)
             | Fd::Unconnected => return ESPIPE,
             Fd::Dir { .. } | Fd::Epoll(_) => return EINVAL,
         };
@@ -865,9 +891,18 @@ impl GuestFs {
                 emit_android_log(data);
                 data.len() as i64
             }
-            Some(Fd::PropertySocket) => {
-                // Notification only; the value already lives in the prop_area
-                // mmap. Absorb it so setprop reports success.
+            Some(Fd::PropertySocket(c)) => {
+                // The value already lives in the prop_area mmap. The real
+                // property_service echoes the prop_msg back with `cmd` set to
+                // the result code (0 = success). bionic sends SETPROP2 with
+                // cmd=0x20001; echoing it verbatim makes setprop report the
+                // bogus error "<unknown> (0x20001)". Clear the leading u32 so
+                // the ACK reads as PROP_SUCCESS.
+                let mut ack = data.to_vec();
+                if ack.len() >= 4 {
+                    ack[0..4].fill(0);
+                }
+                c.push(&ack);
                 data.len() as i64
             }
             Some(Fd::Unconnected) => ENOTCONN,
@@ -912,7 +947,7 @@ impl GuestFs {
     /// `fstat(fd)`.
     pub fn fstat(&self, fd: u64) -> Result<Stat, i64> {
         match self.fds.get(&fd) {
-            Some(Fd::Out) | Some(Fd::PipeWrite(_)) | Some(Fd::LogSocket) | Some(Fd::PropertySocket) | Some(Fd::Unconnected) => Ok(Stat {
+            Some(Fd::Out) | Some(Fd::PipeWrite(_)) | Some(Fd::LogSocket) | Some(Fd::PropertySocket(_)) | Some(Fd::Unconnected) => Ok(Stat {
                 mode: 0o020666,
                 size: 0,
                 ino: fd,
@@ -991,7 +1026,7 @@ impl GuestFs {
             | Some(Fd::PipeWrite(_))
             | Some(Fd::Socket { .. })
             | Some(Fd::LogSocket)
-            | Some(Fd::PropertySocket)
+            | Some(Fd::PropertySocket(_))
             | Some(Fd::Unconnected)
             | Some(Fd::Event(_))
             | Some(Fd::Epoll(_))
@@ -1266,6 +1301,30 @@ mod tests {
         // Second call reaches the end.
         assert!(fs.getdents64(dir as u64, 4096).unwrap().is_empty());
         assert_eq!(fs.getdents64(1, 4096), Err(ENOTDIR));
+    }
+
+    #[test]
+    fn property_socket_echoes_prop_msg_ack() {
+        // bionic's __system_property_set sends a 128-byte prop_msg then blocks
+        // in recv() waiting for property_service to echo it back. A read that
+        // returns EBADF makes every setprop log "recv failed" — including
+        // init's apexd.status=ready, which stalls the whole boot.
+        let mut fs = GuestFs::new();
+        let fd = fs.socket();
+        assert_eq!(fs.connect(fd as u64, "/dev/socket/property_service"), 0);
+        // Before any send, a read behaves like a stream with no data.
+        assert_eq!(fs.read(fd as u64, 128), Err(EAGAIN));
+        // A setprop sends a prop_msg: leading u32 is the command (SETPROP2).
+        let mut msg = *b"prop_msg:apexd.status=ready\0\0\0\0\0\0\0\0\0\0\0\0";
+        msg[0..4].copy_from_slice(&0x0002_0001u32.to_le_bytes());
+        let mut sink = Vec::new();
+        assert_eq!(fs.write(fd as u64, &msg, &mut sink), msg.len() as i64);
+        // The ACK echoes the message but with cmd cleared to PROP_SUCCESS.
+        let ack = fs.read(fd as u64, 128).unwrap();
+        assert_eq!(&ack[0..4], &0u32.to_le_bytes());
+        assert_eq!(&ack[4..], &msg[4..]);
+        // Second read drains the channel.
+        assert_eq!(fs.read(fd as u64, 128), Err(EAGAIN));
     }
 
     #[test]

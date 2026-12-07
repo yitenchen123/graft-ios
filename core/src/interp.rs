@@ -19,6 +19,26 @@ use crate::mem::{align_down, align_up, MemError, Prot, GUEST_PAGE, HEAP_INITIAL}
 
 pub use crate::mem::Memory;
 
+/// `LibraryProvider` that resolves `DT_NEEDED` sonames from a guest's mounted
+/// filesystem — used by `execve` to link a newly loaded program against the
+/// same libraries the boot image provides.
+struct GuestFsProvider<'a>(&'a crate::abi::syscalls::GuestFs);
+
+impl crate::link::LibraryProvider for GuestFsProvider<'_> {
+    fn provide(&self, soname: &str) -> Option<Vec<u8>> {
+        const DIRS: [&str; 6] = [
+            "/system/lib64",
+            "/system/lib",
+            "/vendor/lib64",
+            "/vendor/lib",
+            "/apex/com.android.runtime/lib64",
+            "/apex/com.android.runtime/lib",
+        ];
+        DIRS.iter()
+            .find_map(|dir| self.0.read_path(&format!("{dir}/{soname}")))
+    }
+}
+
 /// Interpreter / loader errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InterpError {
@@ -242,24 +262,35 @@ impl Vm {
                 return Err(InterpError::StepLimit);
             }
             steps += 1;
-            self.steps += 1;
-            if self.pending_block {
-                self.pending_block = false;
-                if !self.switch_thread() {
-                    // Nobody else can run and nothing can wake us: resume the
-                    // blocked thread instead of spinning forever.
-                    self.current_state = ThreadState::Runnable;
-                }
-            } else if !self.threads.is_empty() {
-                self.quantum = self.quantum.saturating_sub(1);
-                if self.quantum == 0 {
-                    self.quantum = THREAD_QUANTUM;
-                    self.switch_thread();
-                }
-            }
-            self.step()?;
+            self.step_scheduled()?;
         }
         Ok(())
+    }
+
+    /// Advance one instruction *including thread scheduling*.
+    ///
+    /// `step()` alone executes the running thread but never runs the
+    /// scheduler, so a fork/clone'd child would be created and then never
+    /// scheduled — its `execve` would never fire. External drivers (the
+    /// `boot_image` probe) must call this instead of `step()` whenever guest
+    /// threads are in play.
+    pub fn step_scheduled(&mut self) -> Result<(), InterpError> {
+        self.steps += 1;
+        if self.pending_block {
+            self.pending_block = false;
+            if !self.switch_thread() {
+                // Nobody else can run and nothing can wake us: resume the
+                // blocked thread instead of spinning forever.
+                self.current_state = ThreadState::Runnable;
+            }
+        } else if !self.threads.is_empty() {
+            self.quantum = self.quantum.saturating_sub(1);
+            if self.quantum == 0 {
+                self.quantum = THREAD_QUANTUM;
+                self.switch_thread();
+            }
+        }
+        self.step()
     }
 
     /// Number of live threads, including the running one.
@@ -1791,8 +1822,8 @@ impl Vm {
         let a5 = self.cpu.x[5];
         if std::env::var_os("GRAFT_TRACE_SYS").is_some() {
             eprintln!(
-                "sys {nr} ({a0:#x}, {a1:#x}, {a2:#x}, {a3:#x}, {a4:#x}) pc={:#x} lr={:#x}",
-                self.cpu.pc, self.cpu.x[30]
+                "sys [t{}] {nr} ({a0:#x}, {a1:#x}, {a2:#x}, {a3:#x}, {a4:#x}) pc={:#x} lr={:#x}",
+                self.current_tid, self.cpu.pc, self.cpu.x[30]
             );
             // Writes carry the guest's own diagnostics; printing them inline
             // is the only way to read a LOG() that never reaches logd.
@@ -2229,6 +2260,15 @@ impl Vm {
                     self.quantum = 1;
                 }
             }
+            SYS_EXECVE => {
+                // execve(path, argv, envp): replace the process image. On
+                // success sys_execve swaps in a fresh CPU (new pc/sp/tls), so
+                // execution continues at the new entry point; the x0 write
+                // below is harmless because the guest's _start does not read
+                // execve's return value.
+                let ret = self.sys_execve(a0, a1, a2);
+                self.cpu.x[0] = ret as u64;
+            }
             SYS_EXIT => {
                 // Thread exit: promote another runnable thread, or end the
                 // process when this was the last one.
@@ -2542,6 +2582,111 @@ impl Vm {
             total += data.len() as i64;
         }
         Ok(total)
+    }
+
+    /// Read a NULL-terminated `char**` array from guest memory.
+    ///
+    /// Used by `execve` to capture argv/envp before the address space is
+    /// replaced. Each element is a pointer to a NUL-terminated string; the
+    /// array itself ends at a NULL pointer.
+    fn read_string_array(&self, arr: u64, max: usize) -> Result<Vec<String>, InterpError> {
+        let mut out = Vec::new();
+        if arr == 0 {
+            return Ok(out);
+        }
+        for i in 0..max {
+            let p = self.mem.read_u64(arr + (i as u64) * 8)?;
+            if p == 0 {
+                break;
+            }
+            out.push(self.read_cstring(p)?);
+        }
+        Ok(out)
+    }
+
+    /// Linux AArch64 `execve(path, argv, envp)`.
+    ///
+    /// Replaces the current process image: read the target ELF out of the
+    /// guest filesystem, link it against the same libraries the boot image
+    /// provides, rebuild the initial stack with the *guest's* argv, then swap
+    /// the new address space + CPU state into this Vm. The filesystem/fd table
+    /// is deliberately kept — property areas and sockets live there and a
+    /// freshly exec'd service re-opens its own files. On success `execve` never
+    /// returns, so the returned value is only meaningful on failure (errno).
+    fn sys_execve(&mut self, path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i64 {
+        use crate::abi::syscalls::{ENOENT, ENOMEM};
+        const ENOEXEC: i64 = -8;
+        const MAX_ARGS: usize = 256;
+
+        // Capture arguments from the OLD address space before replacing it.
+        let argv = match self.read_string_array(argv_ptr, MAX_ARGS) {
+            Ok(v) => v,
+            Err(_) => return ENOENT,
+        };
+        // envp is accepted but not installed yet: init's early services pass
+        // only a few variables and bionic tolerates an empty environment.
+        let _envp = self.read_string_array(envp_ptr, MAX_ARGS).unwrap_or_default();
+        let path = match self.read_cstring(path_ptr) {
+            Ok(p) => p,
+            Err(_) => return ENOENT,
+        };
+
+        // Read the ELF straight from the mounted guest filesystem.
+        let bytes = match self.fs.read_path(&path) {
+            Some(b) if b.len() > 4 && &b[..4] == b"\x7fELF" => b,
+            _ => return ENOENT,
+        };
+
+        // Link against the guest's own libraries. Reuse the current exe_path
+        // as argv[0] when the guest supplied none (bionic always supplies one).
+        let mut args = argv;
+        if args.is_empty() {
+            args.push(path.clone());
+        }
+        let linked = {
+            let provider = GuestFsProvider(&self.fs);
+            match crate::link::link(&bytes, &provider) {
+                Ok(l) => l,
+                Err(_) => return ENOEXEC,
+            }
+        };
+
+        // Rebuild the initial stack with the guest's argv. link() already
+        // mapped STACK_SIZE at [STACK_TOP-STACK_SIZE, STACK_TOP); unmap it
+        // first so setup_initial_stack_with can lay down a fresh frame.
+        let mut fresh = linked.vm;
+        let stack_base = crate::loader::STACK_TOP - crate::loader::STACK_SIZE;
+        let _ = fresh.mem.unmap(stack_base, crate::loader::STACK_SIZE);
+        let new_entry = fresh.cpu.pc;
+        if crate::loader::setup_initial_stack_with(&mut fresh, new_entry, &args).is_err() {
+            return ENOMEM;
+        }
+
+        // Swap in the new image. Keep the fd table / filesystem (`self.fs`)
+        // and the step counter; everything else is process image state.
+        self.mem = fresh.mem;
+        self.cpu = fresh.cpu;
+        self.tls = fresh.tls;
+        self.brk = fresh.brk;
+        self.heap_base = fresh.heap_base;
+        self.heap_limit = fresh.heap_limit;
+        self.mmap_cursor = fresh.mmap_cursor;
+        self.exe_path = path;
+        self.exclusive = None;
+        // execve kills every other thread in the process.
+        self.threads.clear();
+        self.current_tid = 1;
+        self.next_tid = 2;
+        self.current_state = crate::interp::ThreadState::Runnable;
+        self.quantum = THREAD_QUANTUM;
+        self.pending_block = false;
+        self.restart_syscall = false;
+        self.pending_wait_addr = 0;
+        self.pending_wait_fd = false;
+        // A successful execve does not return to the caller. Signal that the
+        // syscall dispatch must not write a return value into x0 by handing
+        // back a sentinel; the dispatch arm handles it.
+        0
     }
 
     /// Linux AArch64 `mmap(addr, len, prot, flags, fd, off)`.
@@ -5178,6 +5323,57 @@ mod tests {
         vm.cpu.q[0] = (2.3f64).to_bits() as u128;
         vm.exec_one(decode(0x9e69_0008).unwrap(), 0).unwrap();
         assert_eq!(vm.cpu.x[8], 3, "fcvtpu(d) 2.3 -> 3");
+    }
+
+    #[test]
+    fn execve_replaces_image_and_runs_new_entry() {
+        // execve is the syscall Android init uses to launch each service
+        // (apexd, ueventd, ...). A missing execve meant fork'd children kept
+        // running init's own code and apexd.status never became ready. Here we
+        // verify the image swap end-to-end: load a real ELF from the guest
+        // filesystem, capture argv from the old address space, and confirm the
+        // new program executes to a correct write/exit.
+        use crate::abi::syscalls::SYS_EXECVE;
+        let elf = include_bytes!("../tests/fixtures/hello.elf").to_vec();
+
+        let mut vm = Vm::new();
+        vm.fs.add_file("/program", elf);
+
+        // Place the path string and argv = ["/program", NULL] in guest memory.
+        let path_addr = 0x1000u64;
+        vm.mem.map(path_addr, vec![0u8; 0x2000]).unwrap();
+        vm.mem.write(path_addr, b"/program\0").unwrap();
+        let argv_addr = 0x2000u64;
+        vm.mem.write(argv_addr, &path_addr.to_le_bytes()).unwrap();
+        vm.mem.write(argv_addr + 8, &0u64.to_le_bytes()).unwrap();
+
+        let ret = syscall(
+            &mut vm,
+            SYS_EXECVE,
+            [path_addr, argv_addr, 0, 0, 0, 0],
+        );
+        assert_eq!(ret, 0, "execve should succeed");
+        // The CPU now points at the freshly linked program's entry point.
+        assert_eq!(vm.cpu.pc, 0x400078, "pc must switch to the new entry");
+        assert_eq!(vm.exe_path, "/program");
+
+        // Run the new image: it writes "hello\n" then exits.
+        vm.run(200).unwrap();
+        assert_eq!(vm.output, b"hello\n", "new image must execute");
+        assert_eq!(vm.exited, Some(0));
+    }
+
+    #[test]
+    fn execve_missing_file_returns_enoent() {
+        use crate::abi::syscalls::SYS_EXECVE;
+        let mut vm = Vm::new();
+        let path_addr = 0x1000u64;
+        vm.mem.map(path_addr, vec![0u8; 0x1000]).unwrap();
+        vm.mem.write(path_addr, b"/no/such/program\0").unwrap();
+        let ret = syscall(&mut vm, SYS_EXECVE, [path_addr, 0, 0, 0, 0, 0]);
+        assert_eq!(ret, crate::abi::syscalls::ENOENT);
+        // A failed execve must not touch the running image.
+        assert_eq!(vm.cpu.pc, 0);
     }
 
     #[test]

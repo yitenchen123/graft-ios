@@ -946,3 +946,34 @@ fork+execve。当前 Vm 单一地址空间模型无法支撑多个独立 ELF 进
 切到新 entry）。不是补 syscall 能解决。诚实结论：真实 Android 17 的完整用户态
 启动（到 launcher）尚不可达，但解释器已能装载并运行真实 Android 17 的 init
 二进制本体（33 库、5200 万步、所有 FATAL 链打通）。
+
+## 第十九节（2026-12-08）：property ACK + execve(221) + boot_image 调度修复
+
+延续「先把未实现的实现了」，用带 tid 的 syscall trace 精确定位，本轮三处改动：
+
+1. **property_service socket 的 recv ACK**（真实 bug）：bionic `__system_property_set`
+   是 `send(prop_msg)` + `recv(ACK)` 往返；真实 service 把 msg 的 cmd 清零回显。
+   旧 `Fd::PropertySocket` 的 read 返回 EBADF → 全部 setprop 报 "recv failed"。
+   改为带 echo channel：write 时把 leading u32 清零后入队、read 时取出。
+   `recv failed` 从几十条降为 0。单测 `property_socket_echoes_prop_msg_ack`。
+2. **实现 `execve(221)`**：此前完全缺失。`Vm::sys_execve` 从 VFS 读目标 ELF、
+   用 `GuestFsProvider` 链接依赖、用 guest argv 经 `setup_initial_stack_with`
+   重建栈、把新映像 mem/cpu/brk/heap/mmap/tls 嫁接进 Vm 并清空其他线程。
+   单测 `execve_replaces_image_and_runs_new_entry` /
+   `execve_missing_file_returns_enoent`。
+3. **boot_image 调度修复（关键根因）**：`boot_image` 主循环此前直接调 `vm.step()`，
+   而**线程调度逻辑（quantum 递减 + switch_thread）只在 `Vm::run()` 里**——于是
+   fork/clone 出的子进程被创建后**永远不被调度**，execve 自然 0 次。把调度抽成
+   `Vm::step_scheduled()`，boot_image 改用它。带 tid trace 证实：修复前只有 t1
+   有 syscall（5667 条），修复后 t2 出现 18 条 syscall（faccessat / mmap /
+   madvise / getrandom / prctl —— bionic linker 初始化路径）。
+
+**验证**：`cargo test --release` **174 单测 + 集成 + doc 全绿**。真实镜像带
+trace 跑到 32M 步无 exit、无 reboot，t2 进入 libc/linker 初始化并停在
+`0x7a044`（`str w24,[x19]`，x19 高位 `0x3002` 可疑）。execve 计数在 trace 下
+仍为 0——子进程是从 fork 返回后走 init 代码，尚未真正走到 execve 调用点。
+这是下一步要抓的 FATAL/分支决策点；按用户「不要无限定位」的安排暂不深入。
+
+诚实结论：真实 Android 17 完整用户态（launcher）仍不可达；但已修掉三个真实
+缺口（property ACK、execve 实现、子进程调度），使 fork 出的服务线程首次真正
+开始执行自己的初始化代码。

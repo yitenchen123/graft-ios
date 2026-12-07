@@ -3,7 +3,35 @@
 按「挡住启动」→「挡住安卓应用」→「工程化」排序。每一条都写清楚**为什么**挡、**怎么验证**，
 避免下次接着猜。
 
-## 本轮结论（最新·2026-12-07 晚）：完整真实 LineageOS 24（Android 17）镜像首次成功加载链接 + 修复 prctl 无限循环 / property socket
+## 本轮结论（最新·2026-12-08）：修复 property setprop 全失败 + 实现 execve(221)
+
+延续「先把未实现的实现了」。本轮通过带 tid 的 syscall trace 抓到两个真实缺口：
+
+1. **property_service socket 的 recv 回显缺失**（明确 bug）：bionic
+   `__system_property_set` 是 `send(prop_msg)` + `recv(ACK)` 的往返，真实
+   property_service 收到 SETPROP2 后把 msg 的 cmd 清零回显表示成功。我们的
+   `Fd::PropertySocket` 之前 read 返回 EBADF → 所有 setprop 报
+   `"recv failed: Bad file descriptor"`，包括 init 的 `apexd.status=ready`；
+   改成回显版后原样回显又报 `<unknown> (0x20001)`（cmd=SETPROP2 被当成错误码）。
+   最终实现：write 时把 prop_msg 的 leading u32 清零后 push 进 echo channel，
+   read 时从 channel 取出 → ACK 语义正确。setprop 失败数降为 0。
+2. **实现 `execve(221)`**（此前完全缺失）：`Vm::sys_execve` 从 VFS 读目标 ELF、
+   用 `GuestFsProvider` 链接其 `DT_NEEDED` 图、用 guest 传入的 argv 重建初始栈、
+   把新映像的 mem/cpu/brk/heap/mmap/tls 状态嫁接进当前 Vm（保留 fs 与 fd 表），
+   清空其他线程。新增 `loader::setup_initial_stack_with` 支持显式 argv。
+   两个回归单测：`execve_replaces_image_and_runs_new_entry`（加载 hello.elf、
+   pc 切到新 entry、跑出 "hello\n"）、`execve_missing_file_returns_enoent`。
+
+**诊断结论（诚实）**：真实镜像 80M 步里 execve 仍是 0 次。带 tid 的 trace 显示
+init 的 clone 全是 pthread（flags 含 CLONE_THREAD）；`bootstrap-apexd-failed`
+的根因在更前面——init 读 `/system/bin/apexd` 后 SELinux setcon
+(`/proc/thread-self/attr/current`) 返回 ENOENT，随后走 reboot。execve 已就位，
+但当前卡点不在「服务 fork 后 execve」这一环，而在 init 判定 apexd 启动失败的
+更早决策。下一步按「定位错误后面再定位」继续抓该 FATAL 分支。
+
+`cargo test --release`：**174 单测 + 集成 + doc 全绿**。
+
+## 历史结论（2026-12-07 晚）：完整真实 LineageOS 24（Android 17）镜像首次成功加载链接 + 修复 prctl 无限循环 / property socket
 
 用户要求「用真实的 LineageOS 24 镜像验证」。完成：
 
