@@ -1888,6 +1888,14 @@ impl Vm {
             SYS_MOUNT | SYS_UMOUNT2 => {
                 self.cpu.x[0] = 0;
             }
+            // Namespace/root setup. init's second stage calls unshare(CLONE_NEWNS)
+            // in SetupMountNamespaces before applying mount tables; ENOSYS there
+            // logs "SetupMountNamespaces failed: Function not implemented" and
+            // aborts. The guest VFS is already a single unified tree, so no real
+            // namespace/pivot is needed — accept the calls as no-ops.
+            SYS_UNSHARE | SYS_SETNS | SYS_CHROOT | SYS_PIVOT_ROOT => {
+                self.cpu.x[0] = 0;
+            }
             SYS_OPENAT => {
                 // openat(dirfd, pathname, flags, mode) — decode NUL-terminated path.
                 let path = self.read_cstring(a1)?;
@@ -1917,8 +1925,60 @@ impl Vm {
             }
             SYS_SOCKET => {
                 // socket(domain, type, protocol): the descriptor only becomes
-                // useful at connect().
+                // useful at connect()/bind().
                 self.cpu.x[0] = self.fs.socket() as u64;
+            }
+            // AF_UNIX server side. init's property_service does
+            // socket(AF_UNIX,SOCK_STREAM) -> bind("/dev/socket/property_service")
+            // -> listen() -> epoll(accept). A missing bind returns ENOSYS and
+            // bionic aborts with "Failed to bind socket ...: Function not
+            // implemented". The guest filesystem is a single in-memory tree,
+            // so a bound name needs no real socket: accept just reports EAGAIN
+            // (no clients in this single-threaded boot), which parks the
+            // property service in epoll_wait instead of failing startup.
+            SYS_BIND | SYS_LISTEN | SYS_SETSOCKOPT | SYS_GETSOCKOPT | SYS_SHUTDOWN => {
+                if nr == SYS_BIND && a1 != 0 {
+                    // sockaddr_un { family: u16, path: [u8; ..] }. Register the
+                    // bound name as an empty guest file so the fchmodat(53)/
+                    // fchownat(54) that bionic's socket_local_server issues
+                    // right after bind() find it instead of failing ENOENT
+                    // ("Failed to fchmod socket ... No such file or directory").
+                    let family = self
+                        .mem
+                        .read(a1, 2)
+                        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                        .unwrap_or(0);
+                    if family == 1 {
+                        if let Ok(path) = self.read_cstring(a1 + 2) {
+                            if !path.is_empty() {
+                                self.fs.add_file(path.clone(), Vec::new());
+                            }
+                            if std::env::var_os("GRAFT_TRACE_SYS").is_some() {
+                                eprintln!("  bind(fd={a0}) = {path:?}");
+                            }
+                        }
+                    }
+                }
+                self.cpu.x[0] = 0;
+            }
+            SYS_ACCEPT | SYS_ACCEPT4 => {
+                // No peer can connect during single-threaded boot; EAGAIN keeps
+                // the property service's epoll loop waiting rather than faulting.
+                self.cpu.x[0] = EAGAIN as u64;
+            }
+            SYS_GETSOCKNAME => {
+                // getsockname(fd, sockaddr*, len*) — report an AF_UNIX sockaddr
+                // with an empty path and write back the 2-byte address length.
+                if a2 != 0 {
+                    if let Ok(b) = self.mem.read(a2, 2) {
+                        let _ = b;
+                    }
+                    self.mem.write(a2, &1u16.to_le_bytes())?;
+                    if a3 != 0 {
+                        self.mem.write(a3, &2u32.to_le_bytes())?;
+                    }
+                }
+                self.cpu.x[0] = 0;
             }
             SYS_CONNECT => {
                 // connect(fd, sockaddr_un*, len). Only AF_UNIX paths matter;
@@ -2305,10 +2365,25 @@ impl Vm {
                     0
                 };
             }
-            SYS_FCHMOD | SYS_SETPRIORITY | 55 /* fchown */ | 240 /* rt_tgsigqueueinfo */ => {
-                // No-op: permissions/priority/signal-queueing are not modelled.
-                // 240 is bionic abort()'s rt_tgsigqueueinfo(SIGABRT) — a
-                // single-threaded guest with no handler just ignores it.
+            SYS_FCHMOD | SYS_FCHMODAT | SYS_SETPRIORITY | 55 /* fchown */ | SYS_FCHOWNAT
+            | 240 /* rt_tgsigqueueinfo */ => {
+                // No-op: permissions/ownership/priority/signal-queueing are
+                // not modelled. socket_local_server calls fchownat(54) to
+                // lchown and fchmodat(53) to chmod a bound AF_UNIX socket;
+                // ENOSYS there produces "Failed to lchown/fchmod socket '...'
+                // Function not implemented". 240 is bionic abort()'s
+                // rt_tgsigqueueinfo(SIGABRT).
+                self.cpu.x[0] = 0;
+            }
+            SYS_GETRLIMIT => {
+                // getrlimit(resource, rlim*) — fill {cur, max} for both words.
+                // bionic uses RLIMIT_STACK/NOFILE during init; an effectively
+                // unlimited value keeps it from clamping anything.
+                if a1 != 0 {
+                    let infinity = u64::MAX;
+                    let _ = self.mem.write(a1, &infinity.to_le_bytes());
+                    let _ = self.mem.write(a1 + 8, &infinity.to_le_bytes());
+                }
                 self.cpu.x[0] = 0;
             }
             SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => {
@@ -4744,6 +4819,48 @@ mod tests {
         );
         assert!(vm.mem.read(addr, 1).is_err());
         assert!(vm.mem.read(addr + GUEST_PAGE, 1).is_ok());
+    }
+
+    #[test]
+    fn af_unix_server_syscalls_unblock_property_service() {
+        // bionic's socket_local_server (used by init's property_service) does
+        // socket(AF_UNIX) -> bind(path) -> fchownat(AT_SYMLINK_NOFOLLOW) ->
+        // listen() -> epoll(accept). Before these were implemented bind/fchownat
+        // returned ENOSYS and init logged
+        // "start_property_service socket creation failed: ... Function not
+        // implemented", then aborted. Assert the whole sequence now succeeds.
+        use crate::abi::syscalls::*;
+        let mut vm = Vm::new();
+        let fd = syscall(&mut vm, SYS_SOCKET, [1, 1, 0, 0, 0, 0]);
+        assert!(fd >= 0, "socket(AF_UNIX, SOCK_STREAM) must succeed");
+        // sockaddr_un { sun_family = AF_UNIX(1), sun_path = "/dev/socket/x" }.
+        let sockaddr = 0x1000;
+        let mut sa = vec![0u8; 110];
+        sa[..2].copy_from_slice(&1u16.to_le_bytes());
+        sa[2..16].copy_from_slice(b"/dev/socket/x\0");
+        vm.mem.map(sockaddr, sa).unwrap();
+        assert_eq!(syscall(&mut vm, SYS_BIND, [fd as u64, sockaddr, 110, 0, 0, 0]), 0);
+        // bind must register the path so the following chmod/chown find it.
+        assert!(vm.fs.contains("/dev/socket/x"));
+        assert_eq!(syscall(&mut vm, SYS_FCHOWNAT, [u64::MAX, sockaddr + 2, 0, 0, 0x100, 0]), 0);
+        assert_eq!(syscall(&mut vm, SYS_FCHMODAT, [u64::MAX, sockaddr + 2, 0o600, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut vm, SYS_LISTEN, [fd as u64, 4, 0, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut vm, SYS_SETSOCKOPT, [fd as u64, 1, 2, 0x1000, 4, 0]), 0);
+        // No clients during single-threaded boot: accept reports EAGAIN rather
+        // than faulting, so the property service parks in epoll_wait.
+        assert_eq!(syscall(&mut vm, SYS_ACCEPT, [fd as u64, 0, 0, 0, 0, 0]), EAGAIN);
+        assert_eq!(syscall(&mut vm, SYS_ACCEPT4, [fd as u64, 0, 0, 0x800, 0, 0]), EAGAIN);
+    }
+
+    #[test]
+    fn getrlimit_fills_both_words() {
+        use crate::abi::syscalls::*;
+        let mut vm = Vm::new();
+        let rlim = 0x2000;
+        vm.mem.map(rlim, vec![0u8; 16]).unwrap();
+        assert_eq!(syscall(&mut vm, SYS_GETRLIMIT, [3, rlim, 0, 0, 0, 0]), 0);
+        assert_eq!(vm.mem.read_u64(rlim).unwrap(), u64::MAX);
+        assert_eq!(vm.mem.read_u64(rlim + 8).unwrap(), u64::MAX);
     }
 
     #[test]

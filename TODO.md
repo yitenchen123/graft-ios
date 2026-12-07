@@ -3,7 +3,64 @@
 按「挡住启动」→「挡住安卓应用」→「工程化」排序。每一条都写清楚**为什么**挡、**怎么验证**，
 避免下次接着猜。
 
-## 本轮结论（最新）：FCVT 全族 + /proc/self/maps + 9 个 syscall，init 推进到 4262 万步
+## 本轮结论（最新）：init 首次跑满 3 亿步不再 abort —— 打通 FATAL 链（5 个缺口）
+
+延续「先把未实现的实现了」。用 FATAL 决策点断点（`GRAFT_BREAK=0x87e10` +
+`GRAFT_BREAK_X2=6`）dump 出 init 自己的 LOG(FATAL) 字符串（x19），逐条修复，
+**init 从 4262 万步 `exit(127)` 变成跑满 3 亿步 step budget 耗尽、无 exit、
+无 reboot、持续推进**。这是启动链从"必然 abort"到"进入主循环"的质变：
+
+1. `bind(200)` ENOSYS → 补 AF_UNIX server syscall 族（bind/listen/accept/
+   getsockname/setsockopt/shutdown）；bind 时把 socket path 注册进 VFS。
+2. `fchownat(54)` ENOSYS（lchown socket）→ 补，no-op。
+3. `fchmodat(53)` ENOENT（chmod socket）→ 补，no-op + bind 注册文件。
+4. `Could not open /proc/mounts: No such file or directory` → boot_image 合成
+   `/proc/mounts`。步数 4252万→4609万。
+5. `SetupMountNamespaces failed: Function not implemented` → 补 `unshare(97)` /
+   setns / chroot / pivot_root no-op。**这一步之后 init 跑满 3 亿步不再退出。**
+
+同时补 `getrlimit(163)`（填 `{u64::MAX,u64::MAX}`）。完整实跑 **ENOSYS 归零**。
+`cargo test --release` 170 单测 + 集成 + doc 全绿。
+
+### 定位方法（可复用）
+FATAL 字符串在 x19：用 `GRAFT_BREAK=0x87e10 GRAFT_BREAK_X2=6` 命中时 dump
+regionfields，按小端 u64 解码即 init 的 LOG(FATAL) 消息。每修一个 FATAL 再抓下一个，
+直到无 FATAL。详见 ROADMAP 第十七节。
+
+## 历史结论：补 AF_UNIX server syscall 族，property_service bind/lchown FATAL 消除，ENOSYS 归零
+
+延续「先把未实现的实现了」。用 FATAL 决策点断点（`GRAFT_BREAK=0x87e10` +
+`GRAFT_BREAK_X2=6`）dump 出 init 自己的 LOG(FATAL) 字符串（x19），不再靠猜：
+
+1. `start_property_service socket creation failed: Failed to bind socket
+   'property_service_for_system': Function not implemented` ——
+   根因是 **bind(200) 未实现**。TRACE_SYS 抓到 `sys 200(fd, sockaddr, 110)` 返回
+   ENOSYS（`-38`）。新增 `SYS_BIND/LISTEN/ACCEPT/ACCEPT4/GETSOCKNAME/SETSOCKOPT/
+   GETSOCKOPT/SHUTDOWN` 常量与实现：bind/listen/setsockopt no-op 成功，
+   accept 返回 EAGAIN（单线程启动无客户端，property service 停在 epoll_wait）。
+2. 修完 bind 后又抓到 `Failed to lchown socket '...': Function not implemented`
+   —— 根因是 **fchownat(54)**（bionic `socket_local_server` 在 bind 后调用）。
+   连同 **getrlimit(163)** 一起补齐：fchownat no-op、getrlimit 填 `{u64::MAX, u64::MAX}`。
+3. 再抓到 `Failed to fchmod socket '...': No such file or directory` —— 根因是
+   **fchmodat(53) 未实现** + bind 是 no-op 没真正创建 socket 路径。修复：
+   bind 时把 sockaddr_un 的 path 作为空文件注册进 VFS，并加 fchmodat(53) no-op。
+   bionic 的 `socket_local_server` 全序列 bind→fchownat→fchmodat→listen→accept 打通。
+4. property service 打通后新 FATAL：`Could not open /proc/mounts: No such file
+   or directory` —— 镜像合成缺口（同 `/proc/self/maps`）。在 boot_image 合成
+   `/proc/mounts`（rootfs/tmpfs/proc/sysfs/apex/mnt 各行）。步数 4252万→4609万。
+5. 再抓到 `SetupMountNamespaces failed: Function not implemented` ——
+   `unshare(97)` 未实现（init second-stage 建 mount namespace）。补 unshare(97)、
+   setns(268)、chroot(51)、pivot_root(41) 为 no-op（VFS 已是统一树）。
+
+验证：完整镜像实跑 ENOSYS **从 2 降到 0**；`cargo test --release`
+**170 单测 + 集成 + doc 全绿**（新增 `af_unix_server_syscalls_unblock_property_service`
+与 `getrlimit_fills_both_words`）。init 仍走到 42,622,917 步 `exit(127)`，
+但 property service 相关的两条 FATAL 已消失；剩余 abort 按「定位错误后面再定位」
+的安排留待下轮（当前无 ENOSYS，属镜像 second-stage 或信号/线程语义，非 syscall 缺口）。
+注意：旧记录「缺 init.rc」的判断是错的——镜像里有真实 58KB
+`/system/etc/init/hw/init.rc`，已核实。
+
+## 历史结论：FCVT 全族 + /proc/self/maps + 9 个 syscall，init 推进到 4262 万步
 
 延续「先把未实现的实现了」。本轮修掉三类启动路径缺口：
 1. **FCVT FP→整数全族**（32 个非向零变体未解码）——新增 `FpCvtRound`，

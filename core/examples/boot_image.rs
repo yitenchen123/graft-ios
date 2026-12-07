@@ -186,6 +186,20 @@ fn main() {
         ("/vendor/build.prop", "ro.vendor.build.version.sdk=33\n"),
         ("/proc/cmdline", "androidboot.selinux=permissive androidboot.hardware=graft\n"),
         ("/proc/bootconfig", ""),
+        // init's second stage reads /proc/mounts to discover already-mounted
+        // filesystems (/dev, /proc, /sys, apex ...). Without it init logs
+        // "Could not open /proc/mounts: No such file or directory" and aborts.
+        // The guest VFS is a single unified tree, so one line per conventional
+        // mount point is enough for init's fs_mgr checks.
+        ("/proc/mounts", "\
+rootfs / rootfs rw 0 0
+tmpfs /dev tmpfs rw,seclabel,nosuid 0 0
+proc /proc proc rw,nosuid,nodev 0 0
+sysfs /sys sysfs rw,seclabel,nosuid 0 0
+tmpfs /apex tmpfs rw,seclabel,nosuid 0 0
+tmpfs /mnt tmpfs rw,seclabel,nosuid 0 0
+/dev/root / ext4 ro,seclabel 0 0
+"),
         ("/sys/fs/selinux/policyvers", "33\n"),
         ("/sys/fs/selinux/enforce", "0\n"),
         ("/sys/fs/selinux/mls", "1\n"),

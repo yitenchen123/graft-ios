@@ -45,6 +45,20 @@ pub const SYS_GETTID: u64 = 178;
 pub const SYS_SOCKET: u64 = 198;
 pub const SYS_CONNECT: u64 = 203;
 pub const SYS_SOCKETPAIR: u64 = 199;
+// AF_UNIX server side: init's property_service calls socket(AF_UNIX) then
+// bind("/dev/socket/property_service") and listen(). Missing bind made bionic
+// report "Failed to bind socket ...: Function not implemented" and abort.
+// Linux aarch64 syscall numbers from asm-generic/unistd.h (200-210, not the
+// x86 numbers 43-55). Note 52=fchmod and 55=fchown are already defined above.
+pub const SYS_BIND: u64 = 200;
+pub const SYS_LISTEN: u64 = 201;
+pub const SYS_ACCEPT: u64 = 202;
+pub const SYS_GETSOCKNAME: u64 = 204;
+pub const SYS_GETPEERNAME: u64 = 205;
+pub const SYS_SETSOCKOPT: u64 = 208;
+pub const SYS_GETSOCKOPT: u64 = 209;
+pub const SYS_SHUTDOWN: u64 = 210;
+pub const SYS_ACCEPT4: u64 = 288;
 pub const SYS_SENDTO: u64 = 206;
 pub const SYS_RECVFROM: u64 = 207;
 pub const SYS_BRK: u64 = 214;
@@ -58,7 +72,14 @@ pub const SYS_GETRANDOM: u64 = 278;
 // Additional syscalls init/libunwindstack issue on the boot path. Leaving
 // these at ENOSYS makes bionic take fatal branches and the unwinder fail.
 pub const SYS_MKDIRAT: u64 = 34;
+pub const SYS_UNSHARE: u64 = 97;
+pub const SYS_SETNS: u64 = 268;
+pub const SYS_CHROOT: u64 = 51;
+pub const SYS_PIVOT_ROOT: u64 = 41;
 pub const SYS_FCHMOD: u64 = 52;
+pub const SYS_FCHMODAT: u64 = 53;
+pub const SYS_FCHOWNAT: u64 = 54;
+pub const SYS_GETRLIMIT: u64 = 163;
 pub const SYS_SETPRIORITY: u64 = 140;
 pub const SYS_REBOOT: u64 = 142;
 pub const SYS_GETUID: u64 = 174;

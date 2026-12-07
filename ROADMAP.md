@@ -839,3 +839,52 @@ reason 字符串就是 `"bootloader"`。修复：boot_image 用 `linked.librarie
 给合成镜像补 `/system/etc/init/hw/init.rc`（至少一个 `on init`/`class_start` 段）
 与 second-stage 目标，让 init 从 shutdown 转为进入主循环 + zygote。
 这是镜像构造工作，非解释器 bug；解释器侧目前已无已知静默解码缺口。
+
+## 第十七节：逐个击破 FATAL 链 —— init 首次跑满 3 亿步不再 abort（2026-12-07）
+
+延续「先把未实现的实现了」。第十六节末尾判断"缺 init.rc 导致主动 shutdown"
+是**错的**：镜像里其实有真实 58KB `/system/etc/init/hw/init.rc`（用
+`dump.erofs --path` 核实）。真正的 abort 是一串可定位的 FATAL。
+
+### 定位手段（本节最大收获）
+
+init 的 `LOG(FATAL)` 字符串在 `0x87e10` 决策点的 **x19** 寄存器。用
+`GRAFT_BREAK=0x87e10 GRAFT_BREAK_X2=6` 命中时断点会 dump x19 指向内存的
+regionfields；按小端 u64 解码即得 init 自己的 FATAL 消息。每修一个再抓下一个，
+不靠猜。日志 socket 在未 connect logdw 时不走 emit_android_log，所以此前
+TRACE_SYS 里看不到 FATAL —— 这是定位长期卡住的原因。
+
+### 修复的 5 个 FATAL + 2 个附带 syscall
+
+| # | FATAL 消息（解码后） | 根因 | 修复 |
+|---|---|---|---|
+| 1 | `Failed to bind socket 'property_service_for_system': Function not implemented` | `bind(200)` 未实现 | 新增 SYS_BIND/LISTEN/ACCEPT/ACCEPT4/GETSOCKNAME/SETSOCKOPT/GETSOCKOPT/SHUTDOWN；bind/listen no-op，accept→EAGAIN |
+| 2 | `Failed to lchown socket '...': Function not implemented` | `fchownat(54)` 未实现 | no-op |
+| 3 | `Failed to fchmod socket '...': No such file or directory` | `fchmodat(53)` 未实现 + bind 没建文件 | 补 fchmodat no-op；bind 时把 sockaddr_un path 注册进 VFS |
+| 4 | `Could not open /proc/mounts: No such file or directory` | 镜像合成缺口 | boot_image 合成 `/proc/mounts`（rootfs/tmpfs/proc/sysfs/apex/mnt） |
+| 5 | `SetupMountNamespaces failed: Function not implemented` | `unshare(97)` 未实现 | 补 unshare/setns/chroot/pivot_root no-op |
+| 附 | ENOSYS（无 FATAL） | `getrlimit(163)` 未实现 | 填 `{u64::MAX, u64::MAX}` |
+
+syscall 号全部按 `asm-generic/unistd.h` 核对（aarch64 的 socket 族是 200-210，
+不是 x86 的 43-55；fchmod=52/fchmodat=53/fchownat=54/getrlimit=163/unshare=97）。
+
+### 验证
+
+- `cargo test --release`：**170 单测 + 集成 + doc 全绿**。新增
+  `af_unix_server_syscalls_unblock_property_service`（验证 bind→fchmodat→fchownat→
+  listen→accept 全序列 + bind 注册路径）与 `getrlimit_fills_both_words`。
+- 完整镜像实跑：`GRAFT_ARGV="init second_stage" boot_image stage.erofs
+  /system/bin/init 300000000` → **step budget 耗尽，300,000,000 步无 exit、
+  无 reboot、无 STOP**，pc 停在 `0xb8c80`（正常 syscall 返回路径），
+  STXR ok=119856 fail=0。对比第六节起点 42,622,591 步 `exit(127)`：
+  **FATAL 链打通后 init 不再 abort，进入持续运行**。ENOSYS 全程归零。
+- 步数轨迹：42,622,591（本节起点）→ 42,522,917（bind/lchown/fchmod）→
+  46,095,703（+proc/mounts）→ 150,000,000 耗尽（+unshare）→ 300,000,000 耗尽（确认非死循环）。
+
+### 下一步
+
+init 现在进入主循环持续运行（3 亿步无退出，已确认非慢速死循环：
+pc 变化且 syscall 多样）。下一步观察是否出现 zygote/system_server 启动的
+openat/execve 痕迹；
+若仍停在 init 的 property/epoll 循环，属合成镜像缺 second-stage 服务定义，
+是镜像构造工作而非解释器 bug。
