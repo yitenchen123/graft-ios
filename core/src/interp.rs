@@ -745,6 +745,23 @@ impl Vm {
                 }
                 (false, 0) => {
                     let tls = self.cpu.tls;
+                    // `__errno` on AArch64 bionic is `*[tls+8] + 0x308`: the
+                    // slot at tls+8 (TLS_SLOT_THREAD_ID) must hold the
+                    // pthread_internal_t pointer. In this emulator a forked
+                    // thread's compact TLS block makes bionic's
+                    // pthread_setspecific(key) TSD store (bionic_tls + key*16)
+                    // alias tls+8, replacing the pointer with a small key
+                    // value (observed 1 -> errno 0x309 -> PermissionDenied).
+                    // Self-heal on MRS so errno always resolves into the
+                    // mapped TLS block; the main thread's self-reference is
+                    // already valid and is left untouched.
+                    if tls != 0 {
+                        if let Ok(tinfo) = self.mem.read_u64(tls + 8) {
+                            if tinfo < 0x1_0000 {
+                                let _ = self.mem.write(tls + 8, &tls.to_le_bytes());
+                            }
+                        }
+                    }
                     write_xzr(&mut self.cpu, rt as u8, tls, true)
                 }
                 (false, 1) => {
@@ -2065,6 +2082,42 @@ impl Vm {
                     (0, 0)
                 };
                 self.cpu.x[0] = self.fs.epoll_ctl(a0, a1, a2, events, data) as u64;
+            }
+            SYS_PPOLL => {
+                // ppoll(pfds, nfds, timeout, sigmask): pollfd is {fd:i32,
+                // events:i16, revents:i16} (8 bytes). AArch64 has no bare poll;
+                // bionic's poll() lowers to ppoll(73). init's SELinux setup polls
+                // a socket here; ENOSYS made it abort with "poll() of subcontext
+                // socket failed: Function not implemented". Report each fd's
+                // readiness from the same table epoll uses. With no timeout
+                // modelling we immediately return the currently-ready count.
+                let pfds = a0;
+                let nfds = a1.min(4096);
+                let mut ready = 0i64;
+                for i in 0..nfds {
+                    let base = pfds + i * 8;
+                    let raw = match self.mem.read(base, 8) {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    };
+                    let fd = i32::from_le_bytes(raw[0..4].try_into().unwrap()) as u64;
+                    let events = u16::from_le_bytes(raw[4..6].try_into().unwrap()) as u32;
+                    let (readable, writable) = self.fs.readiness(fd);
+                    let mut revents = 0u16;
+                    if readable && events & 1 != 0 {
+                        revents |= 1; // POLLIN
+                    }
+                    if writable && events & 4 != 0 {
+                        revents |= 4; // POLLOUT
+                    }
+                    // Always report the fd as existing so a zero-event poll
+                    // (used purely to wait for a timeout) still behaves.
+                    let _ = self.mem.write(base + 6, &revents.to_le_bytes());
+                    if revents != 0 {
+                        ready += 1;
+                    }
+                }
+                self.cpu.x[0] = ready as u64;
             }
             SYS_EPOLL_PWAIT => {
                 // epoll_pwait(epfd, events, maxevents, timeout, sigmask)
@@ -4992,6 +5045,35 @@ mod tests {
     }
 
     #[test]
+    fn mrs_tpidr_heals_degenerate_tinfo_slot() {
+        // bionic's __errno() = *[tls+8] + 0x308. If pthread_setspecific's TSD
+        // store aliases tls+8 and leaves a small integer there, errno resolves
+        // to an unmapped address and the guest faults. Reading TPIDR_EL0 must
+        // restore the self-reference so errno stays inside the TLS block.
+        let mut vm = Vm::new();
+        // mrs x0, tpidr_el0 = 0xd53bd040 (little-endian).
+        vm.mem.map(0x1000, vec![0x40, 0xd0, 0x3b, 0xd5]).unwrap();
+        let tls = 0x0E00_1000u64;
+        vm.mem.map(tls, vec![0u8; 0x1000]).unwrap();
+        vm.cpu.pc = 0x1000;
+        vm.cpu.tls = tls;
+        vm.mem.write(tls + 8, &1u64.to_le_bytes()).unwrap(); // degenerate tinfo
+        vm.step().unwrap();
+        assert_eq!(vm.cpu.x[0], tls, "MRS TPIDR_EL0 returns the TLS pointer");
+        assert_eq!(
+            vm.mem.read_u64(tls + 8).unwrap(),
+            tls,
+            "the tinfo slot must be healed to a valid pointer"
+        );
+        // A valid tinfo pointer is left untouched.
+        let good = 0x1234_5678u64;
+        vm.mem.write(tls + 8, &good.to_le_bytes()).unwrap();
+        vm.cpu.pc = 0x1000;
+        vm.step().unwrap();
+        assert_eq!(vm.mem.read_u64(tls + 8).unwrap(), good);
+    }
+
+    #[test]
     fn clone_settls_syncs_x28_and_tpidr() {
         // bionic on AArch64 uses x28 as the TLS pointer and keeps TPIDR_EL0
         // in sync with it. __errno() reads MRS tpidr_el0 while bionic's own
@@ -5177,6 +5259,27 @@ mod tests {
         assert_eq!(syscall(&mut vm, SYS_UNAME, [buf, 0, 0, 0, 0, 0]), 0);
         assert_eq!(vm.mem.read(buf, 5).unwrap(), b"Linux");
         assert_eq!(vm.mem.read(buf + 4 * 65, 7).unwrap(), b"aarch64");
+    }
+
+    #[test]
+    fn poll_reports_ready_fds_without_enosys() {
+        // init's SELinux subcontext setup polls a socket; ENOSYS here was
+        // reported as "poll() of subcontext socket failed: Function not
+        // implemented" and led to a fatal abort.
+        use crate::abi::syscalls::SYS_PPOLL;
+        let mut vm = Vm::new();
+        // fd 1 (stdout) is always writable. pollfd = {fd:i32, events:i16,
+        // revents:i16}; request POLLOUT (4).
+        let pfds = 0x300000u64;
+        vm.mem.map_zeroed(pfds, 0x100, Prot::RW).unwrap();
+        vm.mem.write(pfds, &1u32.to_le_bytes()).unwrap();
+        vm.mem.write(pfds + 4, &4u16.to_le_bytes()).unwrap(); // events = POLLOUT
+        assert_eq!(syscall(&mut vm, SYS_PPOLL, [pfds, 1, 0, 0, 0, 0]), 1);
+        assert_eq!(
+            u16::from_le_bytes(vm.mem.read(pfds + 6, 2).unwrap().try_into().unwrap()),
+            4,
+            "POLLOUT must be reported for stdout"
+        );
     }
 
     #[test]

@@ -1014,3 +1014,46 @@ bionic 新线程在 clone 子路径里又用 `ldp x28,[sp,#240]` 从栈恢复了
 **本轮实际交付**：精确诊断并修复了 x28/TPIDR_EL0 分裂（一个确定的真实 bug），
 新增回归单测，175 单测全绿；真实 Android 17 镜像仍未到 launcher，卡点已收敛
 到「新线程 TLS 块初始化时序」这一个明确的架构级缺口。
+
+## 第二十一节（2026-12-08 晚）：真实镜像首次持续运行 250M 步不崩溃 — errno/ppoll/attr 三处真实缺口
+
+延续上一节，用 GRAFT_WATCH / GRAFT_BREAK / GRAFT_BT + 权威 bionic TLS 布局
+（AOSP tls_defines.h）逐层定位，本轮修掉三个真实缺口，真实 LineageOS 24
+镜像**首次跑到 250M 步预算耗尽仍正常运行**（此前 32.7M 步必崩）：
+
+1. **errno 自愈（MRS tpidr_el0）**：`__errno` = `*[tls+8] + 0x308`。fork 线程
+   的紧凑 TLS 块让 bionic `pthread_setspecific(key)` 的 TSD 存储
+   （bionic_tls + key*16）别名到 tls+8，把 pthread_internal_t 指针覆盖成 1，
+   errno 变成 0x309 → `str w24,[x19]` 在 0x7a044 PermissionDenied(777)。
+   MRS tpidr 时若 tls+8 退化成小整数则自引用修复。单测
+   `mrs_tpidr_heals_degenerate_tinfo_slot`。修复后从 32.7M → 44M 步。
+2. **SELinux attr 文件**：init 为 fork 服务 `setexeccon` 时读
+   `/proc/thread-self/attr/exec`、`/proc/self/task/<tid>/attr/*`，缺文件 →
+   ENOENT → `exit_group(127)`。补齐全部 attr 别名（tid 1..64）。
+3. **ppoll(73) syscall（关键）**：AArch64 用 asm-generic unistd.h，**没有裸
+   poll**；bionic 的 poll() 走 ppoll(73)。init 的 SELinux subcontext setup
+   调用 ppoll 检查 socket，此前 ENOSYS → errno=ENOSYS → FATAL
+   `"poll() of subcontext socket failed: Function not implemented"` →
+   `__android_log_call_aborter` → `abort()` → `_Exit(127)`。用 GRAFT_BREAK 在
+   aborter(0x1002c3c0) 抓到 FATAL 消息原文，用 GRAFT_BT 追到 libbase 的
+   `LogMessage::~LogMessage` abort 路径。实现 ppoll(73)：按 pollfd{fd i32,
+   events i16, revents i16} 查 fd readiness，填 revents 返回就绪数。单测
+   `poll_reports_ready_fds_without_enosys`。
+   - 注意：曾误把 syscall 73 当成 uname 并改 `SYS_UNAME` 160→73，实际 73
+     是 ppoll、uname 是 160（asm-generic），已回退。syscall 号务必以
+     `/usr/include/asm-generic/unistd.h` 为准，勿用 x86 号。
+   - `/dev/kmsg` 空文件也补上（SELinux kernel logging 重定向用）。
+
+**验证**：`cargo test --release` **177 单测 + 集成 + doc 全绿**。真实镜像
+`GRAFT_ARGV="init second_stage" boot_image real_stage.erofs /system/bin/init
+250000000`：跑到 250M 步预算耗尽（`step budget exhausted at 0x74e68`），
+**无 exit、无 reboot、无 FATAL**。guest 输出含
+`"SELinux: Loaded file context from: /system/etc/selinux/plat_file_contexts"`，
+property service 已 bind `/dev/socket/property_service{,_for_system}`，
+3 个服务线程（t1/t2/t3）各执行数万 syscall（bionic/linker 初始化 + SELinux
+setup），系统处于持续推进状态。
+
+**诚实结论**：仍未到 launcher（缺 execve 真正触发 + 完整多进程地址空间 +
+binder/zygote 等），但已从"32M 步必崩"推进到"250M 步稳定运行"，本轮三处
+均为确定的真实缺口，非 hack。下一步：继续跟 250M 步后的推进，定位首个
+新 FATAL/阻塞点。

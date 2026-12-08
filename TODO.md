@@ -3,7 +3,17 @@
 按「挡住启动」→「挡住安卓应用」→「工程化」排序。每一条都写清楚**为什么**挡、**怎么验证**，
 避免下次接着猜。
 
-## 本轮结论（最新·2026-12-08）：修复 property setprop 全失败 + 实现 execve(221)
+## 本轮结论（最新·2026-12-08 晚）：真实镜像 250M 步稳定运行 — errno/ppoll/attr 三缺口修复
+
+从「32.7M 步必崩」推进到「250M 步预算耗尽仍正常运行」。三处真实缺口：
+
+1. **errno 自愈**：fork 线程紧凑 TLS 块让 `pthread_setspecific` 的 TSD 写入别名到 `tls+8`，把 pthread_internal_t 指针冲成 1 → errno=0x309 → `0x7a044 PermissionDenied(777)`。MRS tpidr 时自愈修复。
+2. **SELinux attr 文件**：补齐 `/proc/thread-self/attr/*` 与 `/proc/self/task/<tid>/attr/*`（tid 1..64），修复 setexeccon 读文件 ENOENT → `exit_group(127)`。
+3. **ppoll(73)**：AArch64 无裸 poll，bionic `poll()` 走 `ppoll(73)`。此前 ENOSYS 导致 init FATAL「poll() of subcontext socket failed: Function not implemented」→ abort → `_Exit(127)`。实现 ppoll 按 pollfd 查 readiness。（曾误把 73 当 uname，已回退：uname=160，ppoll=73，以 `/usr/include/asm-generic/unistd.h` 为准。）
+
+验证：177 单测 + 集成 + doc 全绿；真实镜像 250M 步无 exit/reboot/FATAL。仍未到 launcher（缺 execve 真正触发 + 完整多进程地址空间 + binder/zygote）。
+
+## 上一轮结论（2026-12-08）：修复 property setprop 全失败 + 实现 execve(221)
 
 延续「先把未实现的实现了」。本轮通过带 tid 的 syscall trace 抓到两个真实缺口：
 

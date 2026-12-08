@@ -204,8 +204,35 @@ tmpfs /mnt tmpfs rw,seclabel,nosuid 0 0
         ("/sys/fs/selinux/enforce", "0\n"),
         ("/sys/fs/selinux/mls", "1\n"),
         ("/sys/fs/selinux/checkreqprot", "1\n"),
+        // SELinux setup redirects the kernel log to /dev/kmsg. An absent node
+        // is treated as fatal on some builds (init exits 127 right after
+        // "SELinux: Loaded file context from"); an empty writable file is
+        // enough for the open+write here.
+        ("/dev/kmsg", ""),
     ] {
         linked.vm.fs.add_file(path, body.as_bytes().to_vec());
+    }
+    // bionic's setexeccon/setfscon (used by init before exec'ing each service)
+    // read and write the per-thread SELinux attr files. In permissive mode an
+    // empty `current`/`exec`/`fscreate` means "no context", which is accepted.
+    // The kernel exposes these both through /proc/thread-self and through
+    // /proc/self/task/<tid>; a forked service (e.g. tid 4) uses the latter.
+    // Missing files made init abort with exit_group(127) after reading
+    // /proc/thread-self/attr/exec -> ENOENT. Pre-create both aliases for every
+    // possible guest tid (MAX_THREADS) so any service thread finds them.
+    for attr in ["attr", "attr/current", "attr/exec", "attr/fscreate", "attr/prev"] {
+        for base in ["/proc/thread-self", "/proc/self/task"] {
+            linked
+                .vm
+                .fs
+                .add_file(&format!("{base}/{attr}"), Vec::new());
+        }
+        for tid in 1..=64u64 {
+            linked
+                .vm
+                .fs
+                .add_file(&format!("/proc/self/task/{tid}/{attr}"), Vec::new());
+        }
     }
     // Android's property service (and libc's __system_properties_init) reads
     // /dev/__properties__/property_info at startup. Without it init logs

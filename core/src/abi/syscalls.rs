@@ -42,6 +42,11 @@ pub const SYS_FUTEX: u64 = 98;
 pub const SYS_RT_SIGACTION: u64 = 134;
 pub const SYS_RT_SIGPROCMASK: u64 = 135;
 pub const SYS_GETTID: u64 = 178;
+// AArch64 uses asm-generic unistd.h: there is no bare `poll`; bionic's poll()
+// is implemented via ppoll(73). init's SELinux subcontext setup polls a
+// socket; ENOSYS there produced "poll() of subcontext socket failed:
+// Function not implemented" and a fatal abort.
+pub const SYS_PPOLL: u64 = 73;
 pub const SYS_SOCKET: u64 = 198;
 pub const SYS_CONNECT: u64 = 203;
 pub const SYS_SOCKETPAIR: u64 = 199;
