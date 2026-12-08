@@ -124,8 +124,33 @@ pub const SYS_FLISTXATTR: u64 = 13;
 pub const SYS_REMOVEXATTR: u64 = 14;
 pub const SYS_FREMOVEXATTR: u64 = 16;
 
+// Signal / process-management syscalls the guest init & zygote call. All
+// numbers are from asm-generic/unistd.h (AArch64) — never the x86 table.
+pub const SYS_GETCWD: u64 = 17;
+pub const SYS_CHDIR: u64 = 49;
+pub const SYS_FCHDIR: u64 = 50;
+pub const SYS_NANOSLEEP: u64 = 101;
+pub const SYS_GETITIMER: u64 = 102;
+pub const SYS_SETITIMER: u64 = 103;
+pub const SYS_CLOCK_NANOSLEEP: u64 = 115;
+pub const SYS_SCHED_YIELD: u64 = 124;
+pub const SYS_KILL: u64 = 129;
+pub const SYS_TKILL: u64 = 130;
+pub const SYS_TGKILL: u64 = 131;
+pub const SYS_SIGALTSTACK: u64 = 132;
+pub const SYS_RT_SIGRETURN: u64 = 139;
+pub const SYS_GETPRIORITY: u64 = 141;
+pub const SYS_TIMES: u64 = 153;
+pub const SYS_GETRUSAGE: u64 = 165;
+pub const SYS_UMASK: u64 = 166;
+pub const SYS_SYSINFO: u64 = 179;
+pub const SYS_WAIT4: u64 = 260;
+pub const SYS_PRLIMIT64: u64 = 261;
+pub const SYS_STATX: u64 = 291;
+
 // Linux errno magnitudes (returned negated to the guest).
 pub const ENOENT: i64 = -2;
+pub const ECHILD: i64 = -10;
 pub const EBADF: i64 = -9;
 pub const EAGAIN: i64 = -11;
 pub const ENOMEM: i64 = -12;

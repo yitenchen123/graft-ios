@@ -624,10 +624,75 @@ pub extern "C" fn graft_graphics_default_backend_with_os(device: c_int, ios_majo
     backend_to_code(graphics::default_backend_with_os(device_from_code(device), major))
 }
 
+/// Inspect an APK before install. `data`/`len` point to the raw APK bytes.
+///
+/// Returns a NUL-terminated JSON object with the identity the guest
+/// PackageManager would need (package, version, minSdk, DEX count and native
+/// libraries), or `{"error":"..."}` on a malformed archive. The caller frees
+/// the result with `graft_string_free`. This is the host-side half of M5:
+/// Swift calls it when the user picks an APK so the app can show what is about
+/// to be installed before the guest ever boots it.
+///
+/// # Safety
+/// `data` must point to at least `len` readable bytes for the duration of
+/// the call.
+#[no_mangle]
+pub unsafe extern "C" fn graft_apk_inspect(data: *const u8, len: c_int) -> *mut c_char {
+    let json = if data.is_null() || len <= 0 {
+        "{\"error\":\"empty\"}".to_string()
+    } else {
+        let bytes = std::slice::from_raw_parts(data, len as usize);
+        match crate::package::inspect(bytes) {
+            Ok(info) => {
+                // Hand-roll JSON: package.rs is dependency-free so the whole
+                // core cross-compiles to iOS without pulling in serde.
+                let esc = |s: &str| {
+                    s.replace('\\', "\\\\").replace('"', "\\\"")
+                };
+                let libs = info
+                    .native_libs
+                    .iter()
+                    .map(|l| format!("\"{}\"", esc(l)))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(
+                    "{{\"package\":\"{}\",\"versionName\":\"{}\",\"versionCode\":{},\
+                     \"minSdk\":{},\"hasManifest\":{},\"dexCount\":{},\"nativeLibs\":[{}]}}",
+                    esc(&info.package),
+                    esc(&info.version_name),
+                    info.version_code,
+                    info.min_sdk,
+                    info.has_manifest,
+                    info.dex_count,
+                    libs
+                )
+            }
+            Err(e) => format!("{{\"error\":\"{:?}\"}}", e),
+        }
+    };
+    CString::new(json).unwrap_or_else(|_| CString::new("{\"error\":\"nul\"}").unwrap()).into_raw()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::CStr;
+
+    #[test]
+    fn apk_inspect_ffi_reports_malformed_input() {
+        // null / empty input is rejected across the C boundary without panic.
+        let p = unsafe { graft_apk_inspect(std::ptr::null(), 0) };
+        let s = unsafe { CStr::from_ptr(p).to_str().unwrap() }.to_string();
+        assert!(s.contains("error"), "got {s}");
+        unsafe { graft_string_free(p) };
+
+        // Non-ZIP bytes produce a structured error JSON, not a crash.
+        let junk = b"not an apk";
+        let p = unsafe { graft_apk_inspect(junk.as_ptr(), junk.len() as c_int) };
+        let s = unsafe { CStr::from_ptr(p).to_str().unwrap() }.to_string();
+        assert!(s.starts_with("{\"error\":"), "got {s}");
+        unsafe { graft_string_free(p) };
+    }
 
     #[test]
     fn graphics_ffi_is_moltenvk_only() {

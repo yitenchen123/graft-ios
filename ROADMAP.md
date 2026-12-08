@@ -1057,3 +1057,66 @@ setup），系统处于持续推进状态。
 binder/zygote 等），但已从"32M 步必崩"推进到"250M 步稳定运行"，本轮三处
 均为确定的真实缺口，非 hack。下一步：继续跟 250M 步后的推进，定位首个
 新 FATAL/阻塞点。
+
+## 第二十二节（2026-12-08 深夜）：补齐 18 个 syscall + APK 检查 FFI，定位 ppoll 活锁根因
+
+延续「先把未实现的实现了」。本轮不追单个崩溃点，而是系统性地补齐权威 syscall
+表里尚未实现、init/zygote second-stage 会调用的一整批，并把「安装 APK」链路的
+第一步（安装前检查）真正接到 iOS App 能调用的 C 边界。
+
+### 1. 补齐 18 个 syscall（ENOSYS → 语义正确的最小实现）
+
+权威号全部来自 `/usr/include/asm-generic/unistd.h`（AArch64），不用 x86 号：
+
+| syscall | 号 | 实现 |
+|---|---|---|
+| `wait4` | 260 | 返回 ECHILD（当前模型子进程被原地 promote，不留僵尸）→ 杜绝 bionic waitpid 重试空转 |
+| `kill`/`tkill`/`tgkill` | 129/130/131 | 成功空操作（无信号投递）；abort() 的 tgkill(SIGABRT) 走这里 |
+| `rt_sigreturn` | 139 | 空操作（从未压信号帧）；必须非 ENOSYS，否则 trampoline 判 fatal |
+| `sigaltstack` | 132 | 成功空操作 |
+| `nanosleep`/`clock_nanosleep` | 101/115 | 立即返回 0（不真睡，避免挂死单调度器） |
+| `getitimer`/`setitimer` | 102/103 | 填零 itimerval / 成功 |
+| `sched_yield` | 124 | 返回 0 并让出 quantum |
+| `getpriority` | 141 | 返回 0 |
+| `getrusage`/`times`/`sysinfo` | 165/153/179 | 填零结构 |
+| `umask` | 166 | 返回 0 |
+| `prlimit64` | 261 | get 形式填 `{u64::MAX, u64::MAX}`，set 形式接受 |
+| `getcwd`/`chdir`/`fchdir` | 17/49/50 | 报告 "/" / 成功（合成 VFS 单树） |
+| `statx` | 291 | 存在则填零 statx，否则 ENOENT |
+
+**踩坑**：`SYS_CLOCK_NANOSLEEP` 常量初版漏加，match 里 `SYS_CLOCK_NANOSLEEP =>`
+被 Rust 当成**绑定模式**，会吞掉其后所有分支（编译只报 snake_case 警告，极易漏）。
+补常量后消除。这是 Rust match 常量与变量歧义的经典陷阱，后续新增 syscall 必须先加常量。
+
+### 2. 安装 APK 第一步：apk 检查接入 FFI
+
+`package.rs::inspect()` 此前只有单测，没有跨过 C 边界。新增
+`graft_apk_inspect(data, len) -> *mut c_char`：把包名/版本/minSdk/DEX 数/原生库
+以 JSON 返回给 Swift，用户选 APK 时可先展示身份再决定是否安装。零 serde 依赖
+（core 需交叉编译到 iOS），手写 JSON 转义。FFI 单测覆盖 null/空/非法 ZIP 的错误路径。
+
+这是「安装 APK」链路里第一个真实可交付的能力——此前 `package.rs` 只是 host 侧
+纯数据解析器，App 根本调不到。
+
+### 3. 定位 ppoll 活锁根因（未修，属架构级协议缺口）
+
+320M 步带 syscall trace 的尾部 300 条里 **291 条是 `t1` 的
+`ppoll(0x7fffffeffb18, nfds=1, timeout=NULL, sigmask=0)`**，pc 在
+`0x26750x ↔ 0x104ec70x ↔ 0x104970xx ↔ 0x74e6x` 严格周期重复，rss 锁定 364MB。
+用 GRAFT_PEEK dump 出 pollfd：`fd=0x322(802), events=POLLIN(0x1)`。
+再用 syscall trace 回溯 fd 802 的来历：`t4` 早期 `dup(0x320)→0x321→dup3→0x322`，
+紧跟 property service socket 创建之后——这是 **SELinux subcontext socket**。
+
+结论：guest 无限期等待这个 socket 的事件，但合成镜像里**没有 handshake 对端**
+往它写数据，所以 ppoll 永远返回 0、guest 永远重试。尝试让 ppoll 在 NULL timeout
+且无就绪 fd 时 park 阻塞——**无效**：该阶段仅 1 个 runnable 线程，调度器立即
+resume 被 park 的线程，仍是空转。已回退该尝试并在 ppoll 分支留注释说明。
+
+真正的修复需要实现 SELinux subcontext handshake 对端（一个会向该 socket 写
+`SELinux: Context ...` 响应的合成服务），属架构级协议工作，非 syscall 缺口。
+按用户「不要无限定位」原则本轮定位到根因即收尾。
+
+**验证**：`cargo test --release` **180 单测 + 集成 + doc 全绿**；真实镜像 320M 步
+无 exit / reboot / FATAL。本轮 syscall 补齐 + APK FFI 为确定的真实交付；
+ppoll 活锁根因已锁定到单一明确缺口。距 launcher 仍缺：subcontext handshake 对端
++ 完整多进程地址空间 + binder/zygote。

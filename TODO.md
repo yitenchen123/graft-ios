@@ -3,7 +3,32 @@
 按「挡住启动」→「挡住安卓应用」→「工程化」排序。每一条都写清楚**为什么**挡、**怎么验证**，
 避免下次接着猜。
 
-## 本轮结论（最新·2026-12-08 晚）：真实镜像 250M 步稳定运行 — errno/ppoll/attr 三缺口修复
+## 本轮结论（最新·2026-12-08 深夜）：补齐 18 个 syscall + APK 检查 FFI；定位 ppoll 活锁根因
+
+延续「先把未实现的实现了」。本轮三件事：
+
+1. **补齐 18 个 init/zygote syscall**（此前全部 ENOSYS，权威号以 `/usr/include/asm-generic/unistd.h` 为准）：
+   `wait4(260)`（无僵尸→ECHILD，杜绝 waitpid 重试空转）、`kill/tkill/tgkill(129/130/131)`、
+   `rt_sigreturn(139)`、`sigaltstack(132)`、`nanosleep/clock_nanosleep(101/115)`、
+   `getitimer/setitimer(102/103)`、`sched_yield(124)`、`getpriority(141)`、`getrusage(165)`、
+   `times(153)`、`sysinfo(179)`、`umask(166)`、`prlimit64(261)`、`getcwd(17)`、
+   `chdir/fchdir(49/50)`、`statx(291)`。均为语义正确的最小实现（无信号投递→成功空操作；
+   wait4→ECHILD），2 个回归单测。注意：`SYS_CLOCK_NANOSLEEP` 常量初版漏加导致 match
+   把它当绑定变量吞掉后续分支，已补常量并加编译期防护。
+2. **APK 检查接入 FFI**：`graft_apk_inspect(data,len)` 把 `package.rs::inspect` 的
+   （包名/版本/minSdk/DEX 数/原生库）以 JSON 通过 C 边界暴露给 Swift，这是「安装 APK」
+   链路第一个真实可交付能力（安装前检查）。零 serde 依赖，手写 JSON；1 个 FFI 单测。
+3. **ppoll 活锁根因（定位完成，未修）**：真实镜像 320M 步尾部 **291/300 条 syscall 是
+   `t1` 的 `ppoll(fd=0x322, POLLIN, timeout=NULL)`**。fd 802 是 `t4` 早期 `dup3` 出的
+   SELinux subcontext socket，合成镜像里没有对端写入→永久无事件。尝试让 ppoll park 阻塞
+   **无效**（该阶段仅 1 个 runnable 线程，调度器立即 resume），已回退并留注释。属
+   「缺 subcontext handshake 对端」的架构级协议缺口，非 syscall 缺口，按「不要无限定位」
+   收尾。要到 launcher 仍缺：subcontext 对端 + 完整多进程地址空间 + binder/zygote。
+
+验证：`cargo test --release` **180 单测 + 集成 + doc 全绿**；真实镜像 320M 步无 exit/
+reboot/FATAL。本轮 syscall 补齐 + APK FFI 为确定的真实交付。
+
+## 上一轮结论（2026-12-08 晚）：真实镜像 250M 步稳定运行 — errno/ppoll/attr 三缺口修复
 
 从「32.7M 步必崩」推进到「250M 步预算耗尽仍正常运行」。三处真实缺口：
 

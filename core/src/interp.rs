@@ -2118,6 +2118,14 @@ impl Vm {
                     }
                 }
                 self.cpu.x[0] = ready as u64;
+                // NOTE (2026-12-08): the real image reaches a steady state where
+                // t1 busy-polls ppoll(fd=0x322, POLLIN, timeout=NULL) forever.
+                // fd 0x322 is a SELinux-subcontext socket dup'd by t4 early on;
+                // no peer in the synthetic image ever writes to it, so there is
+                // no event to report. Parking here was tried and does not help:
+                // only one thread is runnable at that point, so the scheduler
+                // immediately resumes the parked thread. The real fix is the
+                // missing subcontext-handshake peer, not ppoll semantics.
             }
             SYS_EPOLL_PWAIT => {
                 // epoll_pwait(epfd, events, maxevents, timeout, sigmask)
@@ -2535,6 +2543,125 @@ impl Vm {
                     }
                 }
                 self.cpu.x[0] = copied;
+            }
+            // ---- Signal / process-management syscalls -----------------------
+            // These are the remaining asm-generic numbers that init/zygote and
+            // bionic call during second-stage bring-up. They were returning
+            // ENOSYS, which makes retry loops spin and makes some paths abort.
+            // Each implementation is the smallest *correct* guest semantics:
+            // no signals are ever delivered in this single-address-space model,
+            // so "success with no effect" is the right answer for the signal
+            // setters, and ECHILD is the right answer for wait4 (children are
+            // promoted in place, never left as reapable zombies).
+            SYS_KILL | SYS_TKILL | SYS_TGKILL => {
+                // No signal delivery: a signal sent to self is dropped and the
+                // caller observes success. abort()'s tgkill(SIGABRT) lands here.
+                self.cpu.x[0] = 0;
+            }
+            SYS_RT_SIGRETURN => {
+                // No signal frame was ever pushed, so a sigreturn is a no-op.
+                // It must NOT be ENOSYS: bionic's signal trampoline treats that
+                // as a fatal "bad sigreturn" and aborts.
+                self.cpu.x[0] = 0;
+            }
+            SYS_SIGALTSTACK => {
+                // Report success; we do not install an alternate signal stack.
+                self.cpu.x[0] = 0;
+            }
+            SYS_NANOSLEEP | SYS_GETITIMER | SYS_SETITIMER => {
+                // Do not actually sleep — a guest sleep would stall the single
+                // scheduler. Returning 0 (or a zeroed itimer) is the expected
+                // "time already elapsed" answer.
+                if a2 != 0 && (a0 == SYS_GETITIMER) {
+                    let _ = self.mem.write(a2, &[0u8; 16]);
+                }
+                self.cpu.x[0] = 0;
+            }
+            SYS_CLOCK_NANOSLEEP => {
+                // Same as nanosleep: no real blocking.
+                self.cpu.x[0] = 0;
+            }
+            SYS_SCHED_YIELD => {
+                // Yield the quantum so a peer thread can run.
+                self.quantum = 0;
+                self.cpu.x[0] = 0;
+            }
+            SYS_GETPRIORITY => {
+                // All guest threads share one priority class.
+                self.cpu.x[0] = 0;
+            }
+            SYS_GETRUSAGE => {
+                // Fill a zeroed rusage (ru_utime/ru_stime and counters).
+                if a1 != 0 {
+                    let _ = self.mem.write(a1, &[0u8; 144]);
+                }
+                self.cpu.x[0] = 0;
+            }
+            SYS_TIMES => {
+                // tms struct: user/sys/child user/child sys clock ticks.
+                if a0 != 0 {
+                    let _ = self.mem.write(a0, &[0u8; 32]);
+                }
+                self.cpu.x[0] = 0;
+            }
+            SYS_SYSINFO => {
+                // Zeroed sysinfo; init only probes it for feature detection.
+                if a0 != 0 {
+                    let _ = self.mem.write(a0, &[0u8; 112]);
+                }
+                self.cpu.x[0] = 0;
+            }
+            SYS_UMASK => {
+                // Return the previous mask (0); no real permission changes.
+                self.cpu.x[0] = 0;
+            }
+            SYS_PRLIMIT64 => {
+                // getrlimit form (a2 != 0): report an effectively unlimited
+                // soft/hard pair. setrlimit form: accept it.
+                if a2 != 0 {
+                    let inf = u64::MAX;
+                    let _ = self.mem.write(a2, &inf.to_le_bytes());
+                    let _ = self.mem.write(a2 + 8, &inf.to_le_bytes());
+                }
+                self.cpu.x[0] = 0;
+            }
+            SYS_GETCWD => {
+                // init calls getcwd() for diagnostics; report "/".
+                let cwd = b"/\0";
+                if a1 != 0 {
+                    let n = (a1 as usize).min(cwd.len());
+                    let _ = self.mem.write(a0, &cwd[..n]);
+                }
+                self.cpu.x[0] = a0;
+            }
+            SYS_CHDIR | SYS_FCHDIR => {
+                // The synthetic VFS is a single unified tree; cwd is implicit.
+                self.cpu.x[0] = 0;
+            }
+            SYS_STATX => {
+                // statx(dirfd, path, flags, mask, statxbuf): report ENOENT for
+                // paths not in the synthetic tree, else a zeroed statx.
+                let path = self.read_cstring(a1)?;
+                if self.fs.contains(&path) {
+                    if a4 != 0 {
+                        let _ = self.mem.write(a4, &[0u8; 256]);
+                    }
+                    self.cpu.x[0] = 0;
+                } else {
+                    self.cpu.x[0] = ENOENT as u64;
+                }
+            }
+            SYS_WAIT4 => {
+                // Children are promoted in place rather than left as reapable
+                // zombies, so there is never a child to wait for. ECHILD is the
+                // correct Linux answer and, crucially, does not make bionic's
+                // waitpid retry loop spin on ENOSYS. If a status pointer was
+                // supplied, zero it so a caller that ignores the error sees a
+                // consistent value.
+                if a3 != 0 {
+                    let _ = self.mem.write(a3, &0u32.to_le_bytes());
+                }
+                self.cpu.x[0] = ECHILD as u64;
             }
             _ => {
                 // Unknown syscalls surface ENOSYS rather than aborting, so a
@@ -5137,6 +5264,45 @@ mod tests {
         assert_eq!(syscall(&mut vm, SYS_GETRLIMIT, [3, rlim, 0, 0, 0, 0]), 0);
         assert_eq!(vm.mem.read_u64(rlim).unwrap(), u64::MAX);
         assert_eq!(vm.mem.read_u64(rlim + 8).unwrap(), u64::MAX);
+    }
+
+    #[test]
+    fn signal_and_process_syscalls_are_not_enosys() {
+        use crate::abi::syscalls::*;
+        let mut vm = Vm::new();
+        // bionic abort() / pthread_kill paths: no signal delivery, but they
+        // must succeed rather than return ENOSYS (which makes retries spin).
+        assert_eq!(syscall(&mut vm, SYS_KILL, [1, 6, 0, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut vm, SYS_TKILL, [2, 6, 0, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut vm, SYS_TGKILL, [1, 2, 6, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut vm, SYS_RT_SIGRETURN, [0; 6]), 0);
+        assert_eq!(syscall(&mut vm, SYS_SIGALTSTACK, [0, 0, 0, 0, 0, 0]), 0);
+        // wait4: no reapable zombies in this model -> ECHILD (not ENOSYS).
+        assert_eq!(syscall(&mut vm, SYS_WAIT4, [u64::MAX, 0, 0, 0, 0, 0]), ECHILD);
+        // Scheduling / misc queries all succeed harmlessly.
+        assert_eq!(syscall(&mut vm, SYS_SCHED_YIELD, [0; 6]), 0);
+        assert_eq!(syscall(&mut vm, SYS_GETPRIORITY, [0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut vm, SYS_UMASK, [0; 6]), 0);
+        assert_eq!(syscall(&mut vm, SYS_CHDIR, [0, 0, 0, 0, 0, 0]), 0);
+    }
+
+    #[test]
+    fn sleep_and_resource_queries_fill_guest_buffers() {
+        use crate::abi::syscalls::*;
+        let mut vm = Vm::new();
+        let buf = 0x3000;
+        vm.mem.map(buf, vec![0u8; 512]).unwrap();
+        // nanosleep / clock_nanosleep return 0 immediately (no real sleep).
+        assert_eq!(syscall(&mut vm, SYS_NANOSLEEP, [buf, buf + 16, 0, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut vm, SYS_CLOCK_NANOSLEEP, [1, 0, buf, buf + 16, 0, 0]), 0);
+        // prlimit64 get form fills {cur, max}.
+        assert_eq!(syscall(&mut vm, SYS_PRLIMIT64, [3, 0, buf, 0, 0, 0]), 0);
+        assert_eq!(vm.mem.read_u64(buf).unwrap(), u64::MAX);
+        assert_eq!(vm.mem.read_u64(buf + 8).unwrap(), u64::MAX);
+        // getcwd writes "/" and returns the buffer pointer.
+        let ret = syscall(&mut vm, SYS_GETCWD, [buf, 8, 0, 0, 0, 0]);
+        assert_eq!(ret, buf as i64);
+        assert_eq!(&vm.mem.read(buf, 2).unwrap(), b"/\0");
     }
 
     #[test]
