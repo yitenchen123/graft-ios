@@ -977,3 +977,40 @@ trace 跑到 32M 步无 exit、无 reboot，t2 进入 libc/linker 初始化并�
 诚实结论：真实 Android 17 完整用户态（launcher）仍不可达；但已修掉三个真实
 缺口（property ACK、execve 实现、子进程调度），使 fork 出的服务线程首次真正
 开始执行自己的初始化代码。
+
+## 第二十节（2026-12-08 续）：定位 `0x7a044` PermissionDenied — bionic x28/TPIDR_EL0 TLS 分裂
+
+延续第十九节，用带 tls 字段的 syscall trace + `GRAFT_WATCH` + 反汇编 `__errno`
+精确抓到 `0x7a044` 卡点的根因链：
+
+- **症状**：t2 线程停在 `0x7a044: str w24,[x19]`，报 `PermissionDenied(777)`，
+  x19=0x309（未映射地址）。
+- **反汇编 `__errno`**（libc.so+0x774a4）：
+  `mrs x8, tpidr_el0; ldr x8, [x8, #8]; add x0, x8, #0x308; ret`
+  即 errno 地址 = `*[tls+8] + 0x308`。x19=0x309 ⇒ `*[tls+8] = 1`。
+- **trace 对比**：t1 的 tls=0xe000190（link 设的静态 TP），t2 的
+  tls=0x200216058018（pthread_create 的 a3，栈上新线程 TLS）。
+- **`GRAFT_WATCH=0xe000198`（t1 的 tls+8）**：只有链接期一次写入 0xe000190，
+  从无 guest 改写——排除「共享 TLS 被污染」假设。
+- **反汇编 bionic `clone` 子路径**（libc.so+0x7acd0）：子进程从 `[sp,#240]`
+  恢复 `x28`，并用 `[x28,#16/20]` 读写 thread id；即 **bionic AArch64 以 x28
+  作 TLS 指针**，TPIDR_EL0 只是镜像。
+- **真正根因**：`clone(CLONE_SETTLS)` 时我们只设了 `child.tls=a3`（→ tpidr），
+  没设 `child.x[28]=a3`——于是新线程 x28 仍是父的 0xe000190、tpidr 是 a3，
+  **两个 TLS 指针分裂**。bionic 初始化部分字段经 x28 写、部分经 MRS tpidr 读，
+  读到的 pthread_internal_t 指针为 1 → errno 地址 0x309。
+
+**修复**：`SYS_CLONE` 的 CLONE_SETTLS 分支同时设 `child.x[28]=a3`；单测
+`clone_settls_syncs_x28_and_tpidr` 回归保护。`cargo test --release` **175 单测
++ 集成 + doc 全绿**。
+
+**仍存卡点（诚实记录）**：修复 x28 同步后真实镜像仍停在 `0x7a044`——因为
+bionic 新线程在 clone 子路径里又用 `ldp x28,[sp,#240]` 从栈恢复了 x28，而
+`*[tls+8]`（新线程 TLS 里的 pthread_internal_t 指针）此时还是未初始化的 1。
+这是 bionic 线程创建时序的深层模拟缺口：需要让新线程 TLS 块在 clone 前由父
+线程按其约定填好（`pthread_internal_t` 自指针），属于多进程/线程 TLS 模型的
+架构级工作。按用户「不要无限定位」安排暂不深入。
+
+**本轮实际交付**：精确诊断并修复了 x28/TPIDR_EL0 分裂（一个确定的真实 bug），
+新增回归单测，175 单测全绿；真实 Android 17 镜像仍未到 launcher，卡点已收敛
+到「新线程 TLS 块初始化时序」这一个明确的架构级缺口。

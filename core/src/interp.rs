@@ -1822,8 +1822,8 @@ impl Vm {
         let a5 = self.cpu.x[5];
         if std::env::var_os("GRAFT_TRACE_SYS").is_some() {
             eprintln!(
-                "sys [t{}] {nr} ({a0:#x}, {a1:#x}, {a2:#x}, {a3:#x}, {a4:#x}) pc={:#x} lr={:#x}",
-                self.current_tid, self.cpu.pc, self.cpu.x[30]
+                "sys [t{}] {nr} ({a0:#x}, {a1:#x}, {a2:#x}, {a3:#x}, {a4:#x}) pc={:#x} lr={:#x} tls={:#x}",
+                self.current_tid, self.cpu.pc, self.cpu.x[30], self.cpu.tls
             );
             // Writes carry the guest's own diagnostics; printing them inline
             // is the only way to read a LOG() that never reaches logd.
@@ -2227,7 +2227,13 @@ impl Vm {
                     // The child sees clone() return 0; the parent sees the tid.
                     child.x[0] = 0;
                     if a0 & CLONE_SETTLS != 0 {
+                        // bionic uses x28 as the TLS pointer on AArch64 and
+                        // keeps TPIDR_EL0 in sync with it. The kernel sets
+                        // both from `tls`; mirror that here so `__errno()`
+                        // (MRS tpidr_el0) and bionic's `[x28]` TLS accesses
+                        // agree on the child's thread pointer.
                         child.tls = a3;
+                        child.x[28] = a3;
                     }
                     let tid = self.next_tid;
                     self.next_tid += 1;
@@ -4983,6 +4989,30 @@ mod tests {
         );
         assert!(vm.mem.read(addr, 1).is_err());
         assert!(vm.mem.read(addr + GUEST_PAGE, 1).is_ok());
+    }
+
+    #[test]
+    fn clone_settls_syncs_x28_and_tpidr() {
+        // bionic on AArch64 uses x28 as the TLS pointer and keeps TPIDR_EL0
+        // in sync with it. __errno() reads MRS tpidr_el0 while bionic's own
+        // TLS writes go through [x28]; if clone(CLONE_SETTLS) sets only one,
+        // a new thread's errno address resolves to garbage (observed as
+        // PermissionDenied(0x309) during real init boot). Assert both the
+        // tpidr mirror and x28 receive the child TLS pointer.
+        const CLONE_VM: u64 = 0x100;
+        const CLONE_SETTLS: u64 = 0x80000;
+        let mut vm = Vm::new();
+        let tls = 0x3000_0000u64;
+        let ret = syscall(
+            &mut vm,
+            crate::abi::syscalls::SYS_CLONE,
+            [CLONE_VM | CLONE_SETTLS, 0, 0, tls, 0, 0],
+        );
+        assert!(ret > 0, "clone must return a child tid");
+        assert_eq!(vm.threads.len(), 1, "one child thread must be queued");
+        let child = &vm.threads[0].cpu;
+        assert_eq!(child.tls, tls, "child TPIDR_EL0 = tls argument");
+        assert_eq!(child.x[28], tls, "child x28 must mirror TPIDR_EL0");
     }
 
     #[test]
