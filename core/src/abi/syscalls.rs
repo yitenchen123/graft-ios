@@ -729,6 +729,11 @@ impl GuestFs {
         Ok(out)
     }
 
+    /// Whether `fd` is a live descriptor in this table.
+    pub fn fd_exists(&self, fd: u64) -> bool {
+        self.fds.contains_key(&fd)
+    }
+
     /// Whether a descriptor currently has data / can accept writes.
     pub fn readiness(&self, fd: u64) -> (bool, bool) {
         match self.fds.get(&fd) {

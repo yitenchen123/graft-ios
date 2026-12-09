@@ -1120,3 +1120,56 @@ resume 被 park 的线程，仍是空转。已回退该尝试并在 ppoll 分支
 无 exit / reboot / FATAL。本轮 syscall 补齐 + APK FFI 为确定的真实交付；
 ppoll 活锁根因已锁定到单一明确缺口。距 launcher 仍缺：subcontext handshake 对端
 + 完整多进程地址空间 + binder/zygote。
+
+## 第二十三节（2026-12-09）：execve 首次真实触发 + 锁定 re-exec ppoll 活锁根因 + POLLNVAL 修复
+
+延续第二十二节的 ppoll 活锁。本轮不再猜 socket 类型，而是用带 tid 的 syscall
+trace 和定点 dump 把因果链走完，得到一个确定的语义修复和一个明确的架构级结论。
+
+### 1. execve 首次真实触发：init 的 SELinux re-exec
+
+带 `GRAFT_TRACE_SYS` 的 trace 第一次抓到 `t4 execve("/system/bin/init")` 成功。
+这是 Android init 的经典 two-stage 模式：first-stage 设置好 SELinux 后 re-exec
+自己进入 second-stage。此前多轮报告「execve 计数为 0」，本轮确认它在 ~175k 条
+syscall 处真实发生。execve 实现（`sys_execve` + `setup_initial_stack_with`）正确。
+
+### 2. 活锁根因：ppoll 等待的 fd 已不存在（决定性证据）
+
+在 ppoll 分支加一次性诊断（按 `GRAFT_TRACE_SYS` 打印首个 fd 的类型），抓到：
+
+```
+execve [t4] "/system/bin/init"
+execve dropped 4 socketpair fd(s)      # 实验性改动，已回退
+ppoll first fd=802 kind=none events=0x1
+```
+
+`fd_kind(802)=none` —— **guest 在 ppoll 一个已被 exec 关闭、fd 表中根本不存在的
+描述符**。这解释了为什么无论怎么改 socket 语义（CLOEXEC 关闭、park 阻塞）都无效：
+问题不是"对端不写"，而是"这个 fd 压根不存在，而 ppoll 返回 0 让 guest 以为还在等"。
+
+### 3. 修复：poll(2) 的 POLLNVAL 语义
+
+Linux `poll(2)` 规定：fd 未打开时 `revents` 必须置 `POLLNVAL(0x20)`，且该 fd 计入
+返回值。我们此前对所有 fd 一律返回"存在"，无效 fd 得到 revents=0 → bionic 的
+poll 循环把它当"超时未就绪"无限重试。
+
+修复：`GuestFs::fd_exists()` + ppoll 分支对无效 fd 置 POLLNVAL 并计入 ready，
+新增单测 `poll_reports_pollnval_for_closed_fd`。
+
+**验证**：`cargo test --release` **181 单测 + 集成 + doc 全绿**。真实镜像 80M 步
+`last_pc` 从 `0x104ec704`（ppoll 循环）前移到 `0x1049704c`——guest 确实走出了
+ppoll 调用本身，POLLNVAL 生效。
+
+### 4. 仍未解锁（诚实结论）
+
+guest 上层仍在 `0x10497xxx ↔ 0x10496fxx` 之间稳定循环（80M 步内 848952 次 ppoll）。
+POLLNVAL 让 guest 走出单次 poll，但没有让它放弃这个 fd / 继续 second-stage。
+
+根因属于**架构级缺口**：init re-exec 后，guest 仍持有一个 exec 前创建、exec 后
+失效的 fd 并反复 poll 它。正确修复需要让 execve 的状态嫁接与 fd 生命周期一致
+（ accurately model which fds survive exec and update guest fd variables），这不是
+单点 syscall 能解决的。按用户「不要无限定位」原则本轮到此收尾：交付一个确定的
+语义修复（POLLNVAL）+ 一个锁定到单点的根因结论。
+
+**距 launcher 仍缺**：execve-fd 生命周期一致性 + subcontext/服务对端 + 完整多进程
+地址空间 + binder/zygote。

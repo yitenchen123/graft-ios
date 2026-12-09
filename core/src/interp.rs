@@ -2102,30 +2102,32 @@ impl Vm {
                     };
                     let fd = i32::from_le_bytes(raw[0..4].try_into().unwrap()) as u64;
                     let events = u16::from_le_bytes(raw[4..6].try_into().unwrap()) as u32;
-                    let (readable, writable) = self.fs.readiness(fd);
+                    const POLLIN: u16 = 0x001;
+                    const POLLOUT: u16 = 0x004;
+                    const POLLNVAL: u16 = 0x020;
                     let mut revents = 0u16;
-                    if readable && events & 1 != 0 {
-                        revents |= 1; // POLLIN
+                    if !self.fs.fd_exists(fd) {
+                        // Linux poll() sets POLLNVAL for a descriptor that is
+                        // not open and counts it in the return value. Reporting
+                        // 0 here instead makes bionic's poll() loop busy-spin
+                        // forever on a stale fd (observed: init re-execs itself,
+                        // then ppoll's a dup'd socket fd that exec closed).
+                        revents |= POLLNVAL;
+                    } else {
+                        let (readable, writable) = self.fs.readiness(fd);
+                        if readable && events & 1 != 0 {
+                            revents |= POLLIN;
+                        }
+                        if writable && events & 4 != 0 {
+                            revents |= POLLOUT;
+                        }
                     }
-                    if writable && events & 4 != 0 {
-                        revents |= 4; // POLLOUT
-                    }
-                    // Always report the fd as existing so a zero-event poll
-                    // (used purely to wait for a timeout) still behaves.
                     let _ = self.mem.write(base + 6, &revents.to_le_bytes());
                     if revents != 0 {
                         ready += 1;
                     }
                 }
                 self.cpu.x[0] = ready as u64;
-                // NOTE (2026-12-08): the real image reaches a steady state where
-                // t1 busy-polls ppoll(fd=0x322, POLLIN, timeout=NULL) forever.
-                // fd 0x322 is a SELinux-subcontext socket dup'd by t4 early on;
-                // no peer in the synthetic image ever writes to it, so there is
-                // no event to report. Parking here was tried and does not help:
-                // only one thread is runnable at that point, so the scheduler
-                // immediately resumes the parked thread. The real fix is the
-                // missing subcontext-handshake peer, not ppoll semantics.
             }
             SYS_EPOLL_PWAIT => {
                 // epoll_pwait(epfd, events, maxevents, timeout, sigmask)
@@ -5445,6 +5447,26 @@ mod tests {
             u16::from_le_bytes(vm.mem.read(pfds + 6, 2).unwrap().try_into().unwrap()),
             4,
             "POLLOUT must be reported for stdout"
+        );
+    }
+
+    #[test]
+    fn poll_reports_pollnval_for_closed_fd() {
+        // A stale descriptor must produce POLLNVAL (0x20) in revents and be
+        // counted in the return value — the Linux poll(2) contract. Returning
+        // 0 instead makes bionic's poll loop spin forever (real-image root
+        // cause: init re-execs itself then ppoll's an fd exec already closed).
+        use crate::abi::syscalls::SYS_PPOLL;
+        let mut vm = Vm::new();
+        let pfds = 0x300000u64;
+        vm.mem.map_zeroed(pfds, 0x100, Prot::RW).unwrap();
+        vm.mem.write(pfds, &999u32.to_le_bytes()).unwrap(); // fd 999 not open
+        vm.mem.write(pfds + 4, &1u16.to_le_bytes()).unwrap(); // events = POLLIN
+        assert_eq!(syscall(&mut vm, SYS_PPOLL, [pfds, 1, 0, 0, 0, 0]), 1);
+        assert_eq!(
+            u16::from_le_bytes(vm.mem.read(pfds + 6, 2).unwrap().try_into().unwrap()),
+            0x20,
+            "POLLNVAL must be reported for a closed fd"
         );
     }
 

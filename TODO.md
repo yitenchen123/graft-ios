@@ -3,7 +3,28 @@
 按「挡住启动」→「挡住安卓应用」→「工程化」排序。每一条都写清楚**为什么**挡、**怎么验证**，
 避免下次接着猜。
 
-## 本轮结论（最新·2026-12-08 深夜）：补齐 18 个 syscall + APK 检查 FFI；定位 ppoll 活锁根因
+## 本轮结论（最新·2026-12-09）：ppoll 无效 fd 补 POLLNVAL；锁定 re-exec 活锁根因
+
+延续上一节的 ppoll 活锁。本轮用带 tid 的 syscall trace + GRAFT_PEEK 把根因彻底锁定：
+
+1. **execve 首次真实触发**：t4 `execve("/system/bin/init")` 成功——这是 init 的
+   SELinux re-exec（first→second stage）。此前 execve 计数一直为 0，本轮确认它真的发生了。
+2. **ppoll 的 fd 是无效描述符**（决定性证据）：`GRAFT_PEEK` dump 出 ppoll 的
+   `fd=0x322(802)`，但 `fd_kind(802)=none`——execve 后这个 fd 已不在 fd 表中，
+   guest 仍在 ppoll 它。这解释了为何永远等不到事件。
+3. **修复 POLLNVAL（正确的 Linux 语义）**：poll(2) 对未打开的 fd 必须在 revents
+   置 `POLLNVAL(0x20)` 并计入返回值；我们此前返回 0，让 bionic 的 poll 循环空转。
+   补 `fd_exists()` + POLLNVAL 分支 + 单测。验证：pc 从 `0x104ec704` 前移到
+   `0x1049704c`，guest 走出了 ppoll 调用本身。
+4. **尝试过但无效、已回退**：execve 时关闭 CLOEXEC socketpair（fd 802 本就不存在，
+   关 socket 无用）；ppoll park 阻塞（单 runnable 线程会被立即 resume）。
+
+**诚实结论**：POLLNVAL 是确定的真实语义修复（181 单测全绿，pc 前移证明生效），
+但 guest 上层仍在 `0x10497xxx ↔ 0x10496fxx` 循环（848952 次 ppoll/80M 步）——
+根因是 **re-exec 后 guest 持有一个已关闭的 fd 却仍反复 poll 它**，属于 execve
+状态嫁接与 fd 生命周期的架构级缺口，非单点 syscall。按「不要无限定位」收尾。
+
+## 上一轮结论（2026-12-08 深夜）：补齐 18 个 syscall + APK 检查 FFI；定位 ppoll 活锁根因
 
 延续「先把未实现的实现了」。本轮三件事：
 
