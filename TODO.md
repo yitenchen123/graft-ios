@@ -3,7 +3,35 @@
 按「挡住启动」→「挡住安卓应用」→「工程化」排序。每一条都写清楚**为什么**挡、**怎么验证**，
 避免下次接着猜。
 
-## 本轮结论（最新·2026-12-09）：Parcel 编解码接入 Binder，service discovery 可用
+## 本轮结论（最新·2026-12-09）：execve 补 CLOEXEC 语义；彻底解析 second-stage 活锁根因
+
+延续「先把未实现的实现了」，本轮针对 execve-fd 生命周期堵头。用带 steps 的 syscall
+trace + GRAFT_PEEK 把因果链走完，得到**一个确定的语义修复**和**一个收敛到架构级的结论**。
+
+**已实现（CLOEXEC）**：
+1. `GuestFs.cloexec: BTreeSet<u64>` 跟踪 O_CLOEXEC/SOCK_CLOEXEC/EPOLL_CLOEXEC fd。
+2. syscall 边界按 flags 标记：OPENAT(a2)、DUP3(a2)、PIPE2(a1)、SOCKETPAIR(a1 的 type)、
+   EPOLL_CREATE1(a0)；dup() 按 POSIX 清除新 fd 的 CLOEXEC；close() 清理标记。
+3. `sys_execve` 成功时调用 `close_cloexec()` —— Linux execve 标准语义，此前完全没实现
+   （fd 表整体保留）。实测 execve 关闭 8 个 CLOEXEC fd（nfds_live 18→10），guest 仍
+   正常推进到 second-stage 初始化，无回归。
+4. 单测 `execve_closes_cloexec_fds_but_keeps_duped_ones`。
+
+**活锁根因（彻底解析，架构级）**：
+- execve 在 steps=40920151，clear_threads=3（清掉 3 个 fork 出的服务线程）。
+- fd 生命周期：`socketpair(800,801) SOCK_CLOEXEC @40824231` → `dup(801)=802 @40910860`
+  （dup 清 CLOEXEC）→ execve 关掉 800/801 但 802 存活（dup 语义正确）。
+- second-stage init 反复 `read(802 counterpart=804, buf, 4096)`（指数退避 2.5M 步）→
+  `close(804)` → `ppoll(fd=802, POLLIN, NULL)` 永久等待。
+- 真相：guest 期望 socketpair 对端有服务线程写响应，但 `threads.clear()` 把所有 fork
+  服务线程清掉，合成环境里没有写者 → socket 永远不可读 → 无限重试。
+- **这不是单点 syscall 能修的**：需要完整多进程地址空间 + 服务线程模型（fork 子进程
+  应独立存活、execve 只清同进程线程）。CLOEXEC 修复本身正确但不足以解锁（反而让 802
+  的对端 801 也被关，更彻底成为孤儿）。按「不要无限定位」收敛。
+
+**验证**：`cargo test --release` **193 单测 + 集成 + doc 全绿**（从 192 增 1）。
+
+## 上一轮结论（2026-12-09）：Parcel 编解码接入 Binder，service discovery 可用
 
 延续上一节的 Binder 协议骨架。骨架里 servicemanager 只用占位名注册、GET_SERVICE
 恒返回 0——因为 `binder_transaction_data` 只有 64 字节 envelope，真正的 Parcel 在

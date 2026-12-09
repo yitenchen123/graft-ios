@@ -1289,3 +1289,68 @@ registry 内可解析。guest 仍卡在更早的 re-exec ppoll 活锁，binder �
 
 距 launcher 完整缺口：execve-fd 生命周期一致性 → subcontext 对端 → 完整多进程
 地址空间 → zygote/SurfaceFlinger → binder flat_binder_object 完整编码。
+
+## 第二十六节（2026-12-09）：execve 补 CLOEXEC 语义；second-stage 活锁根因解析到架构级
+
+延续 execve-fd 生命周期堵头。前几节把 ppoll 卡点误判为「fd 不存在 / POLLNVAL」，
+本轮用带 steps 的 syscall trace + GRAFT_PEEK 把因果链走完，纠正了诊断并得到
+一个确定的语义修复。
+
+### 1. 诊断纠正（推翻前几节的部分结论）
+
+给 syscall trace 加步数前缀、给 execve/ppoll 加受 GRAFT_TRACE_SYS 控制的定点诊断，
+拿到决定性事实：
+
+```
+EXECVE @40920151 clear_threads=3 nfds_live=18   # execve 发生在 40.9M 步
+SOCKETPAIR (780,781) CLOEXEC @28772647
+SOCKETPAIR (800,801) CLOEXEC @40824231
+DUP 801 -> 802 @40910860                         # dup 清除 CLOEXEC
+read(804, 0x20016000d030, 4096) @40995634 ...    # 指数退避 2.5M 步
+close(804) @43457312
+ppoll(fd=802, POLLIN, NULL) @43495102 ...        # 永久循环到 80M 步
+```
+
+关键纠正：
+- ppoll 的 fd 802 **存在**（kind=Socket, readiness=(false,true)），不是「fd 不存在」；
+  前几节的 PPOLL BADFD / POLLNVAL 诊断受 ONCE 静态变量影响，在 execve 前就被消费，
+  导致误判。POLLNVAL 修复本身仍正确（Linux 标准语义），保留。
+- execve 后 guest **并没有卡在 ppoll**——40.9M 到 43.5M 步是 second-stage init 的
+  正常初始化（mmap + prctl(0x53564d41 'SMAG') scudo VMA 命名 + getrandom +
+  rt_sigaction + clock_gettime），完全健康。真正的循环在 43.5M 步才出现。
+
+### 2. 语义修复：execve 关闭 CLOEXEC fd
+
+此前 execve 整体保留 fd 表，从不关闭 CLOEXEC fd——这是 Linux execve 的标准语义缺口。
+
+- `GuestFs.cloexec: BTreeSet<u64>` 跟踪 close-on-exec 描述符。
+- syscall 边界按 flags 标记：OPENAT(a2)、DUP3(a2)、PIPE2(a1)、SOCKETPAIR(a1 的 type
+  含 SOCK_CLOEXEC=0x80000)、EPOLL_CREATE1(a0)；dup() 按 POSIX 清除新 fd 的 CLOEXEC；
+  close() 清理标记。
+- `sys_execve` 成功时 `close_cloexec()`。实测关闭 8 个 fd（nfds_live 18→10），
+  guest 仍正常推进到 second-stage，无回归。
+- 单测 `execve_closes_cloexec_fds_but_keeps_duped_ones`。
+
+### 3. 活锁根因：收敛到架构级缺口
+
+完整因果：second-stage init 反复 `read(fd=804, buf, 4096)`（等数据，指数退避）→
+`close(804)` → `ppoll(fd=802, POLLIN, NULL)` 永久等待。fd 802 是 execve 前
+`socketpair(800,801) SOCK_CLOEXEC` 的一端 `dup(801)=802`（dup 清 CLOEXEC 故 execve 未关）。
+
+真相：guest 期望 socketpair 对端有服务线程写响应，但 `sys_execve` 的
+`threads.clear()` 把所有 fork 出的服务线程清掉，合成环境里没有写者 → socket 永远
+不可读 → 无限重试。CLOEXEC 修复本身正确，但**不足以解锁**——它反而把对端 801 也
+关掉，让 802 成为更彻底的孤儿。
+
+这是**架构级缺口**：当前模型把 fork-style clone 当成共享地址空间的线程，execve 时
+全部清掉。真正修复需要完整的多进程地址空间 + 服务线程模型——fork 出的子进程独立
+存活、execve 只清同进程线程。这不是单点 syscall/标志位能解决的。按用户
+「不要无限定位」原则收敛，不再盲试喂数据（会走错协议分支）。
+
+### 4. 验证
+
+`cargo test --release` **193 单测 + 集成 + doc 全绿**（从 192 增 1）。真实镜像 80M 步
+无 exit/FATAL/reboot，rss 365MB 稳定，`last_pc=0x1049704c` 不变——无回归。
+
+距 launcher 完整缺口：完整多进程地址空间 + 服务线程模型（当前堵头）→ zygote /
+SurfaceFlinger → binder flat_binder_object 完整 Parcel。

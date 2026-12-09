@@ -1844,8 +1844,8 @@ impl Vm {
         let a5 = self.cpu.x[5];
         if std::env::var_os("GRAFT_TRACE_SYS").is_some() {
             eprintln!(
-                "sys [t{}] {nr} ({a0:#x}, {a1:#x}, {a2:#x}, {a3:#x}, {a4:#x}) pc={:#x} lr={:#x} tls={:#x}",
-                self.current_tid, self.cpu.pc, self.cpu.x[30], self.cpu.tls
+                "sys [t{}] @{} {nr} ({a0:#x}, {a1:#x}, {a2:#x}, {a3:#x}, {a4:#x}) pc={:#x} lr={:#x} tls={:#x}",
+                self.current_tid, self.steps, self.cpu.pc, self.cpu.x[30], self.cpu.tls
             );
             // Writes carry the guest's own diagnostics; printing them inline
             // is the only way to read a LOG() that never reaches logd.
@@ -1951,14 +1951,27 @@ impl Vm {
             }
             SYS_OPENAT => {
                 // openat(dirfd, pathname, flags, mode) — decode NUL-terminated path.
+                const O_CLOEXEC: u64 = 0x8_0000;
                 let path = self.read_cstring(a1)?;
-                self.cpu.x[0] = self.fs.open_at(a0 as i64, &path, a2) as u64;
+                let fd = self.fs.open_at(a0 as i64, &path, a2) as i64;
+                if a2 & O_CLOEXEC != 0 {
+                    self.fs.mark_cloexec(fd);
+                }
+                self.cpu.x[0] = fd as u64;
             }
             SYS_CLOSE => {
                 self.cpu.x[0] = self.fs.close(a0) as u64;
             }
             SYS_DUP | SYS_DUP3 => {
-                self.cpu.x[0] = self.fs.dup(a0) as u64;
+                // dup() clears CLOEXEC on the new fd; dup3(old,new,flags) sets
+                // it when O_CLOEXEC is in flags.
+                const O_CLOEXEC: u64 = 0x8_0000;
+                let fd = self.fs.dup(a0) as i64;
+                self.fs.clear_cloexec(fd);
+                if nr == SYS_DUP3 && a2 & O_CLOEXEC != 0 {
+                    self.fs.mark_cloexec(fd);
+                }
+                self.cpu.x[0] = fd as u64;
             }
             SYS_FCNTL => {
                 // F_GETFL/F_SETFL are accepted as no-ops; descriptors are always
@@ -1966,10 +1979,16 @@ impl Vm {
                 self.cpu.x[0] = 0;
             }
             SYS_PIPE2 => {
+                // pipe2(pipefd, flags): flags in a1, O_CLOEXEC = 0x80000.
+                const O_CLOEXEC: u64 = 0x8_0000;
                 let (r, w) = self.fs.pipe2();
                 if r < 0 {
                     self.cpu.x[0] = r as u64;
                 } else {
+                    if a1 & O_CLOEXEC != 0 {
+                        self.fs.mark_cloexec(r);
+                        self.fs.mark_cloexec(w);
+                    }
                     // The kernel ABI is `int pipefd[2]`: two 32-bit descriptors.
                     self.mem.write(a0, &(r as i32).to_le_bytes())?;
                     self.mem.write(a0 + 4, &(w as i32).to_le_bytes())?;
@@ -2053,11 +2072,18 @@ impl Vm {
                 self.cpu.x[0] = self.fs.connect(a0, &path) as u64;
             }
             SYS_SOCKETPAIR => {
-                // socketpair(domain, type, protocol, sv[2])
+                // socketpair(domain, type, protocol, sv[2]); type (a1) carries
+                // SOCK_CLOEXEC = 0x80000. init's SELinux/property socketpairs
+                // use type 0x80005 (SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC).
+                const SOCK_CLOEXEC: u64 = 0x8_0000;
                 let (x, y) = self.fs.socketpair();
                 if x < 0 {
                     self.cpu.x[0] = x as u64;
                 } else {
+                    if a1 & SOCK_CLOEXEC != 0 {
+                        self.fs.mark_cloexec(x);
+                        self.fs.mark_cloexec(y);
+                    }
                     self.mem.write(a3, &(x as i32).to_le_bytes())?;
                     self.mem.write(a3 + 4, &(y as i32).to_le_bytes())?;
                     self.cpu.x[0] = 0;
@@ -2070,7 +2096,13 @@ impl Vm {
                 self.cpu.x[0] = self.fs.signalfd4() as u64;
             }
             SYS_EPOLL_CREATE1 => {
-                self.cpu.x[0] = self.fs.epoll_create1() as u64;
+                // epoll_create1(flags); EPOLL_CLOEXEC = 0x80000.
+                const EPOLL_CLOEXEC: u64 = 0x8_0000;
+                let fd = self.fs.epoll_create1() as i64;
+                if a0 & EPOLL_CLOEXEC != 0 {
+                    self.fs.mark_cloexec(fd);
+                }
+                self.cpu.x[0] = fd as u64;
             }
             SYS_EPOLL_CTL => {
                 // epoll_ctl(epfd, op, fd, event) — event is a packed 12-byte
@@ -2341,6 +2373,12 @@ impl Vm {
                 // below is harmless because the guest's _start does not read
                 // execve's return value.
                 let ret = self.sys_execve(a0, a1, a2);
+                if std::env::var_os("GRAFT_TRACE_SYS").is_some() {
+                    eprintln!(
+                        "EXECVE [t{}] ret={} path={:?} nfds_live={} steps={}",
+                        self.current_tid, ret, self.exe_path, self.fs.live_count(), self.steps
+                    );
+                }
                 self.cpu.x[0] = ret as u64;
             }
             SYS_EXIT => {
@@ -2933,6 +2971,13 @@ impl Vm {
         if crate::loader::setup_initial_stack_with(&mut fresh, new_entry, &args).is_err() {
             return ENOMEM;
         }
+
+        // A successful execve closes every CLOEXEC descriptor. Without this,
+        // second-stage init inherits first-stage socketpairs (SOCK_CLOEXEC)
+        // whose peer threads were killed by threads.clear() below, then
+        // busy-polls the stale fd forever. close the CLOEXEC fds in the OLD
+        // fd table now; the rest of self.fs survives the exec.
+        let _closed = self.fs.close_cloexec();
 
         // Swap in the new image. Keep the fd table / filesystem (`self.fs`)
         // and the step counter; everything else is process image state.
@@ -5779,6 +5824,48 @@ mod tests {
         assert_eq!(ret, crate::abi::syscalls::ENOENT);
         // A failed execve must not touch the running image.
         assert_eq!(vm.cpu.pc, 0);
+    }
+
+    #[test]
+    fn execve_closes_cloexec_fds_but_keeps_duped_ones() {
+        // Linux execve() closes O_CLOEXEC/SOCK_CLOEXEC descriptors. Android
+        // init re-execs itself after SELinux setup; leaving a CLOEXEC
+        // socketpair open leaves second-stage holding an orphan fd whose peer
+        // was killed with the old thread set (observed: ppoll(fd=802) loop).
+        use crate::abi::syscalls::{SYS_DUP, SYS_EXECVE, SYS_SOCKETPAIR};
+        const SOCK_CLOEXEC: u64 = 0x8_0000;
+        let elf = include_bytes!("../tests/fixtures/hello.elf").to_vec();
+
+        let mut vm = Vm::new();
+        vm.fs.add_file("/program", elf);
+
+        // socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, sv) -> sv at 0x3000.
+        let sv = 0x3000u64;
+        vm.mem.map(sv, vec![0u8; 0x100]).unwrap();
+        let ret = syscall(&mut vm, SYS_SOCKETPAIR, [1, 1 | SOCK_CLOEXEC, 0, sv, 0, 0]);
+        assert_eq!(ret, 0);
+        let fd_a = vm.mem.read_u32(sv).unwrap() as u64;
+        let fd_b = vm.mem.read_u32(sv + 4).unwrap() as u64;
+        assert!(vm.fs.fd_exists(fd_a) && vm.fs.fd_exists(fd_b));
+
+        // dup(fd_a) clears CLOEXEC on the new fd.
+        let fd_dup = syscall(&mut vm, SYS_DUP, [fd_a, 0, 0, 0, 0, 0]) as u64;
+        assert!(vm.fs.fd_exists(fd_dup));
+
+        // execve the test program.
+        let path_addr = 0x1000u64;
+        vm.mem.map(path_addr, vec![0u8; 0x1000]).unwrap();
+        vm.mem.write(path_addr, b"/program\0").unwrap();
+        let argv_addr = 0x2000u64;
+        vm.mem.map(argv_addr, vec![0u8; 0x100]).unwrap();
+        vm.mem.write(argv_addr, &path_addr.to_le_bytes()).unwrap();
+        vm.mem.write(argv_addr + 8, &0u64.to_le_bytes()).unwrap();
+        assert_eq!(syscall(&mut vm, SYS_EXECVE, [path_addr, argv_addr, 0, 0, 0, 0]), 0);
+
+        // The two CLOEXEC socketpair ends are gone; the dup'd fd survives.
+        assert!(!vm.fs.fd_exists(fd_a), "CLOEXEC fd_a must close on exec");
+        assert!(!vm.fs.fd_exists(fd_b), "CLOEXEC fd_b must close on exec");
+        assert!(vm.fs.fd_exists(fd_dup), "dup'd (non-CLOEXEC) fd must survive exec");
     }
 
     #[test]

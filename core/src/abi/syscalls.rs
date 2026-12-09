@@ -7,7 +7,7 @@
 //! the layer that lets a static toybox `sh` run `echo` without a real kernel,
 //! and that later lets `init` read `/init.rc` from a real Android image.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use crate::vfs::{self, FileSource, MountTable, NodeKind};
@@ -327,6 +327,11 @@ pub struct Epoll {
 pub struct GuestFs {
     fds: BTreeMap<u64, Fd>,
     next_fd: u64,
+    /// Descriptors opened with O_CLOEXEC / SOCK_CLOEXEC / EPOLL_CLOEXEC.
+    /// A successful execve() must close these; keeping them alive makes a
+    /// re-exec'd init poll stale sockets whose peers were killed with the old
+    /// address space (observed: second-stage init busy-polls fd 802 forever).
+    cloexec: BTreeSet<u64>,
     files: BTreeMap<String, Vec<u8>>,
     /// Synthetic directories (e.g. /proc/self/task) with a fixed child list.
     dirs: BTreeMap<String, Vec<(String, u8)>>,
@@ -339,6 +344,7 @@ impl Default for GuestFs {
         let mut fs = Self {
             fds: BTreeMap::new(),
             next_fd: 3,
+            cloexec: BTreeSet::new(),
             files: BTreeMap::new(),
             dirs: BTreeMap::new(),
             mounts: MountTable::new(),
@@ -568,7 +574,35 @@ impl GuestFs {
     }
 
     pub fn close(&mut self, fd: u64) -> i64 {
-        if self.fds.remove(&fd).is_some() { 0 } else { EBADF }
+        let existed = self.fds.remove(&fd).is_some();
+        self.cloexec.remove(&fd);
+        if existed { 0 } else { EBADF }
+    }
+
+    /// Mark a descriptor close-on-exec (O_CLOEXEC / SOCK_CLOEXEC).
+    pub fn mark_cloexec(&mut self, fd: i64) {
+        if fd >= 0 {
+            self.cloexec.insert(fd as u64);
+        }
+    }
+
+    /// dup() clears the close-on-exec flag on the new descriptor (POSIX).
+    pub fn clear_cloexec(&mut self, fd: i64) {
+        if fd >= 0 {
+            self.cloexec.remove(&(fd as u64));
+        }
+    }
+
+    /// Close every close-on-exec descriptor, as a successful execve() must.
+    /// Returns the number closed (for diagnostics).
+    pub fn close_cloexec(&mut self) -> usize {
+        let doomed: Vec<u64> = self.cloexec.iter().copied().collect();
+        let count = doomed.len();
+        for fd in doomed {
+            self.fds.remove(&fd);
+        }
+        self.cloexec.clear();
+        count
     }
 
     /// `dup(fd)` — share the underlying descriptor state.
@@ -739,6 +773,11 @@ impl GuestFs {
             }
         }
         Ok(out)
+    }
+
+    /// Number of live descriptors (diagnostics only).
+    pub fn live_count(&self) -> usize {
+        self.fds.len()
     }
 
     /// Whether `fd` is a live descriptor in this table.
