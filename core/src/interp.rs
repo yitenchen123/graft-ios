@@ -216,6 +216,10 @@ pub struct Vm {
     /// mis-paired LL/SC sequences write through and corrupt lock-free
     /// structures such as scudo's freelist.
     pub exclusive: Option<u64>,
+    /// Android Binder IPC: service registry + transaction bus. Kept across
+    /// execve just like the fd table (a re-exec'd process inherits /dev/binder
+    /// state in our model).
+    pub binder: crate::abi::binder::BinderBus,
 }
 
 impl Default for Vm {
@@ -251,6 +255,7 @@ impl Vm {
             pending_wait_addr: 0,
             pending_wait_fd: false,
             exclusive: None,
+            binder: crate::abi::binder::BinderBus::new(),
         }
     }
 
@@ -2419,9 +2424,14 @@ impl Vm {
                     self.cpu.x[0] = 0;
                 }
             }
-            SYS_MADVISE | SYS_SET_ROBUST_LIST | SYS_IOCTL => {
-                // Advice, robust-list registration and stdio ioctls are no-ops.
+            SYS_MADVISE | SYS_SET_ROBUST_LIST => {
+                // Advice and robust-list registration are no-ops.
                 self.cpu.x[0] = 0;
+            }
+            SYS_IOCTL => {
+                // a0=fd, a1=request, a2=argp. /dev/binder drives the real
+                // BINDER_* protocol; every other ioctl stays a no-op.
+                self.cpu.x[0] = self.sys_ioctl(a0, a1, a2) as u64;
             }
             SYS_SCHED_GETAFFINITY => {
                 // Report a single CPU; the guest is single-threaded today.
@@ -2801,6 +2811,75 @@ impl Vm {
     /// is deliberately kept — property areas and sockets live there and a
     /// freshly exec'd service re-opens its own files. On success `execve` never
     /// returns, so the returned value is only meaningful on failure (errno).
+    /// ioctl(fd, request, argp). Only `/dev/binder` has real semantics; all
+    /// other descriptors return 0 (stdio/tty advice ioctls are no-ops) and
+    /// unknown requests on binder return ENOTTY.
+    fn sys_ioctl(&mut self, fd: u64, request: u64, argp: u64) -> i64 {
+        use crate::abi::binder::proto;
+        const ENOTTY: i64 = -25;
+        const EFAULT: i64 = -14;
+
+        if !self.fs.is_binder(fd) {
+            return 0;
+        }
+        // ioctl request numbers are encoded with size/direction bits; the low
+        // 16 bits are the stable (type, nr) identifier.
+        let nr = request & 0xffff;
+
+        match nr {
+            proto::IOCTL_VERSION => {
+                // struct binder_version { int protocol_version; }
+                if self.mem.write(argp, &(proto::PROTOCOL_VERSION as u32).to_le_bytes()).is_err() {
+                    return EFAULT;
+                }
+                0
+            }
+            proto::IOCTL_SET_MAX_THREADS | proto::IOCTL_SET_CONTEXT_MGR
+            | proto::IOCTL_THREAD_EXIT => {
+                // Accepted; we run a single synchronous looper, so thread
+                // limits and exit are acknowledged without state changes.
+                0
+            }
+            proto::IOCTL_WRITE_READ => {
+                // struct binder_write_read: six 64-bit fields:
+                //   write_size, write_consumed, write_buffer,
+                //   read_size,  read_consumed,  read_buffer.
+                let raw = match self.mem.read(argp, proto::BINDER_WRITE_READ_SIZE) {
+                    Ok(b) => b,
+                    Err(_) => return EFAULT,
+                };
+                let u = |off: usize| -> u64 {
+                    u64::from_le_bytes(raw[off..off + 8].try_into().unwrap())
+                };
+                let write_size = u(0) as usize;
+                let write_buf = u(16);
+                let read_size = u(24) as usize;
+                let read_buf = u(40);
+
+                // Guard against absurd sizes from a malformed guest.
+                let write_size = write_size.min(1 << 20);
+                let read_size = read_size.min(1 << 20);
+                let write_bytes = if write_size > 0 {
+                    self.mem.read(write_buf, write_size).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+
+                let result = self.binder.write_read(&write_bytes, read_size);
+                if !result.read.is_empty() && read_buf != 0 {
+                    if self.mem.write(read_buf, &result.read).is_err() {
+                        return EFAULT;
+                    }
+                }
+                // Write back consumed counts (offsets 8 and 32).
+                let _ = self.mem.write(argp + 8, &(result.write_consumed as u64).to_le_bytes());
+                let _ = self.mem.write(argp + 32, &(result.read.len() as u64).to_le_bytes());
+                0
+            }
+            _ => ENOTTY,
+        }
+    }
+
     fn sys_execve(&mut self, path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i64 {
         use crate::abi::syscalls::{ENOENT, ENOMEM};
         const ENOEXEC: i64 = -8;
@@ -5706,5 +5785,131 @@ mod tests {
         for nr in [SYS_PRCTL, SYS_MADVISE, SYS_SET_ROBUST_LIST, SYS_IOCTL] {
             assert_eq!(syscall(&mut vm, nr, [0; 6]), 0);
         }
+    }
+
+    // --- Binder IPC --------------------------------------------------------
+
+    /// Open `/dev/binder` through openat and return the fd (asserting success).
+    fn open_binder(vm: &mut Vm) -> u64 {
+        use crate::abi::syscalls::{AT_FDCWD, SYS_OPENAT};
+        let path = 0x10_0000u64;
+        vm.mem.map(path, vec![0u8; 0x1000]).unwrap();
+        vm.mem.write(path, b"/dev/binder\0").unwrap();
+        let fd = syscall(vm, SYS_OPENAT, [(AT_FDCWD as u64), path, 0, 0, 0, 0]);
+        assert!(fd >= 0, "openat(/dev/binder) must succeed");
+        fd as u64
+    }
+
+    #[test]
+    fn binder_open_and_version() {
+        use crate::abi::binder::proto;
+        use crate::abi::syscalls::SYS_IOCTL;
+        let mut vm = Vm::new();
+        let fd = open_binder(&mut vm);
+        assert!(vm.fs.is_binder(fd));
+
+        // BINDER_VERSION writes struct binder_version { int protocol_version }.
+        let arg = 0x20_0000u64;
+        vm.mem.map(arg, vec![0u8; 0x1000]).unwrap();
+        assert_eq!(
+            syscall(&mut vm, SYS_IOCTL, [fd, proto::IOCTL_VERSION, arg, 0, 0, 0]),
+            0
+        );
+        assert_eq!(u32::from_le_bytes(vm.mem.read(arg, 4).unwrap().try_into().unwrap()), 7);
+    }
+
+    #[test]
+    fn binder_write_read_enter_looper_emits_noop() {
+        use crate::abi::binder::proto;
+        use crate::abi::syscalls::SYS_IOCTL;
+        let mut vm = Vm::new();
+        let fd = open_binder(&mut vm);
+
+        // struct binder_write_read with one BC_ENTER_LOOPER command.
+        let bwr = 0x20_0000u64;
+        let write_buf = 0x21_0000u64;
+        let read_buf = 0x22_0000u64;
+        vm.mem.map(bwr, vec![0u8; 0x1000]).unwrap();
+        vm.mem.map(write_buf, vec![0u8; 0x1000]).unwrap();
+        vm.mem.map(read_buf, vec![0u8; 0x1000]).unwrap();
+        vm.mem.write(write_buf, &proto::BC_ENTER_LOOPER.to_le_bytes()).unwrap();
+
+        let mut fields = [0u64; 6];
+        fields[0] = 4;              // write_size
+        fields[2] = write_buf;      // write_buffer
+        fields[3] = 64;             // read_size
+        fields[5] = read_buf;       // read_buffer
+        let mut raw = Vec::new();
+        for f in fields { raw.extend_from_slice(&f.to_le_bytes()); }
+        vm.mem.write(bwr, &raw).unwrap();
+
+        assert_eq!(
+            syscall(&mut vm, SYS_IOCTL, [fd, proto::IOCTL_WRITE_READ, bwr, 0, 0, 0]),
+            0
+        );
+        // read_consumed (field 4, offset 32) must be a BR_NOOP (4 bytes).
+        let consumed = vm.mem.read_u64(bwr + 32).unwrap();
+        assert_eq!(consumed, 4);
+        let br = vm.mem.read_u64(read_buf).unwrap();
+        assert_eq!(br as u32, proto::BR_NOOP);
+    }
+
+    #[test]
+    fn binder_transaction_to_service_manager_replies() {
+        use crate::abi::binder::proto;
+        use crate::abi::syscalls::SYS_IOCTL;
+        let mut vm = Vm::new();
+        let fd = open_binder(&mut vm);
+
+        let bwr = 0x20_0000u64;
+        let write_buf = 0x21_0000u64;
+        let read_buf = 0x22_0000u64;
+        vm.mem.map(bwr, vec![0u8; 0x1000]).unwrap();
+        vm.mem.map(write_buf, vec![0u8; 0x1000]).unwrap();
+        vm.mem.map(read_buf, vec![0u8; 0x1000]).unwrap();
+
+        // BC_TRANSACTION + 64-byte binder_transaction_data, target = handle 0
+        // (context manager), code = ADD_SERVICE (3).
+        let mut write = Vec::new();
+        write.extend_from_slice(&proto::BC_TRANSACTION.to_le_bytes());
+        let mut td = [0u8; 64];
+        td[0..8].copy_from_slice(&0u64.to_le_bytes());   // target.handle = 0
+        td[16..20].copy_from_slice(&3u32.to_le_bytes()); // code = ADD_SERVICE
+        write.extend_from_slice(&td);
+        vm.mem.write(write_buf, &write).unwrap();
+
+        let mut fields = [0u64; 6];
+        fields[0] = write.len() as u64; // write_size
+        fields[2] = write_buf;
+        fields[3] = 256;                // read_size
+        fields[5] = read_buf;
+        let mut raw = Vec::new();
+        for f in fields { raw.extend_from_slice(&f.to_le_bytes()); }
+        vm.mem.write(bwr, &raw).unwrap();
+
+        assert_eq!(
+            syscall(&mut vm, SYS_IOCTL, [fd, proto::IOCTL_WRITE_READ, bwr, 0, 0, 0]),
+            0
+        );
+        // Expect BR_TRANSACTION_COMPLETE then BR_REPLY.
+        let consumed = vm.mem.read_u64(bwr + 32).unwrap() as usize;
+        assert!(consumed > 4, "must contain COMPLETE + REPLY");
+        let br = vm.mem.read(read_buf, consumed).unwrap();
+        let first = u32::from_le_bytes(br[0..4].try_into().unwrap());
+        assert_eq!(first, proto::BR_TRANSACTION_COMPLETE);
+        let second_off = 4; // COMPLETE has no payload
+        let second = u32::from_le_bytes(br[second_off..second_off + 4].try_into().unwrap());
+        assert_eq!(second, proto::BR_REPLY, "add_service must produce a BR_REPLY");
+        assert_eq!(vm.binder.services.len(), 1, "service registry must gain an entry");
+    }
+
+    #[test]
+    fn binder_status_ok() {
+        use crate::abi::binder::{BinderBus, Transaction};
+        let mut bus = BinderBus::new();
+        let h = bus.services.add_service("surfaceflinger");
+        assert_eq!(bus.services.get("surfaceflinger"), Some(h));
+        bus.transact(Transaction { target: h, code: 1, data: vec![] }).unwrap();
+        assert_eq!(bus.delivered().len(), 1);
     }
 }

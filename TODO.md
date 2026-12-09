@@ -3,7 +3,39 @@
 按「挡住启动」→「挡住安卓应用」→「工程化」排序。每一条都写清楚**为什么**挡、**怎么验证**，
 避免下次接着猜。
 
-## 本轮结论（最新·2026-12-09）：ppoll 无效 fd 补 POLLNVAL；锁定 re-exec 活锁根因
+## 本轮结论（最新·2026-12-09 深夜）：Binder IPC 协议层落地（/dev/binder + ioctl）
+
+延续「先把未实现的实现了」。本轮不再碰 ppoll 活锁（架构级根因，已记录），
+转而补上通往 launcher 的下一块明确缺口：Android Binder IPC。此前 `binder.rs`
+只是孤立的数据结构骨架，`/dev/binder` 不存在，ioctl 是纯 no-op——zygote /
+system_server / servicemanager 的通信底座完全缺失。
+
+**已实现**：
+1. `Fd::Binder`：openat("/dev/binder") 返回该 fd，补齐所有 Fd match 点
+   （dup/read/write/pread/lseek/fstat/ftruncate/readiness）。
+2. `Vm::binder: BinderBus` 字段，跨 execve 保留（和 fd 表一致）。
+3. BINDER ioctl 协议层（`sys_ioctl`）：BINDER_VERSION 返回 7、
+   BINDER_WRITE_READ 解析 BC 命令流并回填 BR 响应、SET_CONTEXT_MGR /
+   SET_MAX_THREADS / THREAD_EXIT 接受。ioctl 用低 16 位匹配 ioctl number，
+   避开 size/direction 编码差异。
+4. servicemanager 语义骨架：BC_TRANSACTION → BR_TRANSACTION_COMPLETE +
+   BR_REPLY；BC_ENTER_LOOPER/REGISTER_LOOPER → BR_NOOP。
+
+**4 个新单测**：binder_open_and_version / binder_write_read_enter_looper_emits_noop /
+binder_transaction_to_service_manager_replies / binder_status_ok。
+验证：`cargo test --release` **185 单测 + 集成 + doc 全绿**。
+
+**明确的局限（不夸大）**：
+- GET_SERVICE 目前返回 0（未解析 parcel 里的服务名）；ADD_SERVICE 用占位名注册，
+  没从 parcel 读真实 name。要做真正的 service discovery，需补 Parcel 的
+  String16 解码 + flat_binder_object 编组。
+- 无跨进程地址空间：BC_TRANSACTION 到非 mgr handle 只记录、不真正唤醒目标进程。
+- 这是「协议骨架 + 最小语义」，不是完整的 functional servicemanager。
+
+距 launcher 完整缺口：Parcel 编解码（打开真实 service discovery）→ execve-fd
+生命周期一致性 → subcontext 对端 → 完整多进程地址空间 → zygote/SurfaceFlinger。
+
+## 上一轮结论（2026-12-09）：ppoll 无效 fd 补 POLLNVAL；锁定 re-exec 活锁根因
 
 延续上一节的 ppoll 活锁。本轮用带 tid 的 syscall trace + GRAFT_PEEK 把根因彻底锁定：
 

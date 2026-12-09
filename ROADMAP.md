@@ -1173,3 +1173,59 @@ POLLNVAL 让 guest 走出单次 poll，但没有让它放弃这个 fd / 继续 s
 
 **距 launcher 仍缺**：execve-fd 生命周期一致性 + subcontext/服务对端 + 完整多进程
 地址空间 + binder/zygote。
+
+## 第二十四节（2026-12-09 深夜）：Binder IPC 协议层落地
+
+延续「先把未实现的实现了」，本轮不再追 ppoll 活锁（架构级根因已在第 23 节收敛），
+补上通往 launcher 的下一块明确缺口——Android Binder IPC。
+
+### 1. 起点：完整的空白
+
+- `core/src/abi/binder.rs` 只有 108 行纯数据结构（ServiceManager/BinderBus），
+  与 guest 完全隔离，没有任何 syscall 引用它。
+- `/dev/binder` 节点不存在，openat 返回 ENOENT。
+- `SYS_IOCTL` 是纯 no-op（和 MADVISE/SET_ROBUST_LIST 一起直接返回 0）。
+
+也就是说 servicemanager / zygote / system_server 的 IPC 底座完全缺失。
+这与用户拒绝的 UML/容器/iSH 路线无关——是解释器内的原生 Binder 驱动语义。
+
+### 2. ioctl 常量：用低 16 位匹配
+
+AArch64 LP64 下（用 Python 的 `_IOC(dir,type,nr,size)` 核算）：
+```
+BINDER_WRITE_READ       _IOWR('b',1,48) = 0xc0306201  low16=0x6201
+BINDER_SET_CONTEXT_MGR  _IOW('b',7,4)   = 0x40046207  low16=0x6207
+BINDER_VERSION          _IOWR('b',9,4)  = 0xc0046209  low16=0x6209
+BC_TRANSACTION=0x6300  BC_REPLY=0x6301  BC_ENTER_LOOPER=0x630c
+BR_NOOP=0x720c  BR_TRANSACTION_COMPLETE=0x7206  BR_REPLY=0x7203
+```
+高 16 位编码方向 + payload size（随 struct 布局变化），低 16 位 (type,nr)
+才是稳定标识。ioctl 分发统一用 `request & 0xffff` 匹配。
+
+### 3. 实现
+
+1. **`Fd::Binder`**：openat("/dev/binder") 返回标记 fd；编译器穷尽检查驱动我
+   补齐了 dup/read/write/pread/lseek/fstat/ftruncate/readiness 全部 match 点。
+   readiness 设为 (true,true)——BR 由 ioctl 同步产出，looper 轮询立即拿到响应。
+2. **`Vm::binder: BinderBus`**：跨 execve 保留（与 fd 表一致）。
+3. **`sys_ioctl`**：
+   - BINDER_VERSION → 写回协议版本 7。
+   - BINDER_WRITE_READ → 读 struct binder_write_read（6×u64=48B），
+     喂给 `BinderBus::write_read`（纯字节流，可独立单测），把 BR 流写回
+     read_buffer，更新 read_consumed/write_consumed。大小做了 1MB 上限保护。
+   - SET_CONTEXT_MGR / SET_MAX_THREADS / THREAD_EXIT → 接受。
+4. **servicemanager 骨架**：BC_TRANSACTION → BR_TRANSACTION_COMPLETE + BR_REPLY；
+   BC_ENTER_LOOPER/REGISTER_LOOPER → BR_NOOP；ADD_SERVICE 注册占位服务。
+
+### 4. 验证与诚实的边界
+
+`cargo test --release` **185 单测 + 集成 + doc 全绿**（新增 4 个 binder 测试：
+open/version、looper、transaction→reply、registry）。
+
+**明确局限**：这是「协议骨架 + 最小语义」，不是完整 functional servicemanager：
+- GET_SERVICE 返回 0（未解析 Parcel 的 String16 服务名）；ADD_SERVICE 用占位名。
+  真正 service discovery 需要补 Parcel 编解码 + flat_binder_object。
+- 无跨进程地址空间：到非 mgr handle 的 transaction 只记录、不唤醒目标进程。
+
+距 launcher 完整缺口：Parcel 编解码 → execve-fd 生命周期一致性 → subcontext 对端
+→ 完整多进程地址空间 → zygote/SurfaceFlinger。

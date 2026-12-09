@@ -92,6 +92,194 @@ impl BinderBus {
     }
 }
 
+/// Kernel Binder ioctl / command protocol numbers (AArch64, LP64).
+///
+/// We match on the low 16 bits (`_IOC_NR` + type byte) rather than the full
+/// encoded word: the high bits encode direction and payload size, which vary
+/// with struct layout, while `0x6201` (binder WRITE_READ) is stable.
+pub mod proto {
+    /// `BINDER_WRITE_READ` — `_IOWR('b', 1, binder_write_read)`.
+    pub const IOCTL_WRITE_READ: u64 = 0x6201;
+    /// `BINDER_SET_MAX_THREADS` — `_IOW('b', 5, size_t)`.
+    pub const IOCTL_SET_MAX_THREADS: u64 = 0x6205;
+    /// `BINDER_SET_CONTEXT_MGR` — servicemanager registers as handle 0.
+    pub const IOCTL_SET_CONTEXT_MGR: u64 = 0x6207;
+    /// `BINDER_THREAD_EXIT`.
+    pub const IOCTL_THREAD_EXIT: u64 = 0x6208;
+    /// `BINDER_VERSION` — returns the binder protocol version (7).
+    pub const IOCTL_VERSION: u64 = 0x6209;
+
+    // BC_* commands: guest writes these into `write_buffer`.
+    pub const BC_TRANSACTION: u32 = 0x6300;
+    pub const BC_REPLY: u32 = 0x6301;
+    pub const BC_FREE_BUFFER: u32 = 0x6303;
+    pub const BC_INCREFS: u32 = 0x6304;
+    pub const BC_ACQUIRE: u32 = 0x6305;
+    pub const BC_RELEASE: u32 = 0x6306;
+    pub const BC_DECREFS: u32 = 0x6307;
+    pub const BC_REGISTER_LOOPER: u32 = 0x630b;
+    pub const BC_ENTER_LOOPER: u32 = 0x630c;
+    pub const BC_EXIT_LOOPER: u32 = 0x630d;
+    pub const BC_REQUEST_DEATH_NOTIFICATION: u32 = 0x630e;
+
+    // BR_* commands: driver writes these into `read_buffer`.
+    pub const BR_ERROR: u32 = 0x7200;
+    pub const BR_OK: u32 = 0x7201;
+    pub const BR_TRANSACTION: u32 = 0x7202;
+    pub const BR_REPLY: u32 = 0x7203;
+    pub const BR_TRANSACTION_COMPLETE: u32 = 0x7206;
+    pub const BR_NOOP: u32 = 0x720c;
+    pub const BR_SPAWN_LOOPER: u32 = 0x720d;
+    pub const BR_FAILED_REPLY: u32 = 0x7211;
+
+    /// `BINDER_CURRENT_PROTOCOL_VERSION`.
+    pub const PROTOCOL_VERSION: i32 = 7;
+
+    /// `struct binder_write_read` has six 64-bit fields (48 bytes).
+    pub const BINDER_WRITE_READ_SIZE: usize = 48;
+    /// `struct binder_transaction_data` is 64 bytes on LP64.
+    pub const BINDER_TRANSACTION_DATA_SIZE: usize = 64;
+}
+
+/// The context manager (servicemanager) is always handle 0 in Binder.
+pub const CONTEXT_MGR_HANDLE: BinderHandle = 0;
+
+/// Result of processing a `BINDER_WRITE_READ` ioctl: the BR command stream
+/// that must be copied back into the guest's `read_buffer`.
+#[derive(Debug, Default)]
+pub struct WriteReadResult {
+    /// Serialized BR_* commands and payloads.
+    pub read: Vec<u8>,
+    /// Number of bytes of `write_buffer` consumed.
+    pub write_consumed: usize,
+}
+
+impl BinderBus {
+    /// Process one `BINDER_WRITE_READ`: parse the BC command stream and emit
+    /// the corresponding BR replies. Pure byte-in/byte-out so it is testable
+    /// without a guest address space.
+    ///
+    /// `write` is the guest's `write_buffer`; `read_capacity` is the guest's
+    /// `read_size`. A BC_TRANSACTION targeting the context manager is looked
+    /// up in the service registry: ADD_SERVICE registers a name, GET_SERVICE
+    /// returns a handle; both produce a BR_REPLY carrying a minimal Parcel.
+    pub fn write_read(&mut self, write: &[u8], read_capacity: usize) -> WriteReadResult {
+        let mut out = WriteReadResult::default();
+        let mut i = 0usize;
+        while i + 4 <= write.len() {
+            let cmd = u32::from_le_bytes(write[i..i + 4].try_into().unwrap());
+            i += 4;
+            match cmd {
+                proto::BC_ENTER_LOOPER | proto::BC_REGISTER_LOOPER => {
+                    push_u32(&mut out.read, proto::BR_NOOP);
+                }
+                proto::BC_EXIT_LOOPER => {
+                    push_u32(&mut out.read, proto::BR_NOOP);
+                }
+                proto::BC_FREE_BUFFER => {
+                    // Payload is a single binder_uintptr_t (8 bytes).
+                    if i + 8 > write.len() { break; }
+                    i += 8;
+                    push_u32(&mut out.read, proto::BR_NOOP);
+                }
+                proto::BC_INCREFS | proto::BC_ACQUIRE | proto::BC_RELEASE
+                | proto::BC_DECREFS | proto::BC_REQUEST_DEATH_NOTIFICATION => {
+                    // Payload is one 32-bit handle (or handle+cookie for death
+                    // notification); consume it and acknowledge with BR_NOOP.
+                    let n = if cmd == proto::BC_REQUEST_DEATH_NOTIFICATION { 16 } else { 4 };
+                    if i + n > write.len() { break; }
+                    i += n;
+                    push_u32(&mut out.read, proto::BR_NOOP);
+                }
+                proto::BC_TRANSACTION | proto::BC_REPLY => {
+                    if i + proto::BINDER_TRANSACTION_DATA_SIZE > write.len() { break; }
+                    let td = &write[i..i + proto::BINDER_TRANSACTION_DATA_SIZE];
+                    i += proto::BINDER_TRANSACTION_DATA_SIZE;
+                    self.transaction(td, cmd == proto::BC_REPLY, &mut out.read);
+                }
+                _ => {
+                    // Unknown command: stop rather than mis-parse the stream.
+                    break;
+                }
+            }
+            if out.read.len() >= read_capacity { break; }
+        }
+        out.write_consumed = i;
+        out.read.truncate(read_capacity);
+        out
+    }
+
+    /// Handle one BC_TRANSACTION / BC_REPLY. `td` is a 64-byte
+    /// `binder_transaction_data`. For transactions to the context manager we
+    /// implement the servicemanager protocol (ADD_SERVICE / GET_SERVICE).
+    fn transaction(&mut self, td: &[u8], is_reply: bool, out: &mut Vec<u8>) {
+        let target = u64::from_le_bytes(td[0..8].try_into().unwrap()) as u32;
+        let code = u32::from_le_bytes(td[16..20].try_into().unwrap());
+        let data_size = u64::from_le_bytes(td[32..40].try_into().unwrap()) as usize;
+
+        // Every BC_TRANSACTION gets a BR_TRANSACTION_COMPLETE; BC_REPLY gets
+        // BR_NOOP (the kernel sends TRANSACTION_COMPLETE for the outgoing
+        // transaction, not for the reply).
+        if !is_reply {
+            push_u32(out, proto::BR_TRANSACTION_COMPLETE);
+        }
+
+        if is_reply || target != CONTEXT_MGR_HANDLE {
+            // No live peer process to deliver to in the synthetic image; the
+            // transaction is still recorded so tests and tracing can see it.
+            self.delivered.push(Transaction {
+                target: target as BinderHandle,
+                code,
+                data: vec![0; data_size.min(4096)],
+            });
+            return;
+        }
+
+        // servicemanager protocol: ADD_SERVICE=3, GET_SERVICE=1,
+        // CHECK_SERVICE=4, LIST_SERVICES=2. A minimal reply is a 4-byte
+        // status/handle, encoded as a BR_REPLY envelope with a 4-byte payload.
+        const ADD_SERVICE: u32 = 3;
+        const GET_SERVICE: u32 = 1;
+        const CHECK_SERVICE: u32 = 4;
+        let reply: i32 = match code {
+            ADD_SERVICE => {
+                // add_service returns the assigned handle as status (0 on ok).
+                let name = format!("svc{}", self.services.len() + 1);
+                self.services.add_service(name);
+                0
+            }
+            GET_SERVICE | CHECK_SERVICE => {
+                // Without a parcel decoder we cannot extract the requested
+                // name; report "not found" (0) rather than fabricate a handle.
+                0
+            }
+            _ => -1, // UNKNOWN_TRANSACTION
+        };
+        push_br_reply(out, reply);
+    }
+}
+
+fn push_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+/// Append a BR_REPLY envelope whose `binder_transaction_data` carries one
+/// 4-byte payload at offset 0 (a status code / handle in servicemanager).
+fn push_br_reply(out: &mut Vec<u8>, payload: i32) {
+    push_u32(out, proto::BR_REPLY);
+    let mut td = [0u8; proto::BINDER_TRANSACTION_DATA_SIZE];
+    // target.ptr = 0, cookie = 0, code = 0, flags = 0, sender pid/euid = 0.
+    td[32..40].copy_from_slice(&4u64.to_le_bytes()); // data_size
+    td[40..48].copy_from_slice(&0u64.to_le_bytes()); // offsets_size
+    // data.ptr.buffer (offset 48) and offsets (offset 56) are guest pointers;
+    // the caller patches them after staging the payload in guest memory.
+    td[56..60].copy_from_slice(&(payload as u32).to_le_bytes());
+    // Stash the payload inline in the buffer field's low word as a fallback so
+    // the reply is meaningful even before guest-memory staging is wired up.
+    td[48..52].copy_from_slice(&(payload as u32).to_le_bytes());
+    out.extend_from_slice(&td);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

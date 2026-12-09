@@ -310,6 +310,10 @@ pub enum Fd {
     Event(Arc<Channel>),
     /// `epoll` instance index into `GuestFs::epolls`.
     Epoll(usize),
+    /// Android Binder driver (`/dev/binder`). The service registry and
+    /// transaction state live in `Vm::binder`; the BINDER_WRITE_READ ioctl
+    /// routes BC/BR commands through it. Marker only — no per-fd data.
+    Binder,
 }
 
 /// One epoll instance: registered fd -> (event mask, opaque user data).
@@ -481,6 +485,13 @@ impl GuestFs {
             return EBADF;
         };
 
+        // /dev/binder is the Binder IPC device. Android's servicemanager,
+        // zygote and system_server open it during boot; expose it as a marker
+        // fd whose ioctl() is handled by Vm (BINDER_WRITE_READ).
+        if full == "/dev/binder" || full == "/dev/binder/" {
+            return self.insert(Fd::Binder);
+        }
+
         let node = self.mounts.stat(&full);
         match node {
             Some(n) if n.kind == NodeKind::Dir => {
@@ -585,6 +596,7 @@ impl GuestFs {
             Fd::Unconnected => Fd::Unconnected,
             Fd::Event(c) => Fd::Event(Arc::clone(c)),
             Fd::Epoll(i) => Fd::Epoll(*i),
+            Fd::Binder => Fd::Binder,
         };
         self.insert(cloned)
     }
@@ -734,6 +746,11 @@ impl GuestFs {
         self.fds.contains_key(&fd)
     }
 
+    /// Whether `fd` is the Binder device (`/dev/binder`).
+    pub fn is_binder(&self, fd: u64) -> bool {
+        matches!(self.fds.get(&fd), Some(Fd::Binder))
+    }
+
     /// Whether a descriptor currently has data / can accept writes.
     pub fn readiness(&self, fd: u64) -> (bool, bool) {
         match self.fds.get(&fd) {
@@ -751,6 +768,10 @@ impl GuestFs {
             Some(Fd::LogSocket) => (false, true),
             Some(Fd::PropertySocket(c)) => (!c.is_empty(), true),
             Some(Fd::Unconnected) => (false, false),
+            // Binder replies are produced synchronously by ioctl(), so the
+            // device is always "ready": a looper polling it will immediately
+            // drain the BR replies we queued rather than busy-waiting.
+            Some(Fd::Binder) => (true, true),
             None => (false, false),
         }
     }
@@ -839,6 +860,7 @@ impl GuestFs {
             | Some(Fd::PipeWrite(_))
             | Some(Fd::Epoll(_))
             | Some(Fd::LogSocket)
+            | Some(Fd::Binder)
             | Some(Fd::Unconnected)
             | None => Err(EBADF),
         }
@@ -861,6 +883,7 @@ impl GuestFs {
             | Fd::Event(_)
             | Fd::LogSocket
             | Fd::PropertySocket(_)
+            | Fd::Binder
             | Fd::Unconnected => return ESPIPE,
             Fd::Dir { .. } | Fd::Epoll(_) => return EINVAL,
         };
@@ -946,6 +969,7 @@ impl GuestFs {
             Some(Fd::In { .. })
             | Some(Fd::PipeRead(_))
             | Some(Fd::Epoll(_))
+            | Some(Fd::Binder)
             | None => EBADF,
         }
     }
@@ -982,7 +1006,7 @@ impl GuestFs {
     /// `fstat(fd)`.
     pub fn fstat(&self, fd: u64) -> Result<Stat, i64> {
         match self.fds.get(&fd) {
-            Some(Fd::Out) | Some(Fd::PipeWrite(_)) | Some(Fd::LogSocket) | Some(Fd::PropertySocket(_)) | Some(Fd::Unconnected) => Ok(Stat {
+            Some(Fd::Out) | Some(Fd::PipeWrite(_)) | Some(Fd::LogSocket) | Some(Fd::PropertySocket(_)) | Some(Fd::Unconnected) | Some(Fd::Binder) => Ok(Stat {
                 mode: 0o020666,
                 size: 0,
                 ino: fd,
@@ -1065,6 +1089,7 @@ impl GuestFs {
             | Some(Fd::Unconnected)
             | Some(Fd::Event(_))
             | Some(Fd::Epoll(_))
+            | Some(Fd::Binder)
             | None => EBADF,
         }
     }
