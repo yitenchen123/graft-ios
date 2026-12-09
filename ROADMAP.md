@@ -1229,3 +1229,63 @@ open/version、looper、transaction→reply、registry）。
 
 距 launcher 完整缺口：Parcel 编解码 → execve-fd 生命周期一致性 → subcontext 对端
 → 完整多进程地址空间 → zygote/SurfaceFlinger。
+
+## 第二十五节（2026-12-09）：Parcel 编解码接入 Binder，service discovery 可用
+
+第二十四节留下一个明确缺口：servicemanager 用占位名 `svcN` 注册、GET_SERVICE
+恒返回 0。根因是 `binder_transaction_data`（64B envelope）里的 `data.ptr.buffer`
+只是 guest 指针，Parcel 真身在 guest 内存，纯字节流层读不到。本轮补上。
+
+### 1. Parcel String16 编解码（新模块 `core/src/abi/parcel.rs`）
+
+Android Parcel 的 String16 线格式：`int32 长度(UTF-16 码元数)` + 小端 UTF-16
+数据 + 补齐到 4 字节边界；长度 -1 表示 null。实现：
+
+- `read_string16(buf, off) -> (String, next_off)`：长度 >4096 视为畸形拒绝，
+  `String::from_utf16_lossy` 容错解码，返回对齐后的下一字段偏移。
+- `write_string16(out, s)`：编码 + 对齐，供测试构造 Parcel。
+- `service_name(parcel)`：扫前 4 个 String16 字段，取第一个「非空、纯 ASCII
+  服务名字符、不含点」的——自动跳过客户端 `writeInterfaceToken()` 写入的
+  `android.os.IServiceManager`（含点，被排除）。
+
+6 个纯逻辑单测（ASCII/需补齐/Unicode 往返、裸 Parcel、跳 token、畸形拒绝）。
+模块不依赖 Vm，可在无地址空间下单测。
+
+### 2. 回调注入：binder 层保持地址空间无关
+
+`BinderBus::write_read(write, read_capacity, read_parcel)` 新增第三参数
+`&dyn Fn(ptr, size) -> Option<Vec<u8>>`。interp 层传 `|ptr,size| self.mem.read(ptr,size).ok()`。
+这样 binder 协议层依旧是纯字节流处理、可独立单测，guest 内存只在 syscall 边界注入。
+
+### 3. 真实服务名解析 + handle 回填
+
+`BinderBus::transaction()` 从 td 解析：
+- `data_size = td[32..40]`
+- `data.ptr.buffer = td[48..56]`（LP64 布局）
+- 经回调取回 Parcel → `service_name()` 解码
+
+修正协议号（原代码把 CHECK/LIST 写反了，以 `IServiceManager.h` 为准，
+FIRST_CALL_TRANSACTION=1）：GET_SERVICE=1 / CHECK_SERVICE=2 / ADD_SERVICE=3 /
+LIST_SERVICES=4。行为：
+- ADD_SERVICE：用真实名注册（不再 `svcN`），返回 status 0。
+- GET/CHECK_SERVICE：按真实名查 handle 回填（不再恒 0），未找到返回 0（null binder）。
+- LIST_SERVICES：返回注册数。
+- 非 mgr handle 的 transaction：把真实 Parcel 记入 `delivered`（此前填零占位）。
+
+### 4. 验证与边界
+
+`cargo test --release` **192 单测 + 集成 + doc 全绿**（从 185 增 7）。新增端到端
+`binder_add_then_get_service_roundtrip`：ADD("surfaceflinger") → registry 有条目且
+handle>0 → GET 回填同一 handle → CHECK("nosuchservice") 返回 0。全链路走
+openat("/dev/binder") + ioctl(BINDER_WRITE_READ) 而非直接调内部方法。
+
+真实镜像 80M 步无 exit/FATAL/reboot，rss 365MB 稳定，`last_pc=0x1049704c`
+与上一轮一致——无回归。
+
+**边界（诚实）**：BR_REPLY 仍只回填 4 字节 handle，不是完整的
+`status + flat_binder_object` Parcel；跨进程地址空间未实现，handle 目前只在
+registry 内可解析。guest 仍卡在更早的 re-exec ppoll 活锁，binder 尚未被真实镜像
+执行到——这是提前打通的底座，无法端到端验证到它被真实调用。
+
+距 launcher 完整缺口：execve-fd 生命周期一致性 → subcontext 对端 → 完整多进程
+地址空间 → zygote/SurfaceFlinger → binder flat_binder_object 完整编码。

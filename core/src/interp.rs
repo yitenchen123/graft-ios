@@ -2865,7 +2865,12 @@ impl Vm {
                     Vec::new()
                 };
 
-                let result = self.binder.write_read(&write_bytes, read_size);
+                // Inject a Parcel reader so the binder protocol layer can
+                // decode the service name from each transaction's guest buffer
+                // without depending on the address space itself.
+                let result = self.binder.write_read(&write_bytes, read_size, &|ptr, size| {
+                    self.mem.read(ptr, size).ok()
+                });
                 if !result.read.is_empty() && read_buf != 0 {
                     if self.mem.write(read_buf, &result.read).is_err() {
                         return EFAULT;
@@ -5911,5 +5916,79 @@ mod tests {
         assert_eq!(bus.services.get("surfaceflinger"), Some(h));
         bus.transact(Transaction { target: h, code: 1, data: vec![] }).unwrap();
         assert_eq!(bus.delivered().len(), 1);
+    }
+
+    /// Stage one BC_TRANSACTION (target = context manager) whose Parcel is a
+    /// single String16, then run BINDER_WRITE_READ and return the read buffer
+    /// bytes. Addresses are fixed and non-overlapping for test simplicity.
+    fn sm_transaction(vm: &mut Vm, fd: u64, code: u32, name: &str) -> Vec<u8> {
+        use crate::abi::binder::proto;
+        use crate::abi::parcel;
+        use crate::abi::syscalls::SYS_IOCTL;
+        let bwr = 0x30_0000u64;
+        let write_buf = 0x31_0000u64;
+        let parcel_buf = 0x32_0000u64;
+        let read_buf = 0x33_0000u64;
+
+        let mut p = Vec::new();
+        parcel::write_string16(&mut p, name);
+        vm.mem.write(parcel_buf, &p).unwrap();
+
+        let mut write = Vec::new();
+        write.extend_from_slice(&proto::BC_TRANSACTION.to_le_bytes());
+        let mut td = [0u8; 64];
+        td[0..8].copy_from_slice(&0u64.to_le_bytes());            // target = mgr
+        td[16..20].copy_from_slice(&code.to_le_bytes());
+        td[32..40].copy_from_slice(&(p.len() as u64).to_le_bytes()); // data_size
+        td[48..56].copy_from_slice(&parcel_buf.to_le_bytes());      // data.ptr.buffer
+        write.extend_from_slice(&td);
+        vm.mem.write(write_buf, &write).unwrap();
+
+        let mut fields = [0u64; 6];
+        fields[0] = write.len() as u64;
+        fields[2] = write_buf;
+        fields[3] = 256;
+        fields[5] = read_buf;
+        let mut raw = Vec::new();
+        for f in fields { raw.extend_from_slice(&f.to_le_bytes()); }
+        vm.mem.write(bwr, &raw).unwrap();
+
+        assert_eq!(syscall(vm, SYS_IOCTL, [fd, proto::IOCTL_WRITE_READ, bwr, 0, 0, 0]), 0);
+        let consumed = vm.mem.read_u64(bwr + 32).unwrap() as usize;
+        vm.mem.read(read_buf, consumed).unwrap()
+    }
+
+    /// The BR_REPLY that follows BR_TRANSACTION_COMPLETE carries a 4-byte
+    /// payload in the first word of data.ptr.buffer (offset 48 of the td).
+    fn sm_reply_payload(read: &[u8]) -> i32 {
+        let complete = 4usize; // BR_TRANSACTION_COMPLETE has no payload
+        let br = u32::from_le_bytes(read[complete..complete + 4].try_into().unwrap());
+        assert_eq!(br, crate::abi::binder::proto::BR_REPLY, "second command must be BR_REPLY");
+        let td_off = complete + 4;
+        i32::from_le_bytes(read[td_off + 48..td_off + 52].try_into().unwrap())
+    }
+
+    #[test]
+    fn binder_add_then_get_service_roundtrip() {
+        let mut vm = Vm::new();
+        let fd = open_binder(&mut vm);
+        for a in [0x30_0000u64, 0x31_0000, 0x32_0000, 0x33_0000] {
+            vm.mem.map(a, vec![0u8; 0x1000]).unwrap();
+        }
+
+        // addService("surfaceflinger") -> reply status 0, registry gains entry.
+        let add = sm_transaction(&mut vm, fd, 3, "surfaceflinger");
+        assert_eq!(sm_reply_payload(&add), 0);
+        assert_eq!(vm.binder.services.len(), 1);
+        let expected = vm.binder.services.get("surfaceflinger").unwrap();
+        assert!(expected > 0, "assigned handle must be non-zero");
+
+        // getService("surfaceflinger") -> reply carries the real handle.
+        let get = sm_transaction(&mut vm, fd, 1, "surfaceflinger");
+        assert_eq!(sm_reply_payload(&get), expected as i32);
+
+        // checkService("nonexistent") -> 0 (null binder / not found).
+        let miss = sm_transaction(&mut vm, fd, 2, "nosuchservice");
+        assert_eq!(sm_reply_payload(&miss), 0);
     }
 }

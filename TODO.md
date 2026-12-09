@@ -3,7 +3,32 @@
 按「挡住启动」→「挡住安卓应用」→「工程化」排序。每一条都写清楚**为什么**挡、**怎么验证**，
 避免下次接着猜。
 
-## 本轮结论（最新·2026-12-09 深夜）：Binder IPC 协议层落地（/dev/binder + ioctl）
+## 本轮结论（最新·2026-12-09）：Parcel 编解码接入 Binder，service discovery 可用
+
+延续上一节的 Binder 协议骨架。骨架里 servicemanager 只用占位名注册、GET_SERVICE
+恒返回 0——因为 `binder_transaction_data` 只有 64 字节 envelope，真正的 Parcel 在
+guest 内存 `data.ptr.buffer`，纯字节流层读不到。本轮补上这一环。
+
+**已实现**：
+1. 新模块 `core/src/abi/parcel.rs`：Parcel String16 编解码（`int32 长度 +
+   UTF-16LE + 4 字节对齐`）、`service_name()` 自动跳过 `android.os.IServiceManager`
+   interface token 提取真实服务名。6 个纯逻辑单测。
+2. `BinderBus::write_read` 增加 `read_parcel(ptr,size)` 回调注入——binder 层保持
+   地址空间无关、可独立单测；interp 层从 `self.mem.read` 供数。
+3. `transaction()` 从 td[48..56] 取 data.ptr.buffer、从 td[32..40] 取 data_size，
+   ADD_SERVICE 用真实名注册（不再 `svcN` 占位）；GET/CHECK_SERVICE 按真实名查
+   handle 回填（不再恒 0）。修正协议号：GET=1/CHECK=2/ADD=3/LIST=4
+   （原代码把 CHECK=4、LIST=2 写反了）。新增 LIST_SERVICES。
+4. `binder_add_then_get_service_roundtrip` 端到端单测：ADD 真实名 → registry 有
+   条目且 handle>0 → GET 回填同一 handle → CHECK 不存在返回 0。
+
+**验证**：`cargo test --release` **192 单测 + 集成 + doc 全绿**（从 185 增 7）。
+
+**边界（诚实）**：BR_REPLY 只回填 4 字节 handle，不是真实的 `status + flat_binder_object`
+Parcel；跨进程地址空间仍未实现，handle 目前只能在 registry 内解析。guest 仍卡在
+更早的 ppoll 活锁，binder 尚未被真实镜像执行到——这是提前打通的底座。
+
+## 上一轮结论（2026-12-09 深夜）：Binder IPC 协议层落地（/dev/binder + ioctl）
 
 延续「先把未实现的实现了」。本轮不再碰 ppoll 活锁（架构级根因，已记录），
 转而补上通往 launcher 的下一块明确缺口：Android Binder IPC。此前 `binder.rs`

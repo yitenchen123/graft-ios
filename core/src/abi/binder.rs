@@ -156,14 +156,21 @@ pub struct WriteReadResult {
 
 impl BinderBus {
     /// Process one `BINDER_WRITE_READ`: parse the BC command stream and emit
-    /// the corresponding BR replies. Pure byte-in/byte-out so it is testable
-    /// without a guest address space.
+    /// the corresponding BR replies.
     ///
     /// `write` is the guest's `write_buffer`; `read_capacity` is the guest's
-    /// `read_size`. A BC_TRANSACTION targeting the context manager is looked
-    /// up in the service registry: ADD_SERVICE registers a name, GET_SERVICE
-    /// returns a handle; both produce a BR_REPLY carrying a minimal Parcel.
-    pub fn write_read(&mut self, write: &[u8], read_capacity: usize) -> WriteReadResult {
+    /// `read_size`. `read_parcel(ptr, size)` fetches a transaction's Parcel
+    /// from guest memory — injected as a callback so this module stays free of
+    /// any address-space dependency and remains byte-in/byte-out testable.
+    /// A BC_TRANSACTION targeting the context manager is looked up in the
+    /// service registry: ADD_SERVICE registers the name decoded from the
+    /// Parcel, GET_SERVICE / CHECK_SERVICE return its handle.
+    pub fn write_read(
+        &mut self,
+        write: &[u8],
+        read_capacity: usize,
+        read_parcel: &dyn Fn(u64, usize) -> Option<Vec<u8>>,
+    ) -> WriteReadResult {
         let mut out = WriteReadResult::default();
         let mut i = 0usize;
         while i + 4 <= write.len() {
@@ -195,7 +202,7 @@ impl BinderBus {
                     if i + proto::BINDER_TRANSACTION_DATA_SIZE > write.len() { break; }
                     let td = &write[i..i + proto::BINDER_TRANSACTION_DATA_SIZE];
                     i += proto::BINDER_TRANSACTION_DATA_SIZE;
-                    self.transaction(td, cmd == proto::BC_REPLY, &mut out.read);
+                    self.transaction(td, cmd == proto::BC_REPLY, read_parcel, &mut out.read);
                 }
                 _ => {
                     // Unknown command: stop rather than mis-parse the stream.
@@ -212,10 +219,18 @@ impl BinderBus {
     /// Handle one BC_TRANSACTION / BC_REPLY. `td` is a 64-byte
     /// `binder_transaction_data`. For transactions to the context manager we
     /// implement the servicemanager protocol (ADD_SERVICE / GET_SERVICE).
-    fn transaction(&mut self, td: &[u8], is_reply: bool, out: &mut Vec<u8>) {
+    fn transaction(
+        &mut self,
+        td: &[u8],
+        is_reply: bool,
+        read_parcel: &dyn Fn(u64, usize) -> Option<Vec<u8>>,
+        out: &mut Vec<u8>,
+    ) {
         let target = u64::from_le_bytes(td[0..8].try_into().unwrap()) as u32;
         let code = u32::from_le_bytes(td[16..20].try_into().unwrap());
         let data_size = u64::from_le_bytes(td[32..40].try_into().unwrap()) as usize;
+        // data.ptr.buffer lives at offset 48 in binder_transaction_data (LP64).
+        let buffer_ptr = u64::from_le_bytes(td[48..56].try_into().unwrap());
 
         // Every BC_TRANSACTION gets a BR_TRANSACTION_COMPLETE; BC_REPLY gets
         // BR_NOOP (the kernel sends TRANSACTION_COMPLETE for the outgoing
@@ -224,35 +239,46 @@ impl BinderBus {
             push_u32(out, proto::BR_TRANSACTION_COMPLETE);
         }
 
+        // Fetch the request Parcel from guest memory.
+        let parcel = if buffer_ptr != 0 && data_size > 0 {
+            read_parcel(buffer_ptr, data_size.min(4096)).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         if is_reply || target != CONTEXT_MGR_HANDLE {
             // No live peer process to deliver to in the synthetic image; the
             // transaction is still recorded so tests and tracing can see it.
             self.delivered.push(Transaction {
                 target: target as BinderHandle,
                 code,
-                data: vec![0; data_size.min(4096)],
+                data: parcel,
             });
             return;
         }
 
-        // servicemanager protocol: ADD_SERVICE=3, GET_SERVICE=1,
-        // CHECK_SERVICE=4, LIST_SERVICES=2. A minimal reply is a 4-byte
-        // status/handle, encoded as a BR_REPLY envelope with a 4-byte payload.
-        const ADD_SERVICE: u32 = 3;
+        // IServiceManager transaction codes (FIRST_CALL_TRANSACTION = 1).
         const GET_SERVICE: u32 = 1;
-        const CHECK_SERVICE: u32 = 4;
+        const CHECK_SERVICE: u32 = 2;
+        const ADD_SERVICE: u32 = 3;
+        const LIST_SERVICES: u32 = 4;
+        let name = crate::abi::parcel::service_name(&parcel);
         let reply: i32 = match code {
             ADD_SERVICE => {
-                // add_service returns the assigned handle as status (0 on ok).
-                let name = format!("svc{}", self.services.len() + 1);
-                self.services.add_service(name);
+                // add_service returns 0 on success; register the name decoded
+                // from the Parcel (fall back to a generated name only when the
+                // guest sent something we cannot parse).
+                let n = name.unwrap_or_else(|| format!("svc{}", self.services.len() + 1));
+                self.services.add_service(n);
                 0
             }
             GET_SERVICE | CHECK_SERVICE => {
-                // Without a parcel decoder we cannot extract the requested
-                // name; report "not found" (0) rather than fabricate a handle.
-                0
+                // Return the live handle for the requested service, or 0
+                // (null binder / not found). This is the key to real service
+                // discovery: a non-zero handle means the client can transact.
+                name.and_then(|n| self.services.get(&n)).map(|h| h as i32).unwrap_or(0)
             }
+            LIST_SERVICES => self.services.len() as i32,
             _ => -1, // UNKNOWN_TRANSACTION
         };
         push_br_reply(out, reply);
