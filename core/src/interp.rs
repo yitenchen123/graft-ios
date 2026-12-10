@@ -155,6 +155,10 @@ pub struct Thread {
     pub wait_fd: bool,
     /// CLONE_CHILD_CLEARTID: address to zero and wake on thread exit (0 = none).
     pub clear_tid: u64,
+    /// PID of the process this thread belongs to. Threads sharing a PID share
+    /// the live address space (CLONE_VM); a different PID means the thread has
+    /// an independent snapshot in `Vm::address_spaces`.
+    pub pid: u64,
 }
 
 /// Instructions a thread runs before the scheduler preempts it.
@@ -162,6 +166,28 @@ const THREAD_QUANTUM: u64 = 20_000;
 /// Upper bound on live guest threads; keeps a runaway guest from exhausting
 /// host memory.
 const MAX_THREADS: usize = 64;
+
+/// The address-space-owned state of one guest process.
+///
+/// Linux `fork()` gives the child a copy-on-write address space and a copy of
+/// the file-descriptor table (both ends of a socketpair keep pointing at the
+/// same `Arc<Channel>`, so parent and child can still talk). `execve()` then
+/// replaces only the calling process's image. Grouping these fields lets a
+/// fork-style clone snapshot them into an independent process, which is what
+/// Android init's two-stage re-exec needs: the forked service processes must
+/// survive the PID-1 exec and keep writing their socketpair peers.
+#[derive(Debug, Clone)]
+pub struct AddressSpace {
+    pub mem: Memory,
+    pub output: Vec<u8>,
+    pub fs: crate::abi::syscalls::GuestFs,
+    pub brk: u64,
+    pub heap_base: u64,
+    pub heap_limit: u64,
+    pub mmap_cursor: u64,
+    pub exe_path: String,
+    pub binder: crate::abi::binder::BinderBus,
+}
 
 /// Guest VM state: CPU, memory, syscall output, fd table, and brk heap.
 #[derive(Debug)]
@@ -220,6 +246,14 @@ pub struct Vm {
     /// execve just like the fd table (a re-exec'd process inherits /dev/binder
     /// state in our model).
     pub binder: crate::abi::binder::BinderBus,
+    /// PID of the process whose address space is currently loaded in the
+    /// `mem`/`fs`/`binder`/heap fields above. PID 1 owns the initial image.
+    pub current_pid: u64,
+    /// Parked processes' address spaces, keyed by PID. When the scheduler
+    /// switches to a thread of another process, its snapshot is swapped with
+    /// the live address space above. Threads of the same process (CLONE_VM)
+    /// share the live space and are not swapped.
+    pub address_spaces: std::collections::BTreeMap<u64, AddressSpace>,
 }
 
 impl Default for Vm {
@@ -256,6 +290,8 @@ impl Vm {
             pending_wait_fd: false,
             exclusive: None,
             binder: crate::abi::binder::BinderBus::new(),
+            current_pid: 1,
+            address_spaces: std::collections::BTreeMap::new(),
         }
     }
 
@@ -308,6 +344,47 @@ impl Vm {
         self.threads.iter().any(|t| t.state == ThreadState::Runnable)
     }
 
+    /// Pack the live address-space fields into a snapshot, leaving placeholder
+    /// values behind. Used when the scheduler switches to a thread of a
+    /// different process: the outgoing process's state is parked in
+    /// `address_spaces[its_pid]` until it runs again.
+    fn take_address_space(&mut self) -> AddressSpace {
+        AddressSpace {
+            mem: std::mem::replace(&mut self.mem, Memory::new()),
+            output: std::mem::take(&mut self.output),
+            fs: std::mem::replace(
+                &mut self.fs,
+                crate::abi::syscalls::GuestFs::new(),
+            ),
+            brk: std::mem::replace(&mut self.brk, 0),
+            heap_base: std::mem::replace(&mut self.heap_base, 0),
+            heap_limit: std::mem::replace(&mut self.heap_limit, 0),
+            mmap_cursor: std::mem::replace(&mut self.mmap_cursor, MMAP_BASE),
+            exe_path: std::mem::take(&mut self.exe_path),
+            binder: std::mem::replace(
+                &mut self.binder,
+                crate::abi::binder::BinderBus::new(),
+            ),
+        }
+    }
+
+    /// Install a previously parked address space as the live one.
+    fn install_address_space(&mut self, space: AddressSpace) {
+        self.mem = space.mem;
+        self.output = space.output;
+        self.fs = space.fs;
+        self.brk = space.brk;
+        self.heap_base = space.heap_base;
+        self.heap_limit = space.heap_limit;
+        self.mmap_cursor = space.mmap_cursor;
+        self.exe_path = space.exe_path;
+        self.binder = space.binder;
+        // An address-space switch also restores the exclusive monitor owner:
+        // a stale LDXR address from the previous process must not let this one
+        // commit a store-exclusive.
+        self.exclusive = None;
+    }
+
     /// Park the running thread and resume the next runnable one.
     fn switch_thread(&mut self) -> bool {
         let Some(idx) = self
@@ -322,6 +399,20 @@ impl Vm {
         let prev_tid = self.current_tid;
         let prev_state = self.current_state;
         let prev_clear_tid = self.current_clear_tid;
+        let prev_pid = self.current_pid;
+
+        // Cross-process switch: park the outgoing address space and load the
+        // incoming process's snapshot. Same-process threads (CLONE_VM) keep
+        // the live space and skip this entirely.
+        if next.pid != prev_pid {
+            let outgoing = self.take_address_space();
+            self.address_spaces.insert(prev_pid, outgoing);
+            if let Some(incoming) = self.address_spaces.remove(&next.pid) {
+                self.install_address_space(incoming);
+            }
+            self.current_pid = next.pid;
+        }
+
         self.current_tid = next.tid;
         self.current_state = next.state;
         self.current_clear_tid = next.clear_tid;
@@ -333,6 +424,7 @@ impl Vm {
             wait_addr: self.pending_wait_addr,
             wait_fd: self.pending_wait_fd,
             clear_tid: prev_clear_tid,
+            pid: prev_pid,
         });
         self.pending_wait_addr = 0;
         self.pending_wait_fd = false;
@@ -391,6 +483,16 @@ impl Vm {
         {
             Some(idx) => {
                 let next = self.threads.remove(idx);
+                let prev_pid = self.current_pid;
+                if next.pid != prev_pid {
+                    // The outgoing process has no runnable threads left: drop
+                    // its (now dead) address space and load the next process.
+                    self.address_spaces.remove(&prev_pid);
+                    if let Some(incoming) = self.address_spaces.remove(&next.pid) {
+                        self.install_address_space(incoming);
+                    }
+                    self.current_pid = next.pid;
+                }
                 self.cpu = next.cpu;
                 self.current_tid = next.tid;
                 self.current_state = next.state;
@@ -2299,14 +2401,13 @@ impl Vm {
             SYS_CLONE => {
                 // clone(flags, stack, parent_tid, tls, child_tid).
                 //
-                // Both thread-style (CLONE_VM) and fork-style (no CLONE_VM,
-                // just SIGCHLD) clones are modeled as a second runnable
-                // execution context in this address space. Android's init
-                // uses plain fork() to spawn the property service; a full
-                // copy-on-write address space is not needed for it because the
-                // child immediately enters its own poll loop. The scheduler
-                // already swaps `Cpu` values on a quantum, so both contexts
-                // make progress.
+                // CLONE_VM clones are threads: they share the live address
+                // space and only get a new Cpu. Fork-style clones (no CLONE_VM)
+                // are separate processes: they get a copy-on-write snapshot of
+                // the address space and fd table. This distinction is what lets
+                // init's forked service processes survive PID 1's re-exec and
+                // keep writing their socketpair peers (previously execve's
+                // threads.clear() killed them, causing an endless ppoll).
                 const CLONE_VM: u64 = 0x0000_0100;
                 const CLONE_SETTLS: u64 = 0x0008_0000;
                 const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
@@ -2315,6 +2416,7 @@ impl Vm {
                 if self.threads.len() + 1 >= MAX_THREADS {
                     self.cpu.x[0] = EAGAIN as u64;
                 } else {
+                    let is_fork = a0 & CLONE_VM == 0;
                     let mut child = self.cpu.clone();
                     // `self.cpu.pc` already points past the `svc` (exec_one
                     // advances before dispatch), so the child resumes exactly
@@ -2347,6 +2449,30 @@ impl Vm {
                         let _ = self.mem.write(a2, &(tid as u32).to_le_bytes());
                     }
                     let clear_tid = if a0 & CLONE_CHILD_CLEARTID != 0 { a4 } else { 0 };
+
+                    // Fork-style children get their own PID and a COW snapshot
+                    // of the current address space; thread-style clones share
+                    // the parent's live space (pid = current_pid).
+                    let child_pid = if is_fork {
+                        let snapshot = AddressSpace {
+                            mem: self.mem.clone(),
+                            output: Vec::new(),
+                            fs: self.fs.clone(),
+                            brk: self.brk,
+                            heap_base: self.heap_base,
+                            heap_limit: self.heap_limit,
+                            mmap_cursor: self.mmap_cursor,
+                            exe_path: self.exe_path.clone(),
+                            binder: self.binder.clone(),
+                        };
+                        // Use the tid as the new process PID (Linux fork makes
+                        // the child's pid == its first tid).
+                        self.address_spaces.insert(tid, snapshot);
+                        tid
+                    } else {
+                        self.current_pid
+                    };
+
                     self.threads.push(Thread {
                         cpu: child,
                         tid,
@@ -2354,14 +2480,10 @@ impl Vm {
                         wait_addr: 0,
                         wait_fd: false,
                         clear_tid,
+                        pid: child_pid,
                     });
-                    if a0 & CLONE_CHILD_SETTID == 0 {
-                        // Parent gets the tid; when SETTID is set the parent
-                        // expects 0 here only on the child side (already set).
-                        self.cpu.x[0] = tid;
-                    } else {
-                        self.cpu.x[0] = tid;
-                    }
+                    // Parent gets the tid as clone()'s return value.
+                    self.cpu.x[0] = tid;
                     // Let the new thread run soon.
                     self.quantum = 1;
                 }
@@ -2990,10 +3112,16 @@ impl Vm {
         self.mmap_cursor = fresh.mmap_cursor;
         self.exe_path = path;
         self.exclusive = None;
-        // execve kills every other thread in the process.
-        self.threads.clear();
-        self.current_tid = 1;
-        self.next_tid = 2;
+        // execve kills every other *thread in this process* (CLONE_VM peers),
+        // but must not touch forked child processes — they have their own PID
+        // and address-space snapshots in `address_spaces` and keep running.
+        // Previously `threads.clear()` killed them all, orphaning the socket-
+        // pair peers PID 1 then busy-polled forever in second-stage init.
+        let exec_pid = self.current_pid;
+        self.threads.retain(|t| t.pid != exec_pid);
+        // The calling thread survives execve with the same tid/pid; only its
+        // image changed. Do not reset tid/pid — a forked child that re-execs
+        // itself keeps its identity.
         self.current_state = crate::interp::ThreadState::Runnable;
         self.quantum = THREAD_QUANTUM;
         self.pending_block = false;
@@ -5866,6 +5994,55 @@ mod tests {
         assert!(!vm.fs.fd_exists(fd_a), "CLOEXEC fd_a must close on exec");
         assert!(!vm.fs.fd_exists(fd_b), "CLOEXEC fd_b must close on exec");
         assert!(vm.fs.fd_exists(fd_dup), "dup'd (non-CLOEXEC) fd must survive exec");
+    }
+
+    #[test]
+        fn fork_child_survives_parent_execve() {
+        // Android init's two-stage re-exec: PID 1 forks service processes,
+        // then execve()s itself. A fork child is a separate process and MUST
+        // survive the parent's execve — previously threads.clear() killed it,
+        // orphaning its socketpair peer and stalling second-stage init in an
+        // endless ppoll. Verify the child thread + its independent address
+        // space snapshot stay alive across the parent's execve.
+        use crate::abi::syscalls::{SYS_CLONE, SYS_EXECVE};
+        const SIGCHLD: u64 = 17; // fork(): no CLONE_VM -> independent process
+        let elf = include_bytes!("../tests/fixtures/hello.elf").to_vec();
+
+        let mut vm = Vm::new();
+        vm.fs.add_file("/program", elf);
+
+        // Parent (PID 1) forks a child.
+        assert_eq!(syscall(&mut vm, SYS_CLONE, [SIGCHLD, 0, 0, 0, 0, 0]), 2);
+        assert_eq!(vm.current_pid, 1);
+        assert_eq!(vm.threads.len(), 1, "fork child is a parked thread");
+        let child = &vm.threads[0];
+        assert_eq!(child.tid, 2);
+        assert_eq!(child.pid, 2, "fork child gets its own PID");
+        assert_ne!(child.pid, vm.current_pid);
+        assert!(vm.address_spaces.contains_key(&2), "child has its own address space");
+
+        // PID 1 execve()s itself. The child must survive.
+        let path_addr = 0x1000u64;
+        vm.mem.map(path_addr, vec![0u8; 0x1000]).unwrap();
+        vm.mem.write(path_addr, b"/program\0").unwrap();
+        let argv_addr = 0x2000u64;
+        vm.mem.map(argv_addr, vec![0u8; 0x100]).unwrap();
+        vm.mem.write(argv_addr, &path_addr.to_le_bytes()).unwrap();
+        vm.mem.write(argv_addr + 8, &0u64.to_le_bytes()).unwrap();
+        assert_eq!(syscall(&mut vm, SYS_EXECVE, [path_addr, argv_addr, 0, 0, 0, 0]), 0);
+
+        assert_eq!(vm.current_pid, 1, "parent keeps its PID across execve");
+        assert_eq!(vm.threads.len(), 1, "fork child survives parent execve");
+        assert_eq!(vm.threads[0].pid, 2);
+        assert!(vm.address_spaces.contains_key(&2), "child address space intact");
+        assert_eq!(vm.exe_path, "/program", "parent image was replaced");
+
+        // Switching to the child swaps in its (independent) address space.
+        // (switch_thread only does context switching, no instruction exec.)
+        assert!(vm.switch_thread(), "a runnable child exists to switch to");
+        assert_eq!(vm.current_tid, 2, "scheduler runs the forked child");
+        assert_eq!(vm.current_pid, 2, "running child's address space is loaded");
+        assert_eq!(vm.exe_path, "/system/bin/init", "child sees its own pre-exec image");
     }
 
     #[test]

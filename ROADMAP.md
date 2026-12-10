@@ -1354,3 +1354,65 @@ ppoll(fd=802, POLLIN, NULL) @43495102 ...        # 永久循环到 80M 步
 
 距 launcher 完整缺口：完整多进程地址空间 + 服务线程模型（当前堵头）→ zygote /
 SurfaceFlinger → binder flat_binder_object 完整 Parcel。
+
+## 第二十七节（2026-12-10）：多进程地址空间落地——突破 ppoll 活锁
+
+第二十六节把 ppoll 活锁根因收敛到架构级（fork 子进程被 execve 的 `threads.clear()`
+误杀）。本轮真正实现多进程地址空间，破解该活锁。这是本项目从「单地址空间解释器」到
+「多进程 guest」的架构级跨越。
+
+### 1. 可克隆的地址空间（前提）
+
+- `Memory` derive Clone（Page 已 Clone）。
+- `MountTable` 的 file source `Box<dyn FileSource>` → `Arc<dyn FileSource>`：fork 时只读
+  挂载（EROFS 镜像）共享，不用复制。改了 9 处 mount 调用点（含 tests/examples 全限定路径）。
+- `Fd` derive Clone——fd 内的通道本就是 `Arc<Channel>`，clone 后父子进程仍指向同一个
+  socketpair 两端，能通信。
+- `GuestFs`/`Epoll`/`BinderBus` derive Clone；`ServiceManager` 因含 `AtomicU32` 手写 Clone
+  （load 成新 Atomic）。
+- 抽出 `AddressSpace { mem, output, fs, brk, heap_base, heap_limit, mmap_cursor, exe_path,
+  binder }`，derive Clone——一个进程的地址空间快照。
+
+### 2. Vm 多进程模型
+
+- 新增 `Vm.current_pid: u64`（当前加载哪个进程的地址空间）与
+  `Vm.address_spaces: BTreeMap<u64, AddressSpace>`（其他进程的快照）；`Thread.pid`。
+- `take_address_space()` / `install_address_space()`：用 `mem::replace` 打包/装载分散在
+  Vm 里的地址空间字段；切换时清 `exclusive` 监视器（防止跨进程 LL/SC 误提交）。
+- `switch_thread()`：跨 pid 切换时，把当前地址空间存入 `address_spaces[old_pid]`、从
+  `address_spaces[next.pid]` 取出装载；同 pid（CLONE_VM 线程）跳过。
+- `terminate_current()`：进程最后一线程退出时丢弃其地址空间快照。
+
+### 3. clone / execve 语义修正（解活锁的关键）
+
+- fork-style clone（`flags & CLONE_VM == 0`）：分配独立 pid（复用 tid），把当前地址空间
+  `clone()` 成快照存入 `address_spaces[child_pid]`；子 Thread 带该 pid。CLONE_VM 线程
+  仍共享父进程当前地址空间。
+- execve：`self.threads.retain(|t| t.pid != exec_pid)` —— 只清调用进程的同进程线程，
+  **保留 fork 出的服务进程**。此前 `threads.clear()` 把它们全杀，导致 PID 1 second-stage
+  持有的 socketpair 对端成孤儿、永久 ppoll。execve 不改变 tid/pid（fork 子进程 re-exec
+  保留身份）。
+
+### 4. 决定性验证：活锁被突破
+
+真实 LineageOS 24 镜像（stage.erofs, `/system/bin init second_stage`）：
+
+| 指标 | 改造前 | 改造后 |
+|---|---|---|
+| 卡点 | 80M 步 ppoll 死循环（last_pc=0x1049704c） | 105.3M 步 bionic abort |
+| pc | 4 个地址严格周期 | 大量新地址快速变化（0x10483c48/0x10013974/0xf78a8...）|
+| 线程 | 单一 t1 ppoll | t1/t4/t5 多进程并行（各自服务逻辑）|
+| rss | 锁定 365MB | 增长到 567MB（加载新代码/数据）|
+
+单测：`fork_child_survives_parent_execve`（跨父 execve 存活、独立地址空间、调度切换
+装载子进程映像 `/system/bin/init` 而非父的 `/program`）。`cargo test --release` **194 单测
++ 集成 + doc 全绿**。
+
+### 5. 下一卡点（诚实）
+
+105.298M 步 t1 执行 bionic `abort()` 序列：
+`write(fd=10) → rt_sigprocmask(135) → getpid(172) → getuid(174) → gettid(178) →
+exit_group(94, 127)`，无 guest 日志（fd 10 的 write 未被识别为 LogSocket）。t4 仍在
+ppoll 那个 `dup` 清 CLOEXEC、execve 关了对端的孤儿 socket。服务 abort 的具体原因尚未
+定位。距 launcher 仍缺： abort 根因 → zygote → SurfaceFlinger → binder 完整 Parcel。
+按「不要无限定位」原则本轮收敛在「活锁已破、多进程已落地」这个确定的里程碑。

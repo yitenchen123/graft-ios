@@ -270,7 +270,7 @@ impl Stat {
 }
 
 /// A guest file descriptor.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Fd {
     /// Captured stdout/stderr — writes append to the VM output buffer.
     Out,
@@ -317,13 +317,13 @@ pub enum Fd {
 }
 
 /// One epoll instance: registered fd -> (event mask, opaque user data).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Epoll {
     entries: BTreeMap<u64, (u32, u64)>,
 }
 
 /// Userspace file-descriptor table, in-memory filesystem and mount table.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GuestFs {
     fds: BTreeMap<u64, Fd>,
     next_fd: u64,
@@ -436,7 +436,7 @@ impl GuestFs {
     }
 
     /// Mount a source (usually the EROFS image) at a guest prefix.
-    pub fn mount(&mut self, prefix: &str, source: Box<dyn FileSource>, readonly: bool) {
+    pub fn mount(&mut self, prefix: &str, source: Arc<dyn FileSource>, readonly: bool) {
         self.mounts.mount(prefix, source, readonly);
     }
 
@@ -1389,7 +1389,7 @@ mod tests {
         src.add_file("/a.so", b"x".to_vec());
         src.add_file("/b.so", b"y".to_vec());
         let mut fs = GuestFs::new();
-        fs.mount("/system", Box::new(src), true);
+        fs.mount("/system", Arc::new(src), true);
         let dir = fs.open_at(AT_FDCWD, "/system", O_RDONLY | O_DIRECTORY);
         assert!(dir >= 3, "dir open failed: {dir}");
         let buf = fs.getdents64(dir as u64, 4096).unwrap();
@@ -1431,7 +1431,7 @@ mod tests {
         let src = crate::vfs::MemSource::new();
         src.add_file("/lib.so", b"ELF".to_vec());
         let mut fs = GuestFs::new();
-        fs.mount("/system", Box::new(src), true);
+        fs.mount("/system", Arc::new(src), true);
         let fd = fs.open("/system/lib.so") as u64;
         assert_eq!(fs.read(fd, 3).unwrap(), b"ELF");
         let mut sink = Vec::new();

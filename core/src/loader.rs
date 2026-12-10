@@ -140,11 +140,11 @@ pub fn boot_from_erofs(image: std::sync::Arc<[u8]>, path: &str) -> Result<Vm, In
     let mut table = crate::vfs::MountTable::new();
     table.mount(
         "/",
-        Box::new(crate::vfs::ErofsSource::new(std::sync::Arc::clone(&image))),
+        std::sync::Arc::new(crate::vfs::ErofsSource::new(std::sync::Arc::clone(&image))),
         true,
     );
     let mut vm = load_from_fs(&table, path)?;
-    vm.fs.mount("/", Box::new(crate::vfs::ErofsSource::new(image)), true);
+    vm.fs.mount("/", std::sync::Arc::new(crate::vfs::ErofsSource::new(image)), true);
     Ok(vm)
 }
 

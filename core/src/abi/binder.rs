@@ -19,6 +19,15 @@ pub struct ServiceManager {
     next: AtomicU32,
 }
 
+impl Clone for ServiceManager {
+    fn clone(&self) -> Self {
+        Self {
+            services: self.services.clone(),
+            next: AtomicU32::new(self.next.load(Ordering::SeqCst)),
+        }
+    }
+}
+
 impl ServiceManager {
     pub fn new() -> Self {
         Self::default()
@@ -66,7 +75,7 @@ pub enum TransactionError {
 }
 
 /// Routes transactions to registered service nodes.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct BinderBus {
     pub services: ServiceManager,
     delivered: Vec<Transaction>,

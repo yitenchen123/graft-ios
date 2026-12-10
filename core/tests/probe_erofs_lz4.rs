@@ -37,7 +37,7 @@ fn guest_reads_compressed_inodes_through_syscalls() {
 
     for name in IMAGES {
         let mut vm = loader::load(elf).expect("ELF load");
-        vm.fs.mount("/", Box::new(ErofsSource::new(load_image(name))), true);
+        vm.fs.mount("/", std::sync::Arc::new(ErofsSource::new(load_image(name))), true);
         vm.run(60_000_000).expect("guest run");
 
         assert_eq!(

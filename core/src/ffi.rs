@@ -386,7 +386,7 @@ pub unsafe extern "C" fn graft_boot_guest(
         linked
             .vm
             .fs
-            .mount("/", Box::new(crate::vfs::ErofsSource::from_vec(data)), true);
+            .mount("/", std::sync::Arc::new(crate::vfs::ErofsSource::from_vec(data)), true);
         linked.vm.exe_path = program.clone();
         entry = linked.vm.cpu.pc;
         linked

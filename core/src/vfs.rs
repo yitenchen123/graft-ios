@@ -65,17 +65,22 @@ pub trait FileSource: std::fmt::Debug + Send + Sync {
 }
 
 /// A mounted source plus the guest prefix it answers for.
-#[derive(Debug)]
+///
+/// The source is an `Arc` so a `MountTable` can be cheaply cloned when a
+/// fork-style child gets an independent address space snapshot: the EROFS
+/// image and other read-only sources are shared, while each process keeps its
+/// own fd table and guest-memory file writes.
+#[derive(Debug, Clone)]
 pub struct Mount {
     /// Normalised mount point, `/` or `/name` (no trailing slash).
     pub prefix: String,
-    pub source: Box<dyn FileSource>,
+    pub source: Arc<dyn FileSource>,
     /// Read-only mounts reject writes with `EROFS`.
     pub readonly: bool,
 }
 
 /// Longest-prefix path resolution over a set of mounts.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct MountTable {
     mounts: Vec<Mount>,
 }
@@ -86,7 +91,7 @@ impl MountTable {
     }
 
     /// Mount `source` at `prefix`. A later mount at the same prefix wins.
-    pub fn mount(&mut self, prefix: &str, source: Box<dyn FileSource>, readonly: bool) {
+    pub fn mount(&mut self, prefix: &str, source: Arc<dyn FileSource>, readonly: bool) {
         let prefix = normalize_prefix(prefix);
         self.mounts.retain(|m| m.prefix != prefix);
         self.mounts.push(Mount { prefix, source, readonly });
@@ -420,8 +425,8 @@ mod tests {
         system.add_file("/etc/hosts", b"system".to_vec());
 
         let mut table = MountTable::new();
-        table.mount("/", Box::new(root), true);
-        table.mount("/system", Box::new(system), true);
+        table.mount("/", Arc::new(root), true);
+        table.mount("/system", Arc::new(system), true);
         assert_eq!(table.len(), 2);
 
         assert_eq!(table.read_at("/etc/hosts", 0, 16).unwrap(), b"root");
@@ -437,7 +442,7 @@ mod tests {
         let src = MemSource::new();
         src.add_file("/init.rc", b"on boot".to_vec());
         let mut table = MountTable::new();
-        table.mount("/system", Box::new(src), true);
+        table.mount("/system", Arc::new(src), true);
         assert_eq!(table.stat("/system").unwrap().kind, NodeKind::Dir);
         assert_eq!(table.read_at("/system/init.rc", 0, 32).unwrap(), b"on boot");
     }

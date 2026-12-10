@@ -16,7 +16,7 @@ fn guest_reads_a_mounted_erofs_image() {
     let image = std::fs::read("tests/fixtures/system-test.erofs").expect("erofs fixture");
 
     let mut vm = loader::load(elf).expect("ELF load");
-    vm.fs.mount("/", Box::new(ErofsSource::from_vec(image)), true);
+    vm.fs.mount("/", std::sync::Arc::new(ErofsSource::from_vec(image)), true);
     vm.run(4_000_000).expect("guest run");
 
     assert_eq!(String::from_utf8_lossy(&vm.output), "fs ok\n");

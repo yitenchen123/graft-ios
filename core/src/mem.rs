@@ -97,7 +97,7 @@ impl Page {
 /// unaligned address for ELF segments; the bytes are copied at the correct
 /// in-page offset. `mmap`/`munmap`/`mprotect` callers still follow the Linux
 /// rule that the address itself is page-aligned.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Memory {
     pages: BTreeMap<u64, Page>,
     /// Lazy `PROT_NONE`/`MAP_NORESERVE` style reservations: `[start, end)` with

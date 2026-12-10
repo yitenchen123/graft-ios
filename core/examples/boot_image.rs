@@ -173,7 +173,7 @@ fn main() {
     linked
         .vm
         .fs
-        .mount("/", Box::new(graft_core::vfs::ErofsSource::from_vec(data)), true);
+        .mount("/", std::sync::Arc::new(graft_core::vfs::ErofsSource::from_vec(data)), true);
     linked.vm.exe_path = program.clone();
 
     // Synthetic files a real Android device gets from a mounted `/vendor`

@@ -3,7 +3,30 @@
 按「挡住启动」→「挡住安卓应用」→「工程化」排序。每一条都写清楚**为什么**挡、**怎么验证**，
 避免下次接着猜。
 
-## 本轮结论（最新·2026-12-09）：execve 补 CLOEXEC 语义；彻底解析 second-stage 活锁根因
+## 本轮结论（最新·2026-12-10）：多进程地址空间落地——突破 ppoll 活锁，guest 推进到 105M 步
+
+**重大进展**：实现 fork 独立地址空间（COW）+ 进程感知的 execve/调度，破解了困扰多轮的
+second-stage ppoll 活锁。真实 LineageOS 24 镜像从「80M 步卡死在单一 ppoll 循环」推进到
+「105M 步多进程并行运行」（t1/t4/t5 各自跑服务逻辑，rss 365MB→567MB，pc 在大量新地址间
+快速变化）。这是从单进程模型到多进程模型的架构级跨越。
+
+**已实现**：
+1. `Memory`/`Fd`/`MountTable`(Arc 化)/`GuestFs`/`BinderBus`/`ServiceManager` 全部可 Clone，
+   抽出 `AddressSpace` 结构（mem/fs/binder/heap/mmap_cursor/exe_path/output）——fork 时共享
+   只读挂载与 socketpair `Arc<Channel>`，COW 私有 fd 表与内存。
+2. `Vm.current_pid` + `address_spaces: BTreeMap<pid, AddressSpace>`；`Thread.pid`。
+   调度器跨进程切换时 take/install 地址空间；同进程（CLONE_VM）线程不换。
+3. fork-style clone（`!CLONE_VM`）分配独立 pid + 地址空间快照；execve 只清同进程线程
+   （`threads.retain(|t| t.pid != exec_pid)`），保留 fork 出的服务进程——这是解活锁的关键。
+4. 单测 `fork_child_survives_parent_execve` 验证子进程跨父 execve 存活、地址空间独立、切换正确。
+
+**验证**：194 单测全绿；真实镜像 105M 步（此前 80M 卡死）。
+
+**下一卡点**：105.3M 步 t1 走 bionic abort 序列（rt_sigprocmask+getpid/getuid/gettid+
+exit_group(127)）后 exit(127)，无 guest 日志。t4 仍在 ppoll 那个孤儿 socket（dup 清 CLOEXEC
+后 execve 关了对端）。需定位 abort 的服务与原因——但按「不要无限定位」本轮收敛。
+
+## 上一轮结论（2026-12-09）：execve 补 CLOEXEC 语义；彻底解析 second-stage 活锁根因
 
 延续「先把未实现的实现了」，本轮针对 execve-fd 生命周期堵头。用带 steps 的 syscall
 trace + GRAFT_PEEK 把因果链走完，得到**一个确定的语义修复**和**一个收敛到架构级的结论**。
