@@ -2835,6 +2835,17 @@ impl Vm {
                 }
                 self.cpu.x[0] = ECHILD as u64;
             }
+            SYS_WAITID => {
+                // waitid(idtype, id, siginfo*, flags). Forged one-shot service
+                // children (see the apexd stub) run and exit in place, so there
+                // is no kernel-level zombie to reap. Match wait4: ECHILD means
+                // "nothing to reap", which bionic's `TEMP_FAILURE_RETRY` treats
+                // as a clean stop (not ENOSYS, which makes the retry loop spin
+                // and init log "waitid failed"). Returning 0 with si_pid==0
+                // instead makes init think it reaped pid 0 and dereference a
+                // bogus status, so ECHILD is the correct answer here.
+                self.cpu.x[0] = ECHILD as u64;
+            }
             _ => {
                 // Unknown syscalls surface ENOSYS rather than aborting, so a
                 // guest can probe optional features and fall back gracefully.
@@ -5538,6 +5549,10 @@ mod tests {
         assert_eq!(syscall(&mut vm, SYS_SIGALTSTACK, [0, 0, 0, 0, 0, 0]), 0);
         // wait4: no reapable zombies in this model -> ECHILD (not ENOSYS).
         assert_eq!(syscall(&mut vm, SYS_WAIT4, [u64::MAX, 0, 0, 0, 0, 0]), ECHILD);
+        // waitid: init's exec-service reaper must see ECHILD (nothing to
+        // reap), not ENOSYS (which spins the retry loop) and not a fake pid-0
+        // reap (which makes it dereference a bogus status).
+        assert_eq!(syscall(&mut vm, SYS_WAITID, [0, 0, 0, 0, 0, 0]), ECHILD);
         // Scheduling / misc queries all succeed harmlessly.
         assert_eq!(syscall(&mut vm, SYS_SCHED_YIELD, [0; 6]), 0);
         assert_eq!(syscall(&mut vm, SYS_GETPRIORITY, [0, 0, 0, 0, 0, 0]), 0);

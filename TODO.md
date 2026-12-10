@@ -3,7 +3,49 @@
 按「挡住启动」→「挡住安卓应用」→「工程化」排序。每一条都写清楚**为什么**挡、**怎么验证**，
 避免下次接着猜。
 
-## 本轮结论（最新·2026-12-10）：多进程地址空间落地——突破 ppoll 活锁，guest 推进到 105M 步
+## 本轮结论（最新·2026-12-10 晚）：apexd reboot 解开 + waitid 实现；卡点推进到 bionic `ReadFdToString` 的 FORTIFY
+
+**决定性进展**：用 `GRAFT_TRACE_SYS` 把 exit(127) 的 abort message（写进 fd 10 / stderr 的
+guest 日志）抓出来，第一次看到 init 自己报告的根因，不再是猜 pc：
+
+```
+Command 'exec_start apexd-bootstrap' ... failed: Could not start exec service:
+    Cannot find '/system/bin/apexd': No such file or directory
+Got shutdown_command 'reboot,bootloader,bootstrap-apexd-failed'
+waitid failed: Function not implemented
+```
+
+**修复 1 — apexd 缺失（`core/examples/boot_image.rs`）**：`stage.erofs` 是裁剪的 first-stage
+ramdisk，`/system/bin` 只有 init，没有 apexd。真实 apexd 靠 device-mapper 挂载 APEX payload，
+而 payload 已在镜像 `/apex/com.android.runtime` 中，合成环境无需真跑该 daemon。注入一个
+856 字节的静态 aarch64 `exit(0)` ELF（`core/tests/fixtures/apexd_stub.elf`，源码内注释）作为
+`/system/bin/apexd`。oneshot service 正常退出 → `reboot_on_failure` 不再触发。
+
+**修复 2 — waitid(258)（`abi/syscalls.rs` + `interp.rs`）**：此前 ENOSYS，init 的 exec-service
+reaper 报 "waitid failed"。实现为 `ECHILD`（与 wait4 一致：子进程就地调度、无僵尸；bionic
+`TEMP_FAILURE_RETRY` 遇 ECHILD 干净停止，ENOSYS 才会自旋）。单测覆盖。
+
+**验证**：`cargo test --release` 194+ 全绿。真实镜像 `bootstrap-apexd-failed` reboot 日志
+**彻底消失**，confirm apexd 修复生效。
+
+**新卡点（已定位到指令级，非本轮引入的回归）**：exit 从 105298014 步前移到 104398880 步，
+原因是绕过 reboot 后 init 走得更深，暴露了一个既有 interpreter bug：
+
+```
+guest output: FORTIFY: read: count 18446744073709551615 > SSIZE_MAX
+```
+
+反汇编 `libbase.so+0x102dc`（`android::base::ReadFdToString`）确认：
+- `102c0: subs x21, x22, x24` = capacity - size → read 的 count
+- `102d0: mov x2, x21` / `102d4: mov x3, #-1`（bufsize 哨兵）/ `102d8: bl __read_chk`
+- `libc.so __read_chk+0x8: tbnz x2,#63` → count 符号位置位即 `__fortify_fatal`
+
+即 **std::string 的 capacity 字段被 interpreter 算成了 u64 级巨大值**，使 `capacity - size`
+为负。这与之前修过的 logical-immediate Rn31 同类，是 interpreter 的算术/符号解码 bug。
+下一步应在 `ReadFdToString` 构造 string 的路径上用 GRAFT_WATCH 盯住 capacity 字段被写的指令。
+距 launcher 仍缺：该 string bug → zygote → SurfaceFlinger → binder 完整 Parcel。
+
+## 上一轮结论（2026-12-10）：多进程地址空间落地——突破 ppoll 活锁，guest 推进到 105M 步
 
 **重大进展**：实现 fork 独立地址空间（COW）+ 进程感知的 execve/调度，破解了困扰多轮的
 second-stage ppoll 活锁。真实 LineageOS 24 镜像从「80M 步卡死在单一 ppoll 循环」推进到

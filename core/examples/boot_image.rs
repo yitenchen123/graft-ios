@@ -276,6 +276,18 @@ tmpfs /mnt tmpfs rw,seclabel,nosuid 0 0
         ));
     }
     linked.vm.fs.add_file("/proc/self/maps", maps.into_bytes());
+    // `exec_start apexd-bootstrap` (init.rc early-init) requires
+    // /system/bin/apexd, which the trimmed first-stage ramdisk does not ship.
+    // A real apexd mounts APEX payloads through device-mapper; in the guest the
+    // payload is already present under /apex from the EROFS image, so that work
+    // is a no-op. Inject a minimal static ELF that just exit(0)s: the oneshot
+    // service is then healthy and init does not fire
+    // `reboot_on_failure reboot,bootloader,bootstrap-apexd-failed`, which is
+    // what was dragging second-stage init into shutdown -> exit(127).
+    linked.vm.fs.add_file(
+        "/system/bin/apexd",
+        include_bytes!("../../core/tests/fixtures/apexd_stub.elf").to_vec(),
+    );
     println!("vm.cpu.tls={:#x} vm.tls={:#x}", linked.vm.cpu.tls, linked.vm.tls);
 
     let mut last_pc = linked.vm.cpu.pc;

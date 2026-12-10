@@ -1416,3 +1416,64 @@ exit_group(94, 127)`，无 guest 日志（fd 10 的 write 未被识别为 LogSoc
 ppoll 那个 `dup` 清 CLOEXEC、execve 关了对端的孤儿 socket。服务 abort 的具体原因尚未
 定位。距 launcher 仍缺： abort 根因 → zygote → SurfaceFlinger → binder 完整 Parcel。
 按「不要无限定位」原则本轮收敛在「活锁已破、多进程已落地」这个确定的里程碑。
+
+## 第二十八节（2026-12-10 晚）：抓到 abort message —— apexd reboot 解开、waitid 实现、卡点定位到 `ReadFdToString` FORTIFY
+
+第二十七节把卡点记为「105.298M 步 bionic abort，无 guest log」。本轮的关键突破是**把 abort
+message 抓出来**：开 `GRAFT_TRACE_SYS` 重跑，`GuestFs::write` 对每条 write 打印 buffer，而
+init 的日志走 fd 10（LogSocket 未解码时不打印，但 fd 10 此刻其实是普通 Out/未识别），
+`write(10) = "..."` 行终于显形。
+
+### 1. 决定性根因（不再是猜 pc）
+
+```
+Command 'exec_start apexd-bootstrap' action=early-init failed: Could not start exec service:
+    Cannot find '/system/bin/apexd': No such file or directory
+Got shutdown_command 'reboot,bootloader,bootstrap-apexd-failed'
+waitid failed: Function not implemented
+init: Reboot start, reason: reboot,bootloader,bootstrap-apexd-failed
+```
+
+exit(127) 不是神秘 abort，是 init 因 apexd-bootstrap 失败主动 reboot → shutdown → exit。
+
+### 2. 修复 1：注入 apexd stub
+
+`dump.erofs` 确认 `stage.erofs`（first-stage ramdisk）/system/bin 只有 init，apexd 在完整镜像
+里但不在裁剪镜像。真实 apexd 用 device-mapper 激活 `/apex/*` payload；guest 里 payload 已在
+EROFS 的 `/apex/com.android.runtime`，该 daemon 的工作是 no-op。注入最小静态 aarch64
+`exit(0)` ELF（`tools` 用 aarch64-linux-gnu-as/ld 生成，856B）作为 `/system/bin/apexd`，
+oneshot service 正常退出，`reboot_on_failure` 不再触发。`GRAFT_TRACE_SYS` 新 trace 里
+`bootstrap-apexd-failed` / `Could not start exec service` 全部消失，确认生效。
+
+### 3. 修复 2：实现 waitid(258)
+
+此前 ENOSYS → "waitid failed"。实现为 ECHILD（与 wait4 语义一致：fork 子进程就地调度，
+无内核僵尸；bionic TEMP_FAILURE_RETRY 遇 ECHILD 干净停止，ENOSYS 才自旋）。A/B 实验证实
+waitid 返回 0 或 ECHILD 都不改变后续卡点，故取语义更正确的 ECHILD。单测纳入
+`signal_and_process_syscalls_are_not_enosys`。
+
+### 4. 新卡点：定位到指令级（既有 bug，非本轮回归）
+
+绕过 reboot 后 guest 多走一步，暴露 `FORTIFY: read: count u64::MAX > SSIZE_MAX`（写进
+stderr → guest output）。这条来自 bionic `__read_chk`（`libc.so+0xb686c`）的
+`tbnz x2,#63`：read 的 count 符号位置位即 `__fortify_fatal`。调用者由 trace 的 lr 链锁定为
+`libbase.so+0x102dc`，`android::base::ReadFdToString`：
+
+```
+102c0: subs x21, x22, x24   ; count = string capacity - size
+102d0: mov  x2, x21
+102d4: mov  x3, #-1         ; bufsize 哨兵
+102d8: bl   __read_chk
+```
+
+count=x21 为负 ⇒ **std::string capacity(x22) 被 interpreter 算成 u64 巨大值**。这是
+interpreter 的算术/符号解码 bug（与已修的 logical-immediate Rn31 同源），需在下轮用
+GRAFT_WATCH 盯住 capacity 字段被写的那条指令。断点工具在当前 pc 匹配方式下未命中该地址，
+但反汇编 + lr 链证据充分。
+
+### 5. 验证与诚实
+
+`cargo test --release` 194+ 全绿。真实镜像 exit 从 105298014 前移到 104398880 步——步数
+「减少」是因为绕开了 reboot 后漫长的 shutdown 循环、更早撞上下一个真实 bug，是进展。
+对照修改前后的 guest output 确认 FORTIFY 修改前不存在，是走更深路径暴露的既有解释器 bug，
+非回归。距 launcher 仍缺：string capacity bug → zygote → SurfaceFlinger → binder 完整 Parcel。

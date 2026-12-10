@@ -145,6 +145,10 @@ pub const SYS_GETRUSAGE: u64 = 165;
 pub const SYS_UMASK: u64 = 166;
 pub const SYS_SYSINFO: u64 = 179;
 pub const SYS_WAIT4: u64 = 260;
+/// `waitid(idtype, id, siginfo*, flags)` — init's `Service::Start()` uses this
+/// to reap a oneshot exec service. Returning ENOSYS makes init log
+/// "waitid failed: Function not implemented" and treat the service as broken.
+pub const SYS_WAITID: u64 = 258;
 pub const SYS_PRLIMIT64: u64 = 261;
 pub const SYS_STATX: u64 = 291;
 
