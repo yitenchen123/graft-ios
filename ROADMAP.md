@@ -9,6 +9,21 @@
 
 ---
 
+## 最新进展（2026-12-11）：真实 Android 17 镜像跑满 250M 步无重启
+
+用 `GRAFT_TRACE_SYS` 抓 guest 的 `write(10)` 原文日志（不再盲猜 pc），逐条清掉 init 启动链：
+补齐 `setpgid`/`setgroups`/`setuid` 等进程组与凭据 syscall 族、注入 ueventd stub、
+覆盖 apexd.rc 给服务加显式 seclabel 绕过 getcon 失败、修正 open_at 覆盖语义。
+
+**结果**：`bootstrap-apexd-failed` reboot 链彻底清除；apexd-bootstrap + ueventd 稳定启动；
+真实 LineageOS 24 镜像跑满 **250,000,000 步预算无 exit / 无 reboot / 无 FATAL**（历史最好，
+此前 105M 步必 reboot）。194 单测 + 集成 + doc 全绿，CI 两项全 success。
+详见 [TODO.md](TODO.md) 顶部「本轮结论」与 commit `a5fc00e`。
+
+**下一堵墙**：zygote / system_server 启动（需更完整 binder Parcel + 更多 syscall）。
+
+---
+
 ## 一、锁定决策
 
 | 维度 | 决策 |
