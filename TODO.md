@@ -3,7 +3,51 @@
 按「挡住启动」→「挡住安卓应用」→「工程化」排序。每一条都写清楚**为什么**挡、**怎么验证**，
 避免下次接着猜。
 
-## 本轮结论（最新·2026-12-11）：用 syscall trace 抓出真实卡点链，从 105M 步推进到 109M 步
+## 本轮结论（最新·2026-12-11 晚）：waitid 号+语义双错——init 停在 epoll 不推进 action queue
+
+**现象**：上一轮 250M 步稳定运行但只启动 apexd-bootstrap + ueventd，`on init`/`late-init`/
+zygote 从未推进。日志停在 `exec_start apexd-bootstrap ... succeeded`，之后 init 主线程就是
+`epoll_pwait(timeout=-1)` 空转，141M 步再无新日志。guest 日志里残留
+`waitid failed: Function not implemented`。
+
+**根因（反汇编 init 确认，非猜测）**：
+1. **系统调用号错**：asm-generic/aarch64 `__NR_waitid == 95`，代码却写成 `258`（258 是未分配
+   空洞）。trace7 全程没有一次 syscall 258，但 guest 报 waitid failed——bionic 实际发的是 95，
+   落到默认 ENOSYS 分支。上一轮"实现 waitid=258"完全打偏。
+2. **返回语义错**：反汇编 init 调用点 `0x110ea4 bl waitid; 0x110ea8 cmn w0,#1`：
+   - 返回 -1 → 只对 EINTR 重试，其余 errno（含 ECHILD）走失败分支打印 "waitid failed"；
+   - 返回 0 → 读 `siginfo.si_pid`(+16)，为 0 则跳 `0x111740` 正常"无可 reap 子进程"路径。
+   所以正确返回是 **0 + 清零 siginfo**，不是 ECHILD（原注释的判断写反了）。
+
+**修复**：`SYS_WAITID` 改 95；interp 分支返回 0 并清零 siginfo 头 32 字节；单测同步改断言
+（含 si_pid==0 校验）。
+
+**本轮其它确凿修复（trace 原文逐条确认）**：
+- `setrlimit`（164）/ `symlinkat`（36）未实现 → early-init 三条 warning，补成 no-op 成功。
+  重跑后 symlink/setrlimit/waitid 三类 warning 全部归零。
+- **`prop_area` trie 从未真正实现**：`build_prop_area()` 只生成空 trie，`__system_property_get`
+  全部 miss → init 报 `property 'ro.zygote' doesn't exist`，无法 import `init.${ro.zygote}.rc`
+  → zygote 服务定义从未加载。本轮按 bionic `prop_area.cpp` / `prop_info.h` 实现完整 trie
+  序列化（`build_prop_area_with`）：prop_trie_node(20B)+prop_info(96B,serial=len<<24)，
+  按 `.` 分层 + 每层 BST（cmp_prop_name 先比长度再 memcmp）。加自测用 bionic 同款遍历
+  算法读回验证（调试中发现两处方向 bug：长度比较方向 + BST 左右方向，均已修正）。
+  预置 `ro.zygote=zygote64_32`，重跑后该报错归零，`init.zygote64_32.rc` 成功 import。
+- boot_image 另加 init.rc overlay：展开 `${ro.zygote}`、注释掉 `perform_apex_config`
+  （apexd stub 无真 APEX，该 builtin 会死等）作为双保险。
+
+**当前卡点（未解决，需下一轮专攻）**：property trie / 3 个 syscall 都对了，系统稳定跑满
+200M 步无 exit/reboot/FATAL，但 init **仍只 processing `SetupCgroups` + `early-init`**，
+`on init`/`late-init`/zygote 未推进。t2/t3 卡在 `epoll_pwait(fd=0x314/0x319, timeout=-1)`。
+已排除：waitid、ro.zygote、perform_apex_config、property ACK（err=0 非致命）。
+下一步方向：反汇编 init.cpp SecondStageMain 的 action queue 逻辑，确认为何 `on init`
+没被 queue；或 property service socket 的 trigger 通知机制（on property: 未激活）。
+**别再单点猜 pc，先确认 action queue 状态。**
+
+**验证**：`cargo test --release --all-targets` 全绿（194 单测 + example trie 自测 + 集成 + doc）。
+
+---
+
+## 上一轮结论（2026-12-11）：用 syscall trace 抓出真实卡点链，从 105M 步推进到 109M 步
 
 **方法突破**：之前靠猜 pc / 帧链定位 SELinux，效率低。本轮用 `GRAFT_TRACE_SYS` 把 guest
 write(fd 10) 的日志原文 dump 出来（`interp.rs:1969` 会 inline 打印 write 内容），第一次直接

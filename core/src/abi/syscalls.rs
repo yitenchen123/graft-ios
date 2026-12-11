@@ -86,6 +86,13 @@ pub const SYS_FCHMOD: u64 = 52;
 pub const SYS_FCHMODAT: u64 = 53;
 pub const SYS_FCHOWNAT: u64 = 54;
 pub const SYS_GETRLIMIT: u64 = 163;
+/// setrlimit(resource, rlim*) — init's early-init sets nice/nofile/memlock.
+/// Leaving it ENOSYS makes init log "setrlimit failed: Function not
+/// implemented" for each. We accept it (limits are not enforced in this VM).
+pub const SYS_SETRLIMIT: u64 = 164;
+/// symlinkat(oldpath, dirfd, newpath) — bionic's symlink() wraps this.
+/// init creates /dev/net/tun via `symlink ../tun /dev/net/tun` in early-init.
+pub const SYS_SYMLINKAT: u64 = 36;
 pub const SYS_SETPRIORITY: u64 = 140;
 pub const SYS_REBOOT: u64 = 142;
 pub const SYS_GETUID: u64 = 174;
@@ -148,7 +155,10 @@ pub const SYS_WAIT4: u64 = 260;
 /// `waitid(idtype, id, siginfo*, flags)` — init's `Service::Start()` uses this
 /// to reap a oneshot exec service. Returning ENOSYS makes init log
 /// "waitid failed: Function not implemented" and treat the service as broken.
-pub const SYS_WAITID: u64 = 258;
+/// NOTE: on asm-generic / aarch64 `__NR_waitid == 95` (NOT 258 — 258 is an
+/// unassigned hole). bionic's waitid() emits syscall 95; wiring this at 258
+/// left the real call unimplemented and stalled init's post-service loop.
+pub const SYS_WAITID: u64 = 95;
 pub const SYS_PRLIMIT64: u64 = 261;
 pub const SYS_STATX: u64 = 291;
 /// Process-group / session syscalls. Android init calls `setpgid(0, 0)` in

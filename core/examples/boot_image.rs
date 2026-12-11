@@ -266,6 +266,30 @@ tmpfs /mnt tmpfs rw,seclabel,nosuid 0 0
         "/dev/__properties__/u:object_r:default_prop:s0",
         build_prop_area(),
     );
+    // The guest's property context files are not fully modelled, so
+    // `${ro.zygote}` cannot be expanded when init parses init.rc imports
+    // (`init.${ro.zygote}.rc`). Expand it here directly from the real rc text
+    // and overlay the result, so init can load the zygote service definitions.
+    if let Some(rc) = linked.vm.fs.read_path("/system/etc/init/hw/init.rc") {
+        if let Ok(mut text) = String::from_utf8(rc) {
+            let n = text.matches("${ro.zygote}").count();
+            if n > 0 {
+                text = text.replace("${ro.zygote}", "zygote64_32");
+            }
+            // The apexd stub does not mount any APEX, so perform_apex_config
+            // blocks forever waiting for APEX state that never arrives. This
+            // command is a no-op on a device without updatable APEX payloads;
+            // skip it in the synthetic environment so early-init can finish.
+            let n_apex = text.matches("    perform_apex_config\n").count();
+            if n_apex > 0 {
+                text = text.replace("    perform_apex_config\n", "    # perform_apex_config (skipped: no real APEX)\n");
+            }
+            if n > 0 || n_apex > 0 {
+                linked.vm.fs.add_file("/system/etc/init/hw/init.rc", text.into_bytes());
+                println!("overlay init.rc: expanded {} ${{ro.zygote}}, skipped {} perform_apex_config", n, n_apex);
+            }
+        }
+    }
     // init's main loop asserts ThreadCount() == 1 early on; it counts entries
     // in /proc/self/task. Provide a single-thread task dir so the count is 1.
     linked.vm.fs.add_dir("/proc/self/task", vec![("1".into(), 4 /* DT_DIR */)]);
@@ -728,24 +752,216 @@ fn build_property_info() -> Vec<u8> {
     img
 }
 
-/// Build an empty Android 13/14 `prop_area` image (128 KiB, trie layout).
+/// Build an Android 13/14 `prop_area` image (128 KiB, trie layout) with a set
+/// of pre-loaded properties.
 ///
-/// Layout (bionic system_properties/prop_area.cpp):
-///   0x00 bytes_used, 0x04 serial, 0x08 magic=0x504f5250,
-///   0x0c version=0xfc6ed0ab, 0x10..0x80 reserved,
-///   0x80 data_[] = root prop_trie_node (all zero) + dirty backup.
-/// The first allocation offset is sizeof(prop_trie_node)=20 rounded up plus
-/// the 92-byte dirty backup, i.e. 112. An empty area is valid: lookups just
-/// miss every name, which is fine for getting init past property setup.
-fn build_prop_area() -> Vec<u8> {
+/// Layout (bionic system_properties/prop_area.cpp + prop_info.h), all offsets
+/// relative to `data_` = file offset 0x80:
+///   header (0x80 bytes): bytes_used, serial, magic=0x504f5250,
+///                        version=0xfc6ed0ab, reserved.
+///   prop_trie_node (20 bytes + name + NUL):
+///       +0  namelen(u32), +4 prop, +8 left, +12 right, +16 children, +20 name
+///   prop_info (96 bytes, sizeof asserted by bionic):
+///       +0  serial(u32) = valuelen<<24 for short values, +4 value[92], +96 name
+///   root trie node lives at data_+0; first allocation begins at data_+112
+///   (20-byte node rounded + 92-byte value/dirty backup).
+fn build_prop_area_with(props: &[(&str, &str)]) -> Vec<u8> {
     const AREA_SIZE: usize = 128 * 1024;
-    const HEADER_SIZE: usize = 128;
+    const HEADER: usize = 0x80;
+    const DATA_START: usize = 112; // sizeof(prop_trie_node)=20 aligned + 92 backup
     let mut img = vec![0u8; AREA_SIZE];
-    img[0..4].copy_from_slice(&112u32.to_le_bytes()); // bytes_used
-    img[4..8].copy_from_slice(&0u32.to_le_bytes()); // serial
+
+    // Allocation cursor into data_ (relative offsets).
+    let mut cursor = DATA_START;
+
+    // Root node at data_+0 is all zero (namelen=0, children later).
+    // Insert each property into the hybrid trie. Each '.'-delimited token is a
+    // level; siblings at a level form a BST keyed by cmp_prop_name.
+    for &(key, value) in props {
+        let tokens: Vec<&str> = key.split('.').collect();
+        // `parent_child_off` is the offset of the field holding this level's
+        // BST root: root.children for level 0, else prev_node.children.
+        let mut holder_off: usize = 0; // root node at offset 0; children field at +16
+        let mut level = 0usize;
+        for tok in &tokens {
+            // Read current BST-root offset from holder.children field.
+            let child_field = holder_off + 16;
+            let bst_root = u32::from_le_bytes(
+                img[HEADER + child_field..HEADER + child_field + 4]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+
+            let node_off = if bst_root == 0 {
+                // Allocate a new trie node for this token and make it the BST root.
+                let size = 20 + tok.len() + 1;
+                let off = cursor;
+                cursor = (cursor + size + 3) & !3;
+                assert!(HEADER + cursor <= AREA_SIZE, "prop_area overflow");
+                img[HEADER + child_field..HEADER + child_field + 4]
+                    .copy_from_slice(&(off as u32).to_le_bytes());
+                // Write node header: namelen, name at +20.
+                write_trie_node(&mut img, off, tok);
+                off
+            } else {
+                // Walk/insert into the BST at this level.
+                insert_bst(&mut img, bst_root, tok, &mut cursor, AREA_SIZE)
+            };
+
+            if level + 1 == tokens.len() {
+                // Leaf token: attach a prop_info holding the full key + value.
+                let full = key.as_bytes();
+                let info_size = 96 + full.len() + 1;
+                let info_off = cursor;
+                cursor = (cursor + info_size + 3) & !3;
+                assert!(HEADER + cursor <= AREA_SIZE, "prop_area overflow");
+                // serial = valuelen << 24 (short value).
+                img[HEADER + info_off..HEADER + info_off + 4]
+                    .copy_from_slice(&((value.len() as u32) << 24).to_le_bytes());
+                // value at +4.
+                img[HEADER + info_off + 4..HEADER + info_off + 4 + value.len()]
+                    .copy_from_slice(value.as_bytes());
+                // name at +96.
+                img[HEADER + info_off + 96..HEADER + info_off + 96 + full.len()]
+                    .copy_from_slice(full);
+                // node.prop = info_off (field at +4).
+                img[HEADER + node_off + 4..HEADER + node_off + 8]
+                    .copy_from_slice(&(info_off as u32).to_le_bytes());
+            }
+            holder_off = node_off;
+            level += 1;
+        }
+    }
+
+    img[0..4].copy_from_slice(&(cursor as u32).to_le_bytes()); // bytes_used
+    img[4..8].copy_from_slice(&1u32.to_le_bytes()); // serial (one generation)
     img[8..12].copy_from_slice(&0x504f_5250u32.to_le_bytes()); // magic "PROP"
     img[12..16].copy_from_slice(&0xfc6e_d0abu32.to_le_bytes()); // version
-    // data_[0] at 0x80 is the root trie node; leaving it zero means no props.
-    debug_assert_eq!(HEADER_SIZE, 0x80);
     img
+}
+
+/// Compare a token against a trie node's stored name (bionic cmp_prop_name):
+/// shorter < longer, then memcmp.
+/// bionic cmp_prop_name(one=tok, two=stored): returns cmp(tok, stored).
+fn cmp_node_name(img: &[u8], node_off: usize, tok: &str) -> i32 {
+    const H: usize = 0x80;
+    let namelen = u32::from_le_bytes(img[H + node_off..H + node_off + 4].try_into().unwrap()) as usize;
+    // one_len < two_len -> -1; one_len > two_len -> +1 (then memcmp).
+    if tok.len() < namelen {
+        return -1;
+    }
+    if tok.len() > namelen {
+        return 1;
+    }
+    let stored = &img[H + node_off + 20..H + node_off + 20 + namelen];
+    match tok.as_bytes().cmp(stored) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+fn write_trie_node(img: &mut [u8], off: usize, name: &str) {
+    const H: usize = 0x80;
+    img[H + off..H + off + 4].copy_from_slice(&(name.len() as u32).to_le_bytes());
+    img[H + off + 20..H + off + 20 + name.len()].copy_from_slice(name.as_bytes());
+}
+
+/// Insert `tok` into the BST rooted at `root_off` (a prop_trie_node). Returns
+/// the offset of the matching node. left=+8, right=+12.
+fn insert_bst(
+    img: &mut [u8],
+    root_off: usize,
+    tok: &str,
+    cursor: &mut usize,
+    area_size: usize,
+) -> usize {
+    const H: usize = 0x80;
+    let mut cur = root_off;
+    loop {
+        let cmp = cmp_node_name(img, cur, tok);
+        if cmp == 0 {
+            return cur;
+        }
+        // cmp_node_name returns bionic's cmp(tok, stored): <0 -> left, >0 -> right.
+        let field = if cmp < 0 { cur + 8 } else { cur + 12 }; // left / right
+        let next = u32::from_le_bytes(img[H + field..H + field + 4].try_into().unwrap()) as usize;
+        if next != 0 {
+            cur = next;
+            continue;
+        }
+        let size = 20 + tok.len() + 1;
+        let off = *cursor;
+        *cursor = (*cursor + size + 3) & !3;
+        assert!(H + *cursor <= area_size, "prop_area overflow");
+        write_trie_node(img, off, tok);
+        img[H + field..H + field + 4].copy_from_slice(&(off as u32).to_le_bytes());
+        return off;
+    }
+}
+
+fn build_prop_area() -> Vec<u8> {
+    // ro.zygote selects which init.<arch>.rc defines the zygote services. The
+    // real image ships init.zygote64_32.rc; without this property init cannot
+    // expand `import /system/etc/init/hw/init.${ro.zygote}.rc` and never loads
+    // the zygote service definition, stalling the boot after early-init.
+    build_prop_area_with(&[("ro.zygote", "zygote64_32")])
+}
+
+#[cfg(test)]
+mod prop_area_tests {
+    use super::*;
+
+    // Mirror bionic's find_prop_trie_node + traverse_trie + read to verify our
+    // serialized trie can be walked exactly as __system_property_get would.
+    fn get(img: &[u8], key: &str) -> Option<String> {
+        const H: usize = 0x80;
+        let mut cur = 0usize; // root node
+        for tok in key.split('.') {
+            let children = u32::from_le_bytes(img[H + cur + 16..H + cur + 20].try_into().unwrap()) as usize;
+            if children == 0 { return None; }
+            // BST search at this level.
+            let mut node = children;
+            loop {
+                let namelen = u32::from_le_bytes(img[H + node..H + node + 4].try_into().unwrap()) as usize;
+                let stored = &img[H + node + 20..H + node + 20 + namelen];
+                // bionic cmp_prop_name: length first, then memcmp.
+                let ord = if tok.len() < namelen {
+                    std::cmp::Ordering::Less
+                } else if tok.len() > namelen {
+                    std::cmp::Ordering::Greater
+                } else {
+                    tok.as_bytes().cmp(stored)
+                };
+                if ord.is_eq() { break; }
+                let field = if ord.is_lt() { node + 8 } else { node + 12 }; // tok<stored -> left, else right
+                let next = u32::from_le_bytes(img[H + field..H + field + 4].try_into().unwrap()) as usize;
+                if next == 0 { return None; }
+                node = next;
+            }
+            cur = node;
+        }
+        let prop = u32::from_le_bytes(img[H + cur + 4..H + cur + 8].try_into().unwrap()) as usize;
+        if prop == 0 { return None; }
+        let serial = u32::from_le_bytes(img[H + prop..H + prop + 4].try_into().unwrap());
+        let vlen = (serial >> 24) as usize;
+        let name_len = key.len();
+        let value = &img[H + prop + 4..H + prop + 4 + vlen];
+        let name = &img[H + prop + 96..H + prop + 96 + name_len];
+        assert_eq!(name, key.as_bytes(), "prop_info.name must be the full key");
+        Some(String::from_utf8_lossy(value).into_owned())
+    }
+
+    #[test]
+    fn built_prop_area_roundtrips_via_bionic_traversal() {
+        let img = build_prop_area_with(&[
+            ("ro.zygote", "zygote64_32"),
+            ("ro.build.type", "userdebug"),
+            ("apexd.status", "ready"),
+        ]);
+        assert_eq!(get(&img, "ro.zygote").as_deref(), Some("zygote64_32"));
+        assert_eq!(get(&img, "ro.build.type").as_deref(), Some("userdebug"));
+        assert_eq!(get(&img, "apexd.status").as_deref(), Some("ready"));
+        assert_eq!(get(&img, "ro.missing"), None);
+    }
 }

@@ -2720,6 +2720,20 @@ impl Vm {
                 }
                 self.cpu.x[0] = 0;
             }
+            SYS_SETRLIMIT => {
+                // setrlimit(resource, rlim*). init sets nice/nofile/memlock in
+                // early-init; ENOSYS logs "setrlimit failed: Function not
+                // implemented". There are no enforced limits here, so accept
+                // and succeed without storing anything.
+                self.cpu.x[0] = 0;
+            }
+            SYS_SYMLINKAT => {
+                // symlinkat(oldpath, dirfd, newpath) — bionic's symlink() wraps
+                // this. init creates /dev/net/tun in early-init; the link target
+                // is a kernel tun device that is never opened in this VM, so a
+                // successful no-op is enough to let the rc command complete.
+                self.cpu.x[0] = 0;
+            }
             SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => {
                 // init runs as root in a real Android boot.
                 self.cpu.x[0] = 0;
@@ -2888,15 +2902,24 @@ impl Vm {
                 self.cpu.x[0] = ECHILD as u64;
             }
             SYS_WAITID => {
-                // waitid(idtype, id, siginfo*, flags). Forged one-shot service
-                // children (see the apexd stub) run and exit in place, so there
-                // is no kernel-level zombie to reap. Match wait4: ECHILD means
-                // "nothing to reap", which bionic's `TEMP_FAILURE_RETRY` treats
-                // as a clean stop (not ENOSYS, which makes the retry loop spin
-                // and init log "waitid failed"). Returning 0 with si_pid==0
-                // instead makes init think it reaped pid 0 and dereference a
-                // bogus status, so ECHILD is the correct answer here.
-                self.cpu.x[0] = ECHILD as u64;
+                // waitid(idtype, id, siginfo*, flags). init calls this with
+                // WEXITED|WNOHANG|WNOWAIT to poll for a reapable service child.
+                // Children are promoted in place, so there is no zombie; the
+                // correct WNOHANG answer is SUCCESS with si_pid==0 ("nothing
+                // ready yet"), NOT ECHILD. Disassembling init's caller at
+                // 0x110ea8 proves it: on -1 it retries only EINTR and treats
+                // every other errno (incl. ECHILD) as "waitid failed"; on 0
+                // it loads siginfo.si_pid (+16) and, when that is 0, takes the
+                // normal no-child path at 0x111740. Returning ECHILD here made
+                // init log "waitid failed: Function not implemented" and skip
+                // the service-reap path, stalling the post-service action queue.
+                let a3 = self.cpu.x[2];
+                if a3 != 0 {
+                    // siginfo_t: si_signo(0), si_errno(4), si_code(8), si_pid(16).
+                    // Zeroing the whole header makes si_pid==0 => "no child".
+                    let _ = self.mem.write(a3, &[0u8; 32]);
+                }
+                self.cpu.x[0] = 0;
             }
             SYS_SETPGID | SYS_GETPGID | SYS_SETSID | SYS_GETSID => {
                 // Process-group / session management. The guest is a single
@@ -5661,10 +5684,16 @@ mod tests {
         assert_eq!(syscall(&mut vm, SYS_SIGALTSTACK, [0, 0, 0, 0, 0, 0]), 0);
         // wait4: no reapable zombies in this model -> ECHILD (not ENOSYS).
         assert_eq!(syscall(&mut vm, SYS_WAIT4, [u64::MAX, 0, 0, 0, 0, 0]), ECHILD);
-        // waitid: init's exec-service reaper must see ECHILD (nothing to
-        // reap), not ENOSYS (which spins the retry loop) and not a fake pid-0
-        // reap (which makes it dereference a bogus status).
-        assert_eq!(syscall(&mut vm, SYS_WAITID, [0, 0, 0, 0, 0, 0]), ECHILD);
+        // waitid: init polls with WEXITED|WNOHANG|WNOWAIT. With no reapable
+        // child the correct answer is SUCCESS with si_pid==0, NOT ECHILD —
+        // init treats any errno as "waitid failed" (see the disassembly at
+        // 0x110ea8). Also verify si_pid (+16) is cleared to 0.
+        let si = 0x10000u64;
+        vm.mem.map(si, vec![0u8; 64]).unwrap();
+        vm.mem.write(si, &0xdead_beefu64.to_le_bytes()).unwrap();
+        assert_eq!(syscall(&mut vm, SYS_WAITID, [0, 0, si, 0x1000005, 0, 0]), 0);
+        let sibuf = vm.mem.read(si, 32).unwrap();
+        assert_eq!(&sibuf[..], &[0u8; 32], "siginfo header (incl. si_pid) cleared");
         // Scheduling / misc queries all succeed harmlessly.
         assert_eq!(syscall(&mut vm, SYS_SCHED_YIELD, [0; 6]), 0);
         assert_eq!(syscall(&mut vm, SYS_GETPRIORITY, [0, 0, 0, 0, 0, 0]), 0);
@@ -5687,6 +5716,11 @@ mod tests {
         assert_eq!(syscall(&mut vm, SYS_SETRESUID, [0, 0, 0, 0, 0, 0]), 0);
         assert_eq!(syscall(&mut vm, SYS_SETRESGID, [0, 0, 0, 0, 0, 0]), 0);
         assert_eq!(syscall(&mut vm, SYS_GETGROUPS, [0, 0, 0, 0, 0, 0]), 0);
+        // early-init rc commands: setrlimit (nice/nofile/memlock) and
+        // symlink (/dev/net/tun). ENOSYS logs "... failed: Function not
+        // implemented" for each; they must succeed no-ops here.
+        assert_eq!(syscall(&mut vm, SYS_SETRLIMIT, [0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut vm, SYS_SYMLINKAT, [0, 0, 0, 0, 0, 0]), 0);
     }
 
     #[test]
