@@ -257,6 +257,18 @@ pub struct Vm {
     /// the live address space above. Threads of the same process (CLONE_VM)
     /// share the live space and are not swapped.
     pub address_spaces: std::collections::BTreeMap<u64, AddressSpace>,
+    /// Reapable dead children, keyed by PID, value is the raw exit code.
+    ///
+    /// A fork-style service child (apexd-bootstrap, ueventd, ...) that exits
+    /// leaves an entry here until PID 1 reaps it with wait4/waitid. Without
+    /// this, exec services are never observed to exit and init's
+    /// `Service::is_exec_service_running()` stays true forever, which blocks
+    /// `ExecuteOneCommand()` and stalls the entire action queue after early-init.
+    pub zombies: std::collections::BTreeMap<u64, i32>,
+    /// Shared channel behind every signalfd. A forked child's exit() pushes a
+    /// SIGCHLD siginfo here so PID 1's signalfd becomes readable and init runs
+    /// ReapAnyOutstandingChildren -> wait4 -> Service::Reap -> UnSetExec().
+    pub sigchld_channel: std::sync::Arc<crate::abi::syscalls::Channel>,
 }
 
 impl Default for Vm {
@@ -295,6 +307,8 @@ impl Vm {
             binder: crate::abi::binder::BinderBus::new(),
             current_pid: 1,
             address_spaces: std::collections::BTreeMap::new(),
+            zombies: std::collections::BTreeMap::new(),
+            sigchld_channel: crate::abi::syscalls::Channel::new(),
         }
     }
 
@@ -488,8 +502,31 @@ impl Vm {
                 let next = self.threads.remove(idx);
                 let prev_pid = self.current_pid;
                 if next.pid != prev_pid {
-                    // The outgoing process has no runnable threads left: drop
-                    // its (now dead) address space and load the next process.
+                    // The outgoing process has no runnable threads left. If it
+                    // is a forked child (not PID 1 / init), leave a zombie so
+                    // its parent can reap it via wait4/waitid. Android init's
+                    // exec services (apexd-bootstrap, ueventd, ...) are
+                    // fork+exec'd and reaped this way; without a zombie the
+                    // service is never observed to exit, is_exec_service_running()
+                    // stays true, and the whole action queue stalls.
+                    if prev_pid != 1 {
+                        if std::env::var_os("GRAFT_WAIT_DIAG").is_some() {
+                            eprintln!("[WAIT-DIAG] zombie pid={prev_pid} code={code} step={}", self.steps);
+                        }
+                        self.zombies.insert(prev_pid, code);
+                        // Wake PID 1's signalfd with a SIGCHLD siginfo so its
+                        // epoll loop runs ReapAnyOutstandingChildren(). Without
+                        // this the zombie is never reaped and the exec-service
+                        // gate (is_exec_service_running) never clears.
+                        // struct signalfd_siginfo (128 bytes): ssi_signo @0,
+                        // ssi_code @8, ssi_pid @12, ssi_status @40.
+                        let mut siginfo = [0u8; 128];
+                        siginfo[0..4].copy_from_slice(&17u32.to_le_bytes()); // SIGCHLD
+                        siginfo[8..12].copy_from_slice(&1u32.to_le_bytes()); // CLD_EXITED
+                        siginfo[12..16].copy_from_slice(&(prev_pid as u32).to_le_bytes());
+                        siginfo[40..44].copy_from_slice(&(code as u32).to_le_bytes());
+                        self.sigchld_channel.push(&siginfo);
+                    }
                     self.address_spaces.remove(&prev_pid);
                     if let Some(incoming) = self.address_spaces.remove(&next.pid) {
                         self.install_address_space(incoming);
@@ -2231,7 +2268,10 @@ impl Vm {
                 self.cpu.x[0] = self.fs.eventfd2() as u64;
             }
             SYS_SIGNALFD4 => {
-                self.cpu.x[0] = self.fs.signalfd4() as u64;
+                // All signalfds share the VM-wide channel so a child exit can
+                // wake PID 1 regardless of which address space is live.
+                let ch = std::sync::Arc::clone(&self.sigchld_channel);
+                self.cpu.x[0] = self.fs.signalfd4_with(ch) as u64;
             }
             SYS_EPOLL_CREATE1 => {
                 // epoll_create1(flags); EPOLL_CLOEXEC = 0x80000.
@@ -2525,6 +2565,11 @@ impl Vm {
                 }
             }
             SYS_EXECVE => {
+                if std::env::var_os("GRAFT_EXEC_DIAG").is_some() {
+                    let dp = self.read_cstring(a0).unwrap_or_default();
+                    eprintln!("[EXEC-DIAG] pid={} tid={} path={:?} step={}",
+                        self.current_pid, self.current_tid, dp, self.steps);
+                }
                 // execve(path, argv, envp): replace the process image. On
                 // success sys_execve swaps in a fresh CPU (new pc/sp/tls), so
                 // execution continues at the new entry point; the x0 write
@@ -2896,36 +2941,96 @@ impl Vm {
                 }
             }
             SYS_WAIT4 => {
-                // Children are promoted in place rather than left as reapable
-                // zombies, so there is never a child to wait for. ECHILD is the
-                // correct Linux answer and, crucially, does not make bionic's
-                // waitpid retry loop spin on ENOSYS. If a status pointer was
-                // supplied, zero it so a caller that ignores the error sees a
-                // consistent value.
-                if a3 != 0 {
-                    let _ = self.mem.write(a3, &0u32.to_le_bytes());
+                if std::env::var_os("GRAFT_WAIT_DIAG").is_some() {
+                    eprintln!("[WAIT-DIAG] wait4(pid={}, opt={:#x}) zombies={:?} step={}",
+                        a0 as i64, a2, self.zombies.keys().collect::<Vec<_>>(), self.steps);
                 }
-                self.cpu.x[0] = ECHILD as u64;
+                // wait4(pid, status, options, rusage). Reap a matching dead
+                // fork child from the zombie table. Android init reaps every
+                // service (including one-shot exec services like apexd-bootstrap)
+                // via waitpid(-1, &status, WNOHANG); without a real status the
+                // service is never observed to exit and the action queue stalls.
+                // NOTE: status goes to a1 (the `status` arg); a3 is `rusage`.
+                let wanted = a0 as i64; // >0 = specific pid, -1 = any child
+                let wnohang = a2 & 1 != 0;
+                let hit = self
+                    .zombies
+                    .iter()
+                    .find(|(pid, _)| wanted <= 0 || **pid as i64 == wanted)
+                    .map(|(pid, code)| (*pid, *code));
+                match hit {
+                    Some((pid, code)) => {
+                        if a1 != 0 {
+                            // WIFEXITED(status): exit code in bits 8..15.
+                            let status = ((code as u32 & 0xff) << 8).to_le_bytes();
+                            let _ = self.mem.write(a1, &status);
+                        }
+                        if a3 != 0 {
+                            let _ = self.mem.write(a3, &[0u8; 144]);
+                        }
+                        self.zombies.remove(&pid);
+                        self.cpu.x[0] = pid;
+                    }
+                    None => {
+                        if a1 != 0 {
+                            let _ = self.mem.write(a1, &0u32.to_le_bytes());
+                        }
+                        // WNOHANG with no reapable child returns 0 (not ECHILD);
+                        // a blocking wait with no children returns ECHILD.
+                        self.cpu.x[0] = if wnohang { 0 } else { ECHILD as u64 };
+                    }
+                }
             }
             SYS_WAITID => {
+                if std::env::var_os("GRAFT_WAIT_DIAG").is_some() {
+                    eprintln!("[WAIT-DIAG] waitid(type={}, id={}, flags={:#x}) zombies={:?} step={}",
+                        a0, a1, a3, self.zombies.keys().collect::<Vec<_>>(), self.steps);
+                }
                 // waitid(idtype, id, siginfo*, flags). init calls this with
                 // WEXITED|WNOHANG|WNOWAIT to poll for a reapable service child.
-                // Children are promoted in place, so there is no zombie; the
-                // correct WNOHANG answer is SUCCESS with si_pid==0 ("nothing
-                // ready yet"), NOT ECHILD. Disassembling init's caller at
-                // 0x110ea8 proves it: on -1 it retries only EINTR and treats
-                // every other errno (incl. ECHILD) as "waitid failed"; on 0
-                // it loads siginfo.si_pid (+16) and, when that is 0, takes the
-                // normal no-child path at 0x111740. Returning ECHILD here made
-                // init log "waitid failed: Function not implemented" and skip
-                // the service-reap path, stalling the post-service action queue.
-                let a3 = self.cpu.x[2];
-                if a3 != 0 {
-                    // siginfo_t: si_signo(0), si_errno(4), si_code(8), si_pid(16).
-                    // Zeroing the whole header makes si_pid==0 => "no child".
-                    let _ = self.mem.write(a3, &[0u8; 32]);
+                // Return SUCCESS with a real si_pid when a zombie is available
+                // so init enters Service::Reap() -> UnSetExec(), clearing the
+                // exec-service gate that otherwise blocks the action queue.
+                // siginfo_t (AArch64): si_signo(0), si_errno(4), si_code(8),
+                // pad(12), si_pid(16), si_uid(20), si_status(24).
+                const WNOHANG: u64 = 1;
+                const WNOWAIT: u64 = 0x0100_0000;
+                const CLD_EXITED: u32 = 1;
+                let infop = a2;
+                let flags = a3;
+                let idtype = a0; // 0=P_ALL, 1=P_PID, 2=P_PGID
+                let id = a1;
+                let hit = self
+                    .zombies
+                    .iter()
+                    .find(|(pid, _)| {
+                        idtype == 0 || (idtype == 1 && **pid == id)
+                    })
+                    .map(|(pid, code)| (*pid, *code));
+                match hit {
+                    Some((pid, code)) => {
+                        if infop != 0 {
+                            let mut si = [0u8; 32];
+                            si[0..4].copy_from_slice(&17u32.to_le_bytes()); // SIGCHLD
+                            si[8..12].copy_from_slice(&CLD_EXITED.to_le_bytes());
+                            si[16..20].copy_from_slice(&(pid as u32).to_le_bytes());
+                            si[24..28].copy_from_slice(&(code as u32).to_le_bytes());
+                            let _ = self.mem.write(infop, &si);
+                        }
+                        // WNOWAIT = peek only: leave the zombie for wait4 to reap.
+                        if flags & WNOWAIT == 0 {
+                            self.zombies.remove(&pid);
+                        }
+                        self.cpu.x[0] = 0;
+                    }
+                    None => {
+                        if infop != 0 {
+                            // si_pid==0 => "nothing ready yet" (init's no-child path).
+                            let _ = self.mem.write(infop, &[0u8; 32]);
+                        }
+                        self.cpu.x[0] = if flags & WNOHANG != 0 { 0 } else { ECHILD as u64 };
+                    }
                 }
-                self.cpu.x[0] = 0;
             }
             SYS_SETPGID | SYS_GETPGID | SYS_SETSID | SYS_GETSID => {
                 // Process-group / session management. The guest is a single

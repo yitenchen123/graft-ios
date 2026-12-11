@@ -48,6 +48,13 @@ fn main() {
     let bt_pc: Option<u64> = std::env::var("GRAFT_BT")
         .ok()
         .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+    // Only start collecting backtraces after this many steps. Lets us skip
+    // early hits and capture the call stack at a late hot loop (e.g. the
+    // scudo alloc/free loop after apexd-bootstrap).
+    let bt_after: u64 = std::env::var("GRAFT_BT_AFTER")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     // GRAFT_PEEK=<pc>:<reg|->:<addr>:<count> — at guest `pc`, dump `count`
     // words starting at `addr`, or at the value of register `reg` (r0..r30)
     // plus `addr`. A fixed address is not enough: the LocalCache the guest
@@ -295,6 +302,15 @@ tmpfs /mnt tmpfs rw,seclabel,nosuid 0 0
             if n_apex > 0 {
                 text = text.replace("    perform_apex_config\n", "    # perform_apex_config (skipped: no real APEX)\n");
             }
+            // Diagnostic A/B: skip the SVC_EXEC apexd-bootstrap entirely to
+            // see whether early-init then runs its remaining commands and
+            // reaches `on init`. Not enabled by default.
+            if std::env::var_os("GRAFT_SKIP_APEXD_EXEC").is_some() {
+                text = text.replace(
+                    "    exec_start apexd-bootstrap\n",
+                    "    # exec_start apexd-bootstrap (diag skip)\n",
+                );
+            }
             if n > 0 || n_apex > 0 {
                 linked.vm.fs.add_file("/system/etc/init/hw/init.rc", text.into_bytes());
                 println!("overlay init.rc: expanded {} ${{ro.zygote}}, skipped {} perform_apex_config", n, n_apex);
@@ -340,14 +356,15 @@ tmpfs /mnt tmpfs rw,seclabel,nosuid 0 0
     // `/system/bin/ueventd` is a symlink to `/system/bin/init` on Android; the
     // same binary dispatches on argv[0]. init.rc declares ueventd as a
     // `critical` early-init service, and `start ueventd` runs before any real
-    // hardware exists. A real ueventd blocks forever in a netlink recv loop;
-    // in the synthetic guest there is no netlink, so use the same minimal
-    // exit(0) ELF as apexd. This clears the "cannot execv('/system/bin/
-    // ueventd'): No such file or directory" fatal and lets early-init
-    // continue into the rest of init.rc.
+    // hardware exists. A real ueventd blocks forever in a netlink recv loop.
+    // An exit(0) stub is WRONG: critical services that die are restarted
+    // forever, producing a fork/exec/reap/restart storm (pid 5..210+) that
+    // pinned init in HandleProcessActions and starved the action queue. Mirror
+    // the real daemon with a stub that parks on a futex wait (no host CPU burn)
+    // so the service stays RUNNING and init advances past early-init.
     linked.vm.fs.add_file(
         "/system/bin/ueventd",
-        include_bytes!("../../core/tests/fixtures/apexd_stub.elf").to_vec(),
+        include_bytes!("../../core/tests/fixtures/ueventd_stub.elf").to_vec(),
     );
     // `exec_start apexd-bootstrap` runs a service with NO explicit `seclabel`
     // in apexd.rc. Android init then calls getcon() to inherit the caller's
@@ -472,7 +489,7 @@ service apexd-snapshotde /system/bin/apexd --snapshotde
         // GRAFT_BT=<pc>: walk the frame-pointer chain once at `pc`. The
         // crashing address alone does not say *who* asked for the operation.
         if let Some(p) = bt_pc {
-            if last_pc == p && bt_hits < 3 {
+            if last_pc == p && steps >= bt_after && bt_hits < 3 {
                 bt_hits += 1;
                 eprintln!("== backtrace at {last_pc:#x} sp={:#x} ==", linked.vm.cpu.sp);
                 for i in 0..16u64 {

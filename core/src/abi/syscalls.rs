@@ -757,6 +757,14 @@ impl GuestFs {
         self.insert(Fd::Event(Channel::new()))
     }
 
+    /// signalfd4 backed by a caller-supplied channel. The VM keeps one shared
+    /// SIGCHLD channel so that a forked child's exit() can wake PID 1's
+    /// signalfd even after address spaces have been swapped; the Arc survives
+    /// GuestFs deep-clones (fork) and execve (fd table kept).
+    pub fn signalfd4_with(&mut self, ch: Arc<Channel>) -> i64 {
+        self.insert(Fd::Event(ch))
+    }
+
     /// `epoll_create1(flags)`.
     pub fn epoll_create1(&mut self) -> i64 {
         self.epolls.push(Epoll::default());

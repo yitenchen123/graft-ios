@@ -3,7 +3,53 @@
 按「挡住启动」→「挡住安卓应用」→「工程化」排序。每一条都写清楚**为什么**挡、**怎么验证**，
 避免下次接着猜。
 
-## 本轮结论（最新·2026-12-11 夜）：udc 死等消除 + CLOCK_BOOTTIME ABI 修复；卡点前移到 scudo 分配循环
+## 本轮结论（最新·2026-12-11 深夜）：补齐进程回收 ABI（zombie/wait4/waitid/SIGCHLD）+ 消除 ueventd 重启风暴
+
+**方法**：`GRAFT_WAIT_DIAG`/`GRAFT_EXEC_DIAG` 精确记录 wait/exec 时序，不盲猜 pc。真机 `real_stage.erofs` 验证。
+
+### 确凿修复 1：fork 子进程退出后无僵尸，exec service 永远无法回收
+
+**根因（时序证据）**：原模型里 fork service 退出时 `address_spaces.remove()` 静默丢弃，`wait4` 恒返回
+ECHILD、`waitid` 恒返回 si_pid=0。诊断显示 `waitid(step=92M, zombies=[])` 之后僵尸才在 108M 产生，
+而 SIGCHLD signalfd 是永不就绪的空 channel —— init 的 `ReapAnyOutstandingChildren()` 永不触发，
+`Service::is_exec_service_running()` 恒 true，主循环 `ExecuteOneCommand()` 永不执行。
+
+**修复**（`core/src/interp.rs` + `abi/syscalls.rs`）：
+1. `Vm.zombies: BTreeMap<pid,code>`；`terminate_current` 里 fork 子进程（pid≠1）退出时记僵尸。
+2. `wait4` 按 pid 回收僵尸、写 WIFEXITED status 到**正确的 a1**（原实现误写到 a3=rusage）；WNOHANG 无子返回 0。
+3. `waitid` 有僵尸时返回真实 si_pid/si_status/si_code，WNOWAIT 为 peek 不消费；无僵尸 si_pid=0。
+4. SIGCHLD 唤醒：`Vm.sigchld_channel` 全局共享，所有 signalfd4 复用；僵尸产生时 push 128B
+   `signalfd_siginfo`（ssi_signo=17@0, ssi_code=1@8, ssi_pid@12, ssi_status@40），跨 fork/exec 地址空间切换仍连通。
+
+**验证**：`GRAFT_WAIT_DIAG` 确认 apexd-bootstrap(pid=6) 走完 `zombie→waitid→wait4 回收→zombies 清空`，
+SIGCHLD 链路打通。194 单测 + 全 targets 全绿。
+
+### 确凿修复 2：ueventd critical service 无限重启风暴
+
+**根因（exec 时序证据）**：注入的 ueventd stub 是 `exit(0)`，但 ueventd 是 `critical` service，
+AOSP 中其退出触发无限 restart。`GRAFT_EXEC_DIAG` 显示 pid 5..210+ 反复 `exec /system/bin/ueventd`
+→exit→reap→restart，卡死在 step 108M–250M（206 次），饿死 action queue。
+
+**修复**：新增常驻 stub `core/tests/fixtures/ueventd_stub.elf`（368B，futex FUTEX_WAIT 永久挂起，
+不烧 host CPU），boot_image 用它替换 exit(0) stub，真实模拟 ueventd 常驻 netlink recv。
+
+**验证**：重启风暴消失——`GRAFT_EXEC_DIAG` 只剩 `pid=5 ueventd`（常驻）+ `pid=6 apexd`（oneshot）两次 exec。
+
+### 仍未解决：apexd 回收后 init 停在 scudo/字符串解析循环（下一堵墙，属「定位错误」）
+
+250M 步预算耗尽无 exit；apexd(pid=6) 已正确 reap，但 action queue 仍不推进。`GRAFT_BT=0xcfac8`
+抓到稳定调用栈 `scudo/libc++ → init+0x9948c → init+0x8ab0c`；反汇编 `init+0x8ab0c` 是 ASCII 数字解析
+（`sub #0x30` + `umaddl #10`，疑似 property/字符串解析）。推测 `prop_waiter_state.MightBeWaiting()`
+在等某个合成环境永不会设的 property。回退到「补齐 ABI」已完成，剩余为 init 内部逻辑定位，留后续按
+`GRAFT_BT` 栈继续反汇编，不在本轮盲目改。距 launcher 仍缺：prop waiter → zygote → system_server →
+SurfaceFlinger → binder 完整 Parcel → GPU 栈。
+
+**诊断开关（均默认关闭）**：`GRAFT_WAIT_DIAG`、`GRAFT_EXEC_DIAG`、`GRAFT_BT`/`GRAFT_BT_AFTER`、
+`GRAFT_SKIP_APEXD_EXEC`。
+
+---
+
+## 上一轮结论（2026-12-11 夜）：udc 死等消除 + CLOCK_BOOTTIME ABI 修复；卡点前移到 scudo 分配循环
 
 **方法**：沿用 `GRAFT_TRACE_SYS` 抓 guest `write(10)` 原文 + syscall 分布统计，不盲猜 pc。
 

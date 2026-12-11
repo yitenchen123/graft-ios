@@ -1565,3 +1565,51 @@ SurfaceFlinger → binder 完整 Parcel。
 
 `cargo test --release` 194+ 全绿。本轮净收益：消除 FORTIFY abort、补齐 xattr/context，
 把 "无日志 abort" 变成可读的 SELinux 校验卡点。
+
+## 第三十节（2026-12-11 深夜）：进程回收 ABI 补齐 + ueventd 重启风暴消除
+
+这一节把"exec service 永远退不出去"这一整类问题从 ABI 层补齐，而不只是打补丁。
+
+### 1. 僵尸进程表 + wait4/waitid 正确语义
+
+原模型把 fork 子进程退出当作"就地提升"，`address_spaces.remove()` 后不留下任何可回收状态：
+`wait4` 恒 ECHILD、`waitid` 恒 si_pid=0。Android init 的 exec service（apexd-bootstrap）靠
+`fork → exec → wait` 判定 service 结束并 `Service::Reap() → UnSetExec()` 清除
+`is_exec_service_running_`。没有僵尸就永远清不掉这个门控，`ExecuteOneCommand()` 永不推进。
+
+- `Vm.zombies: BTreeMap<pid, exit_code>`；`terminate_current` 在 fork 子进程（pid≠1）最后线程
+  退出时登记僵尸。
+- `wait4(pid,status,options,rusage)`：按 pid（或 -1 任意）回收，WIFEXITED status 写入 **a1**
+  （原实现误写 a3=rusage 指针，是独立的 ABI bug）；WNOHANG 无子返回 0。
+- `waitid(idtype,id,siginfo,flags)`：有僵尸返回真实 si_pid(+16)/si_code(+8)/si_status(+24)，
+  WNOWAIT 语义为 peek 不消费；无僵尸 si_pid=0（init 走 no-child 路径，不能返回 ECHILD）。
+
+### 2. SIGCHLD signalfd 唤醒
+
+僵尸只是"可回收"，还得让 init 的 epoll 知道。`signalfd4` 原先返回永不就绪的空 channel。
+改为 `Vm.sigchld_channel`（全局唯一 Arc<Channel>），所有 signalfd4 复用；僵尸产生时 push
+128B `signalfd_siginfo`（ssi_signo=SIGCHLD=17@0, ssi_code=CLD_EXITED=1@8, ssi_pid@12,
+ssi_status@40）。Arc 跨 `GuestFs` 深拷贝（fork）与 execve（保留 fd 表）存活，因此无论当前
+加载哪个进程的地址空间，PID 1 的 signalfd 都能被唤醒。
+
+**时序证据**（`GRAFT_WAIT_DIAG`）：修复前仅 `waitid(step=92M, zombies=[])`，僵尸 108M 才产生却再无
+wait 调用；修复后完整走 `zombie pid=6 → waitid(zombies=[6]) → wait4(pid=6) → zombies=[]`。
+
+### 3. ueventd critical service 重启风暴
+
+`GRAFT_EXEC_DIAG` 显示 ueventd stub 的 exit(0) 触发 `critical` service 无限重启：pid 5..210+
+反复 exec /system/bin/ueventd，卡死在 step 108M–250M。造常驻 stub
+`core/tests/fixtures/ueventd_stub.elf`（368B，`str wzr,[sp]` + `futex(FUTEX_WAIT)` 永久挂起，
+不烧 host CPU），替换 exit(0) stub，模拟真实 ueventd 常驻 netlink recv。修复后 exec 只剩
+pid=5 ueventd + pid=6 apexd 两次，风暴消失。
+
+### 4. 剩余卡点（诚实记录）
+
+250M 步耗尽无 exit，apexd 已回收但 action queue 仍不推进。`GRAFT_BT=0xcfac8,AFTER=110M`
+抓到稳定栈 `scudo(0xed1e0/0xef5a0) → init+0x9948c → init+0x8ab0c`；反汇编 init+0x8ab0c 为
+ASCII 数字解析（`sub #0x30`/`umaddl #10`），疑似 property waiter 在等合成环境不会设的属性。
+这属于 init 内部逻辑定位，不在本轮继续盲改。距 launcher：prop waiter → zygote → system_server
+→ SurfaceFlinger → binder 完整 Parcel → GPU 栈。
+
+`cargo test --release --all-targets` 全绿（194 单测 + 集成 + doc）。本轮净收益：把进程回收从
+"永远卡在 exec service"推进到"apexd 正常回收、卡点前移到 init property 逻辑"。
