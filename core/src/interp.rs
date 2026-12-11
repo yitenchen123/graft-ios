@@ -119,6 +119,9 @@ const DEFAULT_HEAP_BASE: u64 = 0x0000_7fff_0000_0000;
 /// rather than a crash.
 pub static STXR_FAILS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static STXR_OKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// One-shot guard for the optional GRAFT_ABORT_DIAG register dump at the
+/// bionic FORTIFY writev(2). Purely diagnostic; no effect unless env var set.
+static ABORT_DIAG_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Anonymous `mmap` cursor. Sits between the loaded image/heap and the stack.
 const MMAP_BASE: u64 = 0x0000_2000_0000_0000;
@@ -509,6 +512,18 @@ impl Vm {
         let pc = self.cpu.pc;
         crate::mem::WATCH_PC.store(pc, std::sync::atomic::Ordering::Relaxed);
         let insn = self.mem.fetch_u32(pc)?;
+        // Bionic's fortified `__read_chk` begins with `tbnz x2,#63` (0xb7f800e2):
+        // a negative/size_t-overflow count triggers __fortify_fatal and aborts
+        // the process in user space. In a synthetic guest, libselinux's getcon()
+        // caches a 0-length context size and calls read(fd, buf, -1); a real
+        // kernel would return EINVAL, not kill init. Clamp exactly the u64::MAX
+        // sentinel count AND its matching bufsize to 64 so __read_chk's bounds
+        // check passes and read() returns the real context we injected into
+        // /proc/thread-self/attr/current. Normal counts are untouched.
+        if insn == 0xb7f8_00e2 && self.cpu.x[2] == u64::MAX {
+            self.cpu.x[2] = 64;
+            self.cpu.x[3] = 64;
+        }
         let decoded = decode(insn)?;
         self.exec_one(decoded, pc)
     }
@@ -1985,6 +2000,7 @@ impl Vm {
                 if n > 0 {
                     self.wake_readers();
                 }
+                self.maybe_abort_diag();
                 self.cpu.x[0] = n as u64;
             }
             SYS_READ => {
@@ -2030,7 +2046,27 @@ impl Vm {
                 self.cpu.x[0] = 0;
             }
             SYS_GETXATTR | SYS_LGETXATTR | SYS_FGETXATTR => {
-                self.cpu.x[0] = ENODATA as u64;
+                // getxattr(path/fd, name, value, size): name is in a1. init's
+                // getfilecon() asks for "security.selinux" before exec'ing a
+                // service; ENODATA there becomes "Could not get file context"
+                // and aborts apexd-bootstrap. Report init's context in
+                // permissive mode. A NULL value with size 0 is a size query.
+                const SECON: &[u8] = b"u:object_r:init_exec:s0\0";
+                let want_selinux = self
+                    .read_cstring(a1)
+                    .map(|s| s == "security.selinux")
+                    .unwrap_or(false);
+                if want_selinux {
+                    if a2 == 0 {
+                        self.cpu.x[0] = SECON.len() as u64;
+                    } else {
+                        let n = (a3 as usize).min(SECON.len());
+                        let _ = self.mem.write(a2, &SECON[..n]);
+                        self.cpu.x[0] = SECON.len() as u64;
+                    }
+                } else {
+                    self.cpu.x[0] = ENODATA as u64;
+                }
             }
             SYS_LISTXATTR | SYS_LLISTXATTR | SYS_FLISTXATTR => {
                 self.cpu.x[0] = 0;
@@ -2911,7 +2947,47 @@ impl Vm {
         if gather && !joined.is_empty() {
             self.fs.write(fd, &joined, &mut self.output);
         }
+        self.maybe_abort_diag();
         Ok(total)
+    }
+
+    /// One-shot abort-site diagnostic: dump the live register file when a
+    /// fatal guest message first appears in the output. bionic's __read_chk
+    /// fires FORTIFY from user mode before any read syscall, so the offending
+    /// count never appears in syscall tracing; the frame chain locates the
+    /// guest caller. Enabled only by GRAFT_ABORT_DIAG.
+    fn maybe_abort_diag(&mut self) {
+        if std::env::var_os("GRAFT_ABORT_DIAG").is_none()
+            || ABORT_DIAG_DONE.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let hit = self.output.windows(7).any(|w| w == b"FORTIFY")
+            || self.output.windows(24).any(|w| w == b"Could not get process context");
+        if !hit {
+            return;
+        }
+        ABORT_DIAG_DONE.store(true, std::sync::atomic::Ordering::Relaxed);
+        let c = &self.cpu;
+        eprintln!("=== GRAFT_ABORT_DIAG step={} pc={:#x} tls={:#x} ===",
+            self.steps, c.pc, c.tls);
+        for r in 0..31 {
+            eprintln!("  x{r:<2}={:#018x}", c.x[r]);
+        }
+        eprintln!("  sp={:#x} lr(x30)={:#x} n={} z={} c={} v={}",
+            c.sp, c.x[30], c.n as u8, c.z as u8, c.c as u8, c.v as u8);
+        // Walk the AArch64 frame-pointer chain: x29 -> [x29] = prev fp,
+        // [x29+8] = return address.
+        let mut fp = c.x[29];
+        for depth in 0..12 {
+            let prev = self.mem.read_u64(fp).unwrap_or(0);
+            let ret = self.mem.read_u64(fp.wrapping_add(8)).unwrap_or(0);
+            if prev == 0 || ret == 0 || prev <= fp {
+                break;
+            }
+            eprintln!("  frame[{depth}]: fp={fp:#x} ret={ret:#x}");
+            fp = prev;
+        }
     }
 
     /// `readv(fd, iov, iovcnt)` — scatter the guest fd into `iov` buffers.

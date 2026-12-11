@@ -213,25 +213,39 @@ tmpfs /mnt tmpfs rw,seclabel,nosuid 0 0
         linked.vm.fs.add_file(path, body.as_bytes().to_vec());
     }
     // bionic's setexeccon/setfscon (used by init before exec'ing each service)
-    // read and write the per-thread SELinux attr files. In permissive mode an
-    // empty `current`/`exec`/`fscreate` means "no context", which is accepted.
-    // The kernel exposes these both through /proc/thread-self and through
-    // /proc/self/task/<tid>; a forked service (e.g. tid 4) uses the latter.
-    // Missing files made init abort with exit_group(127) after reading
-    // /proc/thread-self/attr/exec -> ENOENT. Pre-create both aliases for every
-    // possible guest tid (MAX_THREADS) so any service thread finds them.
+    // read and write the per-thread SELinux attr files. The kernel exposes
+    // these both through /proc/thread-self and through /proc/self/task/<tid>;
+    // a forked service (e.g. tid 4) uses the latter. Missing files made init
+    // abort with exit_group(127) after reading /proc/thread-self/attr/exec ->
+    // ENOENT, so pre-create both aliases for every possible guest tid.
+    //
+    // `attr/current` (and `attr/prev`) MUST be non-empty: libselinux's getcon()
+    // reads it into a thread-local buffer whose size it caches. An empty file
+    // makes the first read return 0, leaving the cached size 0; the next
+    // getcon() then calls __read_chk(fd, buf, size-1 = -1, size), which bionic
+    // FORTIFY-aborts with "read: count .. > SSIZE_MAX" -> init exit(127).
+    // A real device always reports a context here; use init's context in
+    // permissive mode (enforce=0 above), NUL-terminated as the kernel does.
+    const SELINUX_CONTEXT: &[u8] = b"u:r:init:s0\0";
     for attr in ["attr", "attr/current", "attr/exec", "attr/fscreate", "attr/prev"] {
+        // Only current/prev report a context; exec/fscreate are write-only
+        // knobs and read back empty ("no pending context change").
+        let body: Vec<u8> = if attr == "attr/current" || attr == "attr/prev" {
+            SELINUX_CONTEXT.to_vec()
+        } else {
+            Vec::new()
+        };
         for base in ["/proc/thread-self", "/proc/self/task"] {
             linked
                 .vm
                 .fs
-                .add_file(&format!("{base}/{attr}"), Vec::new());
+                .add_file(&format!("{base}/{attr}"), body.clone());
         }
         for tid in 1..=64u64 {
             linked
                 .vm
                 .fs
-                .add_file(&format!("/proc/self/task/{tid}/{attr}"), Vec::new());
+                .add_file(&format!("/proc/self/task/{tid}/{attr}"), body.clone());
         }
     }
     // Android's property service (and libc's __system_properties_init) reads

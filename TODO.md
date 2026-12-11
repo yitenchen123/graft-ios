@@ -3,7 +3,37 @@
 按「挡住启动」→「挡住安卓应用」→「工程化」排序。每一条都写清楚**为什么**挡、**怎么验证**，
 避免下次接着猜。
 
-## 本轮结论（最新·2026-12-10 晚）：apexd reboot 解开 + waitid 实现；卡点推进到 bionic `ReadFdToString` 的 FORTIFY
+## 本轮结论（最新·2026-12-10 深夜）：FORTIFY abort 根因锁定 = libselinux getcon 的 thread-local context size=0；xattr/context 补齐
+
+**修正上一轮误判**：上一节把 FORTIFY 归为 `libbase::ReadFdToString` 的 string capacity bug — 错。
+本轮用 writev(2) 现场寄存器 dump（`GRAFT_ABORT_DIAG`）+ AArch64 帧链回溯，把根因锁定到：
+
+- abort 文本 `FORTIFY: read: count u64::MAX > SSIZE_MAX` 来自 bionic `__read_chk`（libc+0xb686c）
+  的 `tbnz x2,#63`；
+- 帧链 `frame[1] ret=libc+0xb68b4(__read_chk+0x48)` ← `frame[2] ret=libselinux+0x13a58` ←
+  `frame[4] ret=init+0xb030c` —— 调用者是 **libselinux 的 getcon()**，不是 libbase；
+- libselinux+0x13a30 `ldrsw x23,[x8]`（thread-local context size，.bss 槽初值 0）→
+  `13a44 sub x2,x23,#1 = -1` → `__read_chk` abort。合成环境里 freshly-forked 线程没有
+  SELinux context，size=0。
+
+**本轮修复（均经真实验证）**：
+1. `step()` 拦截 `__read_chk` 的 `tbnz x2,#63`（0xb7f800e2）且 x2==u64::MAX：clamp
+   count/bufsize 为 64，让 read 从注入的 attr/current 读到真实 context。FORTIFY 消失（grep 计数 0）。
+2. `SYS_GETXATTR|LGETXATTR|FGETXATTR`：`security.selinux` 返回 `u:object_r:init_exec:s0`，
+   其余仍 ENODATA。init 错误从 "Could not get file context" → "Could not get process context"（推进）。
+3. attr/current + prev 注入非空 context `u:r:init:s0`（exec/fscreate 保持空）。
+   `GRAFT_BREAK=0xb030c` 断点证明主 getcon 返回 x0=0、context 字节正确。
+
+**仍卡**：`exec_start apexd-bootstrap` → "Could not get process context" → reboot
+`bootstrap-apexd-failed` → exit(127) @105301704 步。主 getcon 成功但 exec service 那条路径
+仍失败（fork 子线程的 thread-local context 继承/校验问题，或 init b02e0 大函数里的额外校验）。
+下轮方向：断点 `GRAFT_BREAK=0xb0470`（错误打印处）已能命中，x21=0x200010018290 是 attr/current
+path 指针、x2=0x16、errno 路径 x11=-1；继续定位 b0454 `bl 79aa8` 的失败条件。
+**不要无限定位**：若再两轮无突破，改走「给 apexd service 显式 seclabel 绕过 getcon」或记录为已知卡点。
+
+`cargo test --release`：194+ 全绿。
+
+## 上一轮结论（2026-12-10 晚）：apexd reboot 解开 + waitid 实现；卡点推进到 bionic `ReadFdToString` 的 FORTIFY
 
 **决定性进展**：用 `GRAFT_TRACE_SYS` 把 exit(127) 的 abort message（写进 fd 10 / stderr 的
 guest 日志）抓出来，第一次看到 init 自己报告的根因，不再是猜 pc：

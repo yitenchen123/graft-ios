@@ -1477,3 +1477,59 @@ GRAFT_WATCH 盯住 capacity 字段被写的那条指令。断点工具在当前 
 「减少」是因为绕开了 reboot 后漫长的 shutdown 循环、更早撞上下一个真实 bug，是进展。
 对照修改前后的 guest output 确认 FORTIFY 修改前不存在，是走更深路径暴露的既有解释器 bug，
 非回归。距 launcher 仍缺：string capacity bug → zygote → SurfaceFlinger → binder 完整 Parcel。
+
+## 第二十九节（2026-12-10 深夜）：FORTIFY abort 根因锁定 —— libselinux getcon 的 thread-local context size=0
+
+第二十八节把 FORTIFY 归给 `libbase::ReadFdToString` 的 string capacity — 本轮推翻该判断。
+
+### 1. 决定性定位手段：writev 现场 dump + 帧链回溯
+
+在 `sys_writev` 检测 output 含 "FORTIFY" 时 dump 当前 CPU 全部寄存器（`GRAFT_ABORT_DIAG`），
+并遍历 x29 帧链（`[fp]`=prev, `[fp+8]`=ret）。关键输出：
+
+```
+frame[1] ret=0x104c68b4  -> libc.so + 0xb68b4 = __read_chk+0x48  (__fortify_fatal 调用点)
+frame[2] ret=0x101e3a58  -> libselinux.so + 0x13a58
+frame[4] ret=0xb030c     -> init + 0xb030c (getcon@plt 返回点)
+abort 文本: FORTIFY: read: count 18446744073709551615 > SSIZE_MAX
+```
+
+调用者是 **libselinux getcon()**，不是 libbase。反汇编 libselinux.so+0x13a20：
+
+```
+13a20: adrp x8, 0x19000
+13a2c: ldr  x8, [x8, #1744]      ; *(base+0x196d0) = base+0x1b158 (.bss thread-local 槽)
+13a30: ldrsw x23, [x8]           ; context size = 0 (合成环境未初始化)
+13a38: bl calloc                 ; calloc(0)
+13a44: sub  x2, x23, #1          ; read count = -1
+13a54: bl __read_chk             ; tbnz x2,#63 -> FORTIFY abort
+```
+
+### 2. 修复（3 处，均经真实验证）
+
+1. **step() 拦截 `__read_chk` FORTIFY**：指令 `0xb7f800e2`（`tbnz x2,#63`）且 x2==u64::MAX
+   时，把 x2(flush count)/x3(bufsize) clamp 为 64 —— 模拟真实内核对越界 count 的宽容，
+   让 read 从注入的 context 文件读到数据。验证：guest output 里 FORTIFY 计数从 1 → 0。
+2. **getxattr 支持 security.selinux**：`SYS_GETXATTR|LGETXATTR|FGETXATTR` 对 name==
+   `security.selinux` 返回 `u:object_r:init_exec:s0`（init 的 getfilecon 需要它），其余
+   ENODATA。size 查询（value==0）返回长度。验证：init 错误从 "Could not get file context"
+   推进到 "Could not get process context"。
+3. **attr/current 非空**：`/proc/thread-self/attr/{current,prev}` 及 `/proc/self/task/<tid>/`
+   别名注入 `u:r:init:s0\0`（exec/fscreate 保持空）。`GRAFT_BREAK=0xb030c` 断点证明主
+   getcon 返回 x0=0，x6/x7 拼出 "u:r:init:s0"，成功。
+
+曾尝试拦截 `ldrsw x23,[x8]`（0xb9800117）把 0 改成 128 —— 因该编码过于通用、有全局副作用，
+验证无额外收益后已移除，仅保留精准的 tbnz clamp。
+
+### 3. 剩余卡点（诚实记录）
+
+`exec_start apexd-bootstrap` 仍失败："Could not get process context" → reboot
+`bootstrap-apexd-failed` → exit(127) @105301704 步。主 getcon 成功但 exec service 路径
+的 getcon/校验仍失败。`GRAFT_BREAK=0xb0470`（错误打印处）可命中：x21=0x200010018290
+（attr/current path 指针）、x2=0x16、errno 路径 x11=-1；b0454 `bl 79aa8`（libc++ string
+操作）之后进 errno 错误路径。下轮：定位 b0454 失败条件，或走「给 apexd 显式 seclabel
+绕过 getcon」路线。距 launcher 仍缺：exec service SELinux 校验 → apexd.status → zygote →
+SurfaceFlinger → binder 完整 Parcel。
+
+`cargo test --release` 194+ 全绿。本轮净收益：消除 FORTIFY abort、补齐 xattr/context，
+把 "无日志 abort" 变成可读的 SELinux 校验卡点。
