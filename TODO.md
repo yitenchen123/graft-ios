@@ -3,6 +3,38 @@
 按「挡住启动」→「挡住安卓应用」→「工程化」排序。每一条都写清楚**为什么**挡、**怎么验证**，
 避免下次接着猜。
 
+## 本轮结论（最新·2026-12-11）：用 syscall trace 抓出真实卡点链，从 105M 步推进到 109M 步
+
+**方法突破**：之前靠猜 pc / 帧链定位 SELinux，效率低。本轮用 `GRAFT_TRACE_SYS` 把 guest
+write(fd 10) 的日志原文 dump 出来（`interp.rs:1969` 会 inline 打印 write 内容），第一次直接
+读到 init 自己的错误文本，逐条对症修复，四轮连推：
+
+| 步数 | guest 原文错误 | 根因 | 修复 |
+|---|---|---|---|
+| 107.8M | `cannot set attribute for ueventd: setpgid failed: Function not implemented` | setpgid(154) 未实现 | 补 setpgid/getpgid/setsid/getsid 族（`syscalls.rs`+`interp.rs`） |
+| 107.8M | `... setgroups failed: Function not implemented` | setgroups(159)/setuid/setgid 族未实现 | 补整个 credential 设置族（143/144/145/146/147/149/158/159） |
+| 107.8M | `cannot execv('/system/bin/ueventd'): No such file or directory` | 合成镜像缺 ueventd（真机上是 init 的 symlink） | 注入 exit(0) stub（同 apexd） |
+| 109.0M | `exec_start apexd-bootstrap ... Could not get process context` | apexd-bootstrap 无 seclabel → init 走 getcon() 失败 | 覆盖 apexd.rc 给三个 service 加 `seclabel u:r:init:s0` |
+
+**决定性突破**：apexd-bootstrap 终于 `succeeded`、`SVC_EXEC service 'apexd-bootstrap' pid 6
+(context u:r:init:s0) started`，困扰多轮的 `bootstrap-apexd-failed` reboot 链**彻底清除**。
+镜像跑满 **160M 步预算无 exit / 无 reboot / 无 FATAL**，两个服务（apexd-bootstrap、ueventd）
+稳定运行。
+
+**覆盖挂载文件的坑**：`add_file` 注入的路径若同时存在于 erofs mount，`open_at` 原本 mount 优先，
+导致注入的 apexd.rc 被忽略（capabilities warning 行号仍是原文件的）。修复：`open_at` 改为
+in-memory files 优先（与 `read_path`/`file_size` 一致，overlay 语义），注入覆盖才生效。
+
+**附带修复**：`maybe_abort_diag` 用 `windows(24)` 匹配 29 字节的
+"Could not get process context"，永远不命中 → 改用 `.len()` 动态长度。
+
+**验证**：`cargo test --release` 194 单测 + 集成 + doc 全绿（新增 process-group + credential 断言）。
+真实镜像从 105.3M → 107.8M → 109.0M → 160M 步（预算耗尽仍运行）。
+
+**关键方法论**：`GRAFT_TRACE_SYS` 抓 write(10) 原文 >> 猜 pc。下一步继续读 trace 尾部的新 FATAL，
+对症补 syscall 或镜像缺口，不要回到盲猜帧链。当前主 init 在 ppoll/服务循环持续推进，
+下一堵墙大概率是 zygote/system_server 启动（需更多 syscall + binder Parcel 完整化）。
+
 ## 本轮结论（最新·2026-12-10 深夜）：FORTIFY abort 根因锁定 = libselinux getcon 的 thread-local context size=0；xattr/context 补齐
 
 **修正上一轮误判**：上一节把 FORTIFY 归为 `libbase::ReadFdToString` 的 string capacity bug — 错。

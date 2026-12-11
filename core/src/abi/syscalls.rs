@@ -151,6 +151,30 @@ pub const SYS_WAIT4: u64 = 260;
 pub const SYS_WAITID: u64 = 258;
 pub const SYS_PRLIMIT64: u64 = 261;
 pub const SYS_STATX: u64 = 291;
+/// Process-group / session syscalls. Android init calls `setpgid(0, 0)` in
+/// `Service::Start()` before exec'ing each service so the service gets its own
+/// process group (used by `kill(-pgid)` for service teardown). Returning
+/// ENOSYS makes init abort the whole boot with
+/// "cannot set attribute for <svc>: setpgid failed: Function not implemented".
+/// asm-generic/unistd.h: setpgid=154, getpgid=155, getsid=156, setsid=157.
+pub const SYS_SETPGID: u64 = 154;
+pub const SYS_GETPGID: u64 = 155;
+pub const SYS_GETSID: u64 = 156;
+pub const SYS_SETSID: u64 = 157;
+/// Credential-setting syscalls. init's `Service::Start()` drops each service
+/// to its declared uid/gid/groups before exec (setgroups -> setgid -> setuid).
+/// Any of these returning ENOSYS aborts boot with "cannot set attribute for
+/// <svc>: setgroups/setuid failed: Function not implemented".
+/// asm-generic/unistd.h: setregid=143 setgid=144 setreuid=145 setuid=146
+/// setresuid=147 setresgid=149 getgroups=158 setgroups=159.
+pub const SYS_SETREGID: u64 = 143;
+pub const SYS_SETGID: u64 = 144;
+pub const SYS_SETREUID: u64 = 145;
+pub const SYS_SETUID: u64 = 146;
+pub const SYS_SETRESUID: u64 = 147;
+pub const SYS_SETRESGID: u64 = 149;
+pub const SYS_GETGROUPS: u64 = 158;
+pub const SYS_SETGROUPS: u64 = 159;
 
 // Linux errno magnitudes (returned negated to the guest).
 pub const ENOENT: i64 = -2;
@@ -500,6 +524,22 @@ impl GuestFs {
         // fd whose ioctl() is handled by Vm (BINDER_WRITE_READ).
         if full == "/dev/binder" || full == "/dev/binder/" {
             return self.insert(Fd::Binder);
+        }
+
+        // In-memory files are a writable overlay on top of the mounted image:
+        // a synthetic file injected at a path that also exists in the mount
+        // (e.g. an overridden /system/etc/init/apexd.rc) must win. This keeps
+        // open_at consistent with read_path/file_size, which already prefer
+        // the in-memory layer.
+        if flags & O_DIRECTORY == 0 {
+            if let Some(data) = self.files.get(&full) {
+                if flags & O_ACCMODE != O_RDONLY && flags & O_TRUNC != 0 {
+                    self.files.insert(full.clone(), Vec::new());
+                    return self.insert(Fd::File { path: full, data: Vec::new(), cursor: 0 });
+                }
+                let data = data.clone();
+                return self.insert(Fd::File { path: full, data, cursor: 0 });
+            }
         }
 
         let node = self.mounts.stat(&full);

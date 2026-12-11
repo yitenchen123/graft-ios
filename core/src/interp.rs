@@ -2724,6 +2724,22 @@ impl Vm {
                 // init runs as root in a real Android boot.
                 self.cpu.x[0] = 0;
             }
+            SYS_SETUID | SYS_SETGID | SYS_SETREUID | SYS_SETREGID
+            | SYS_SETRESUID | SYS_SETRESGID | SYS_SETGROUPS => {
+                // Credential changes for service drop-privilege. There is a
+                // single identity (root) in this model, so every set* call is
+                // a successful no-op. init's Service::Start() calls
+                // setgroups()->setgid()->setuid(); ENOSYS on any of them
+                // aborts boot. getgroups(size=0) reports the group count
+                // without touching the buffer, as Linux does.
+                self.cpu.x[0] = 0;
+            }
+            SYS_GETGROUPS => {
+                // getgroups(size, list): with size==0, return the number of
+                // supplementary groups (we model none). Otherwise write zero
+                // entries and return 0.
+                self.cpu.x[0] = 0;
+            }
             SYS_REBOOT => {
                 // init's sys.powerctl handler. A real reboot never returns;
                 // here we only record it (emit_android_log-style diagnostic)
@@ -2882,6 +2898,23 @@ impl Vm {
                 // bogus status, so ECHILD is the correct answer here.
                 self.cpu.x[0] = ECHILD as u64;
             }
+            SYS_SETPGID | SYS_GETPGID | SYS_SETSID | SYS_GETSID => {
+                // Process-group / session management. The guest is a single
+                // scheduled process from the kernel's point of view: there is
+                // one process group and one session, both identified by pid 1.
+                //
+                // init's Service::Start() calls setpgid(0, 0) for every service
+                // (ueventd, apexd, ...) before exec; with ENOSYS it aborts the
+                // entire boot as "cannot set attribute for ueventd: setpgid
+                // failed: Function not implemented". Treating each thread as
+                // its own group leader (pgid == its pid) is consistent with
+                // bionic's expectation that setpgid(0,0) makes the caller a
+                // group leader, and keeps kill(-pgid) meaningful.
+                self.cpu.x[0] = match nr {
+                    SYS_GETPGID | SYS_GETSID => self.current_tid as u64,
+                    _ => 0, // setpgid/setsid succeeded
+                };
+            }
             _ => {
                 // Unknown syscalls surface ENOSYS rather than aborting, so a
                 // guest can probe optional features and fall back gracefully.
@@ -2963,7 +2996,10 @@ impl Vm {
             return;
         }
         let hit = self.output.windows(7).any(|w| w == b"FORTIFY")
-            || self.output.windows(24).any(|w| w == b"Could not get process context");
+            || self
+                .output
+                .windows(b"Could not get process context".len())
+                .any(|w| w == b"Could not get process context");
         if !hit {
             return;
         }
@@ -5634,6 +5670,23 @@ mod tests {
         assert_eq!(syscall(&mut vm, SYS_GETPRIORITY, [0, 0, 0, 0, 0, 0]), 0);
         assert_eq!(syscall(&mut vm, SYS_UMASK, [0; 6]), 0);
         assert_eq!(syscall(&mut vm, SYS_CHDIR, [0, 0, 0, 0, 0, 0]), 0);
+        // Process-group / session: init calls setpgid(0,0) before exec'ing
+        // each service. ENOSYS here aborts boot ("setpgid failed: Function
+        // not implemented"), so they must succeed.
+        assert_eq!(syscall(&mut vm, SYS_SETPGID, [0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut vm, SYS_SETSID, [0; 6]), 0);
+        assert_eq!(syscall(&mut vm, SYS_GETPGID, [0; 6]), vm.current_tid as i64);
+        assert_eq!(syscall(&mut vm, SYS_GETSID, [0; 6]), vm.current_tid as i64);
+        // Credential drop-privilege sequence from init's Service::Start():
+        // setgroups -> setgid -> setuid. ENOSYS on any aborts the boot.
+        assert_eq!(syscall(&mut vm, SYS_SETGROUPS, [0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut vm, SYS_SETGID, [0; 6]), 0);
+        assert_eq!(syscall(&mut vm, SYS_SETUID, [0; 6]), 0);
+        assert_eq!(syscall(&mut vm, SYS_SETREUID, [0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut vm, SYS_SETREGID, [0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut vm, SYS_SETRESUID, [0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut vm, SYS_SETRESGID, [0, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut vm, SYS_GETGROUPS, [0, 0, 0, 0, 0, 0]), 0);
     }
 
     #[test]

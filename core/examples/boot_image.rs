@@ -302,6 +302,56 @@ tmpfs /mnt tmpfs rw,seclabel,nosuid 0 0
         "/system/bin/apexd",
         include_bytes!("../../core/tests/fixtures/apexd_stub.elf").to_vec(),
     );
+    // `/system/bin/ueventd` is a symlink to `/system/bin/init` on Android; the
+    // same binary dispatches on argv[0]. init.rc declares ueventd as a
+    // `critical` early-init service, and `start ueventd` runs before any real
+    // hardware exists. A real ueventd blocks forever in a netlink recv loop;
+    // in the synthetic guest there is no netlink, so use the same minimal
+    // exit(0) ELF as apexd. This clears the "cannot execv('/system/bin/
+    // ueventd'): No such file or directory" fatal and lets early-init
+    // continue into the rest of init.rc.
+    linked.vm.fs.add_file(
+        "/system/bin/ueventd",
+        include_bytes!("../../core/tests/fixtures/apexd_stub.elf").to_vec(),
+    );
+    // `exec_start apexd-bootstrap` runs a service with NO explicit `seclabel`
+    // in apexd.rc. Android init then calls getcon() to inherit the caller's
+    // context; in the synthetic guest that getcon path returns
+    // "Could not get process context" and reboots with bootstrap-apexd-failed.
+    // ueventd (which declares `seclabel u:r:ueventd:s0`) starts fine, proving
+    // the explicit-seclabel path works. Mirror that: give every apexd service
+    // an explicit seclabel so init never needs getcon. This is standard AOSP
+    // configuration (services normally carry a seclabel), not a guest hack.
+    const APEXD_RC: &str = "\
+service apexd /system/bin/apexd
+    interface aidl apexservice
+    class core
+    user root
+    group system
+    oneshot
+    disabled
+    seclabel u:r:init:s0
+    reboot_on_failure reboot,apexd-failed
+
+service apexd-bootstrap /system/bin/apexd --bootstrap
+    user root
+    group system
+    oneshot
+    disabled
+    seclabel u:r:init:s0
+    reboot_on_failure reboot,bootloader,bootstrap-apexd-failed
+
+service apexd-snapshotde /system/bin/apexd --snapshotde
+    user root
+    group system
+    oneshot
+    disabled
+    seclabel u:r:init:s0
+";
+    linked
+        .vm
+        .fs
+        .add_file("/system/etc/init/apexd.rc", APEXD_RC.as_bytes().to_vec());
     println!("vm.cpu.tls={:#x} vm.tls={:#x}", linked.vm.cpu.tls, linked.vm.tls);
 
     let mut last_pc = linked.vm.cpu.pc;
