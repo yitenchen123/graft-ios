@@ -212,6 +212,17 @@ tmpfs /mnt tmpfs rw,seclabel,nosuid 0 0
     ] {
         linked.vm.fs.add_file(path, body.as_bytes().to_vec());
     }
+    // Android init's `wait_for_file("/sys/class/udc")` (the UDC/gadget
+    // controller wait that runs between early-init and `on init`) needs this
+    // sysfs directory to exist AND contain at least one entry. On a real
+    // device the USB gadget driver exposes a controller name here (e.g.
+    // "c0000000.dwc3"). Without it init loops forever on openat()+inotify
+    // and never queues `on init` / `late-init` / zygote. The wait resolves as
+    // soon as the directory is non-empty, which is why we add one entry.
+    linked.vm.fs.add_dir(
+        "/sys/class/udc",
+        vec![("c0000000.dwc3".to_string(), 10 /* DT_LNK */)],
+    );
     // bionic's setexeccon/setfscon (used by init before exec'ing each service)
     // read and write the per-thread SELinux attr files. The kernel exposes
     // these both through /proc/thread-self and through /proc/self/task/<tid>;

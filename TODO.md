@@ -3,7 +3,57 @@
 按「挡住启动」→「挡住安卓应用」→「工程化」排序。每一条都写清楚**为什么**挡、**怎么验证**，
 避免下次接着猜。
 
-## 本轮结论（最新·2026-12-11 晚）：waitid 号+语义双错——init 停在 epoll 不推进 action queue
+## 本轮结论（最新·2026-12-11 夜）：udc 死等消除 + CLOCK_BOOTTIME ABI 修复；卡点前移到 scudo 分配循环
+
+**方法**：沿用 `GRAFT_TRACE_SYS` 抓 guest `write(10)` 原文 + syscall 分布统计，不盲猜 pc。
+
+### 1. 确凿修复 1：`/sys/class/udc` 死等（合成镜像缺 UDC gadget 节点）
+
+**根因（trace 原文确认）**：early-init 全部成功后，init 主线程 `[t1]` 在 step ~29M 起反复
+`openat("/sys/class/udc")` → `ENOENT`（-2），随后 inotify/epoll 忙等重试，**持续到 step ~112M**，
+`on init` 永远排不上。这是 Android init 的 `wait_for_file("/sys/class/udc")`（USB gadget UDC
+控制器等待）。真机由 USB gadget driver 暴露一个控制器名；合成镜像没有该节点。
+
+**修复**：`core/examples/boot_image.rs` 注入非空目录
+`add_dir("/sys/class/udc", [("c0000000.dwc3", DT_LNK)])`。验证：udc `openat` 从修复前 45 次
+（step 29M→112M 死等）降为修复后 **1 次**（仅 first-stage 一次成功探测），second-stage 死等消失。
+系统从「卡在 early-init 后」推进到「early-init 全部命令完成（含 apexd-bootstrap succeeded）」。
+
+### 2. 确凿修复 2：`clock_gettime` 单调时钟族 ABI
+
+**根因（反汇编 libbase 确认）**：`android::base::boot_clock::now()`（init 的 `wait_for_file` /
+coldboot 超时循环用）调用 `clock_gettime(CLOCK_BOOTTIME=7)`。原实现只把 1/4 当单调钟，
+7/6/9 落到 REALTIME 分支返回 1.7e9 墙钟值——单调语义错误。
+
+**修复**：`core/src/interp.rs` 把 `matches!(a0, 1|4|6|7|9)` 全归单调族，返回 boot-relative 值；
+单测 `clock_and_gettimeofday_fill_structs` 加 4/6/7/9 断言。
+
+### 3. 仍未解决：`on init` 排队前的 scudo 分配循环（下一堵墙）
+
+400M 步预算跑满无 exit/reboot/FATAL，RSS 稳定 649MB，但**只 processing SetupCgroups +
+early-init 两个 action**，`on init`/`late-init`/zygote 未出现。apexd-bootstrap succeeded（step
+105.29M）之后，t1 的 syscall 分布（7945 次）为：
+
+| syscall | 次数 | 含义 |
+|---|---|---|
+| 233 madvise / 222 mmap / 215 munmap | ~1570 each | scudo 分配器 |
+| 113 clock_gettime | ~1571 | scudo `releaseToOSMaybe` 计时 |
+| 167 prctl(0x53564d41) | ~1569 | `PR_SET_VMA_ANON_NAME`（scudo mmap 命名） |
+| 22 epoll_pwait | 53 | 主 loop 轮询 |
+
+即 init 主线程陷入「分配一块→命名→计时→释放」的重复循环，无新日志输出。t2/t3/t4 停在
+`epoll_pwait(epfd, timeout=-1)`（本 VFS 无事件源时立即返回 0，忙等）。
+
+**下一轮方向（别再单点猜 pc）**：用 `GRAFT_WATCH` 盯住循环里被反复分配/释放的堆指针，确认是哪个
+guest 函数（大概率 init 的 property/service 循环或某个 std::string 构造析构）；同时确认
+`perform_apex_config` 被 overlay 注释后是否留下 APEX 状态未就绪的依赖。真正到桌面还需
+zygote → system_server → SurfaceFlinger + 完整 binder Parcel + GPU 栈，属后续大工程。
+
+**验证**：`cargo test --release --all-targets` 全绿（194 单测 + 集成 + doc）。
+
+---
+
+## 上一轮结论（2026-12-11 晚）：waitid 号+语义双错——init 停在 epoll 不推进 action queue
 
 **现象**：上一轮 250M 步稳定运行但只启动 apexd-bootstrap + ueventd，`on init`/`late-init`/
 zygote 从未推进。日志停在 `exec_start apexd-bootstrap ... succeeded`，之后 init 主线程就是

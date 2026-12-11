@@ -2637,12 +2637,18 @@ impl Vm {
                 self.cpu.x[0] = 8;
             }
             SYS_CLOCK_GETTIME => {
-                // CLOCK_REALTIME starts at the epoch; CLOCK_MONOTONIC must start
-                // near zero (or, like Linux, at boot time). Reporting a wall
-                // clock as monotonic makes consumers such as scudo's
-                // release-to-OS heuristic believe decades have passed since the
-                // last checkpoint, so they release pages immediately.
-                let monotonic = a0 == 1 || a0 == 4; // CLOCK_MONOTONIC / _RAW
+                // CLOCK_REALTIME starts at the epoch; all monotonic clocks must
+                // start near zero (or, like Linux, at boot time). Reporting a
+                // wall clock as monotonic makes consumers believe decades have
+                // passed since a checkpoint. In particular android::base::
+                // boot_clock::now() (used by init's wait_for_file / coldboot
+                // timeout loop) calls clock_gettime(CLOCK_BOOTTIME=7): if that
+                // returns 1.7e9 instead of a boot-relative value, the
+                // accumulated `now - deadline` arithmetic can pin the wait
+                // loop forever. Cover the full monotonic family:
+                // 1=MONOTONIC, 4=MONOTONIC_RAW, 6=MONOTONIC_COARSE,
+                // 7=BOOTTIME, 9=BOOTTIME_ALARM.
+                let monotonic = matches!(a0, 1 | 4 | 6 | 7 | 9);
                 let mut ts = [0u8; 16];
                 let sec = if monotonic {
                     BOOT_EPOCH_SECS + self.steps / 1000
@@ -5937,6 +5943,15 @@ mod tests {
         // Monotonic time never runs backwards between two calls.
         assert_eq!(syscall(&mut vm, SYS_CLOCK_GETTIME, [1, p, 0, 0, 0, 0]), 0);
         assert!(vm.mem.read_u64(p).unwrap() >= mono);
+
+        // CLOCK_BOOTTIME (7) is monotonic too: android::base::boot_clock::now()
+        // — used by init's wait_for_file() timeout loop — calls it. Reporting a
+        // wall-clock value here pins that loop forever. Cover the whole family.
+        for clk in [4u64, 6, 7, 9] {
+            assert_eq!(syscall(&mut vm, SYS_CLOCK_GETTIME, [clk, p, 0, 0, 0, 0]), 0);
+            let v = vm.mem.read_u64(p).unwrap();
+            assert!((1..1000).contains(&v), "clock {clk} should be boot-relative, got {v}");
+        }
 
         assert_eq!(syscall(&mut vm, SYS_GETTIMEOFDAY, [p, 0, 0, 0, 0, 0]), 0);
         assert!(vm.mem.read_u64(p).unwrap() >= 1_700_000_000);

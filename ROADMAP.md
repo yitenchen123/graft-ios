@@ -9,7 +9,26 @@
 
 ---
 
-## 最新进展（2026-12-11）：真实 Android 17 镜像跑满 250M 步无重启
+## 最新进展（2026-12-11 夜）：udc 死等消除，early-init 完整跑完；卡点前移到 scudo 分配循环
+
+承接 250M 步稳定基线，用 `GRAFT_TRACE_SYS` syscall 分布 + guest `write(10)` 原文继续推进 init 启动链：
+
+- **`/sys/class/udc` 死等修复**：init 在 early-init 后反复 `openat("/sys/class/udc")→ENOENT`
+  并 inotify 忙等（step 29M→112M），`on init` 永远排不上。注入非空 UDC gadget 目录后，
+  udc 探测从 45 次降为 1 次，second-stage 死等消失。
+- **`clock_gettime` 单调族 ABI 修复**：`boot_clock::now()` 用的 `CLOCK_BOOTTIME(7)` 原返回墙钟值，
+  现与 MONOTONIC/RAW/COARSE/BOOTTIME_ALARM 一并归 boot-relative 单调语义。
+
+**结果**：early-init 全部命令（含 apexd-bootstrap succeeded）完整执行；真实 LineageOS 24 镜像
+跑满 **400,000,000 步预算无 exit / 无 reboot / 无 FATAL**。194 单测 + 集成 + doc 全绿。
+详见 [TODO.md](TODO.md) 顶部「本轮结论」。
+
+**当前卡点（诚实记录）**：仍只 processing SetupCgroups + early-init，`on init`/zygote 未出现。
+apexd 之后 init 主线程陷入 scudo `mmap/madvise/munmap/prctl` 分配循环（见 TODO syscall 分布表），
+无新日志。**尚未进桌面**——距离 launcher 还需定位该循环 + zygote/system_server/SurfaceFlinger
++ 完整 binder Parcel + GPU 栈。
+
+### 历史进展（2026-12-11）：真实 Android 17 镜像跑满 250M 步无重启
 
 用 `GRAFT_TRACE_SYS` 抓 guest 的 `write(10)` 原文日志（不再盲猜 pc），逐条清掉 init 启动链：
 补齐 `setpgid`/`setgroups`/`setuid` 等进程组与凭据 syscall 族、注入 ueventd stub、
@@ -18,9 +37,7 @@
 **结果**：`bootstrap-apexd-failed` reboot 链彻底清除；apexd-bootstrap + ueventd 稳定启动；
 真实 LineageOS 24 镜像跑满 **250,000,000 步预算无 exit / 无 reboot / 无 FATAL**（历史最好，
 此前 105M 步必 reboot）。194 单测 + 集成 + doc 全绿，CI 两项全 success。
-详见 [TODO.md](TODO.md) 顶部「本轮结论」与 commit `a5fc00e`。
-
-**下一堵墙**：zygote / system_server 启动（需更完整 binder Parcel + 更多 syscall）。
+详见 [TODO.md](TODO.md) 与 commit `a5fc00e`。
 
 ---
 
