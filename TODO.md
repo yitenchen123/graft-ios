@@ -958,3 +958,31 @@ RWX/JIT 与无沙盒条件齐备；要求放弃解释器、走 iDroid 那条路�
 **诚实结论**：这是首个真正构建成功、包含原生执行地基 + iDroid 五步引导的可装机 IPA。
 装机方式：TrollStore 或越狱签名（palera1n）。完整进桌面仍需多进程地址空间、binder、
 zygote/system_server/SurfaceFlinger、GPU 呈现 —— 本版不宣称已进桌面。
+
+## 第四十一节（2026-12-12）：真机反馈 —— 图形库装载失败根因与修复
+
+**真机反馈**：越狱 iPhone X / iOS 16.7 / TrollStore 装机后，"图形库装载"阶段红色失败：
+libMoltenVK.dylib(缺失)、MesaEGL.framework(加载失败)、MesaGallium.framework(加载失败)。
+底部 blocker「图形库缺失，客体无法获得 GPU 输出」，启动流水线卡在图形阶段。
+
+**根因（一个路径错配引发三个失败）**：
+- IPA 里 libMoltenVK.dylib 被 XcodeGen 拷到 bundle **根目录**（作为裸资源 .dylib），
+  但 GraphicsLibraryProbe 期望 Frameworks/libMoltenVK.dylib → 报「缺失」。
+- 更致命：MesaGallium 链接 `@rpath/libMoltenVK.dylib`，而 LD_RUNPATH 是
+  `@executable_path/Frameworks` → 在 Frameworks/ 找不到 MoltenVK → MesaGallium dlopen 失败
+  → MesaEGL 依赖 MesaGallium → 连带失败。
+
+**修复**：
+1. CI 打包前显式把 libMoltenVK.dylib 拷进 Graft.app/Frameworks/（根目录那份保留）；
+   E1 校验改查 Frameworks/libMoltenVK.dylib。
+2. GraphicsLibraryProbe 重写：按依赖顺序 dlopen（MoltenVK→MesaGallium→MesaEGL）、
+   根目录/Frameworks 双候选路径、RTLD_GLOBAL、句柄保活（RTLD_LOCAL + 提前 dlclose 会
+   让 @rpath 依赖失效）、对旧装机 bundle 运行时 best-effort 把根目录 dylib 拷进 Frameworks/。
+
+**验证（run 48985895457，三 job 全绿）**：
+- 新 IPA 9.3MB（比旧版 +1.4MB 正是 Frameworks/ 那份 MoltenVK 拷贝）。
+- 实解包确认 Frameworks/libMoltenVK.dylib 存在，MesaGallium 的 @rpath 可解析；
+  nativeBoot 符号、LineageOS 24 文案、native-exec 证明日志均在。交付 output/Graft.ipa。
+
+**未变**：JIT 真机 selfcheck 仍未过（TrollStore 需在 App 里单独开 JIT 或调试器 attach），
+但 JIT 是优化项、不阻断启动（解释器/块引擎可用）。完整进桌面仍需多进程 VM/binder/zygote/GPU。
