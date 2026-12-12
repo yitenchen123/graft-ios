@@ -1055,4 +1055,94 @@ mod prop_area_tests {
         assert_eq!(get(&img, "apexd.status").as_deref(), Some("ready"));
         assert_eq!(get(&img, "ro.missing"), None);
     }
+
+    // Mirror bionic's prop_area::add() on the injected image: walk the trie
+    // (alloc_if_needed=true) and check bytes_used_ has room. Returns false for
+    // exactly the cases bionic logs "__system_property_add failed: add failed".
+    fn add_mirror(img: &mut [u8], key: &str, value: &str) -> bool {
+        const H: usize = 0x80;
+        const AREA: usize = 128 * 1024 - H; // pa_data_size_
+        fn align4(v: usize) -> usize { (v + 3) & !3 }
+        fn alloc(_img: &mut [u8], bytes_used: &mut u32, size: usize) -> Option<usize> {
+            let aligned = align4(size);
+            if *bytes_used as usize + aligned > AREA { return None; }
+            let off = *bytes_used as usize;
+            *bytes_used += aligned as u32;
+            Some(off)
+        }
+        let mut bytes_used = u32::from_le_bytes(img[0..4].try_into().unwrap());
+        let mut cur = 0usize; // root node at data_+0 (children at +16)
+        let toks: Vec<&str> = key.split('.').collect();
+        for tok in &toks {
+            let child_field = cur + 16;
+            let mut bst = u32::from_le_bytes(img[H + child_field..H + child_field + 4].try_into().unwrap()) as usize;
+            if bst == 0 {
+                let size = 20 + tok.len() + 1;
+                let Some(off) = alloc(img, &mut bytes_used, size) else { img[0..4].copy_from_slice(&bytes_used.to_le_bytes()); return false; };
+                img[H + child_field..H + child_field + 4].copy_from_slice(&(off as u32).to_le_bytes());
+                write_trie_node(img, off, tok);
+                bst = off;
+            }
+            // find_prop_trie_node(BST, tok, alloc)
+            let mut node = bst;
+            loop {
+                let namelen = u32::from_le_bytes(img[H + node..H + node + 4].try_into().unwrap()) as usize;
+                let stored = img[H + node + 20..H + node + 20 + namelen].to_vec();
+                let ord = if tok.len() < namelen { std::cmp::Ordering::Less }
+                          else if tok.len() > namelen { std::cmp::Ordering::Greater }
+                          else { tok.as_bytes().cmp(&stored) };
+                if ord.is_eq() { cur = node; break; }
+                let field = if ord.is_lt() { node + 8 } else { node + 12 };
+                let next = u32::from_le_bytes(img[H + field..H + field + 4].try_into().unwrap()) as usize;
+                if next == 0 {
+                    let size = 20 + tok.len() + 1;
+                    let Some(off) = alloc(img, &mut bytes_used, size) else { img[0..4].copy_from_slice(&bytes_used.to_le_bytes()); return false; };
+                    write_trie_node(img, off, tok);
+                    img[H + field..H + field + 4].copy_from_slice(&(off as u32).to_le_bytes());
+                    cur = off;
+                    break;
+                }
+                node = next;
+            }
+        }
+        // leaf: new_prop_info if prop offset is 0
+        let prop_field = cur + 4;
+        let prop = u32::from_le_bytes(img[H + prop_field..H + prop_field + 4].try_into().unwrap());
+        if prop == 0 {
+            let size = 96 + key.len() + 1;
+            let Some(off) = alloc(img, &mut bytes_used, size) else { img[0..4].copy_from_slice(&bytes_used.to_le_bytes()); return false; };
+            img[H + prop_field..H + prop_field + 4].copy_from_slice(&(off as u32).to_le_bytes());
+            img[H + off..H + off + 4].copy_from_slice(&((value.len() as u32) << 24).to_le_bytes());
+            img[H + off + 4..H + off + 4 + value.len()].copy_from_slice(value.as_bytes());
+            img[H + off + 96..H + off + 96 + key.len()].copy_from_slice(key.as_bytes());
+        }
+        img[0..4].copy_from_slice(&bytes_used.to_le_bytes());
+        true
+    }
+
+    #[test]
+    fn injected_area_accepts_all_build_prop_names() {
+        // These are the exact names bionic failed to add in the real-image run.
+        let failing = [
+            "ro.build.version.known_codenames",
+            "ro.build.version.release_or_preview_display",
+            "ro.build.version.sdk_full",
+            "ro.lineage.device",
+            "ro.netflix.bsp_rev",
+            "ro.nfc.port",
+            "ro.postinstall.fstab.prefix",
+            "ro.product.locale",
+            "ro.qualcomm.cabl",
+            "ro.system.build.uuid",
+            "ro.system.build.version.sdk_full",
+            "ro.system.product.cpu.abilist",
+            "ro.system.product.cpu.abilist32",
+            "ro.wifi.channels",
+        ];
+        let mut img = build_prop_area();
+        for name in failing {
+            assert!(add_mirror(&mut img, name, "x"), "add failed for {name}");
+            assert_eq!(get(&img, name).as_deref(), Some("x"), "get failed for {name}");
+        }
+    }
 }

@@ -739,3 +739,19 @@ TLS（`mrs tpidr_el0`），每次 scudo mmap 后被调用记录日志。**程序
 4. **[P1] zygote → system_server → SurfaceFlinger → binder Parcel → GPU**。
 
 **新诊断开关**：`GRAFT_TD=<period>` 打印所有线程 tid/state/pc/pid。
+
+## 第三十三节（2026-12-12，进行中）：prop_area 缺口排除；卡点定性为性能墙
+
+**已排除**：`__system_property_add failed` ×20 不是注入 prop_area 缺陷（host 回归证明
+14 个失败名都能写入读出、空间充裕）。降为观察项。
+
+**已定性**：主线程 scudo 循环（`releaseToOSMaybe → markFreeBlocks`）= 解释 1.9GB 堆的
+吞吐性能墙：1.2B 步 RSS 稳定 1903MB、7432 个不同 pc、地址持续推进，非死锁/泄漏。
+时钟降速实验证伪，已撤销。
+
+**未实现（真实缺口，仍需补齐）**：
+1. **[P0] 吞吐**：降低 scudo/解释循环开销（如识别 free 释放热区、批量推进），否则难到 late-init。
+2. **[P1] SELinux sehandle**：exec service `Could not get process context`。
+3. **[P1] zygote → system_server → SurfaceFlinger → binder Parcel → GPU**。
+
+**回归测试**：`injected_area_accepts_all_build_prop_names`（boot_image.rs）。

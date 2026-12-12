@@ -1683,3 +1683,36 @@ POLL-DIAG 决定性输出：`fd[0]=803 events=0x1 revents=0x0 exists=true => rea
 - 之后仍是 SELinux sehandle → zygote → system_server → SurfaceFlinger → GPU。
 
 `GRAFT_TD=<period>` 线程状态诊断随本次提交保留。
+
+## 第三十三节（2026-12-12）：prop_area add 缺口排除 + scudo 卡点定性为性能墙
+
+### prop_area `__system_property_add failed` ×20 —— 已排除为注入缺陷
+基线里 20 条 `ro.build.*`/`ro.product.*` add 失败。逐项核对 bionic `prop_area`：
+- header 布局（bytes_used/serial/magic=0x504f5250/version=0xfc6ed0ab + reserved[28]，
+  `data_` @0x80，初始 bytes_used=112）与 AOSP `prop_area.cpp`/`prop_info.h` 一致；
+- `insert_bst`/`cmp_node_name` 与 bionic `find_prop_trie_node`/`traverse_trie` 算法一致；
+- 新增 host 侧回归 `injected_area_accepts_all_build_prop_names`，用 bionic 的 add 算法
+  把全部 14 个失败名写入注入 area 再读回，全部成功且空间充裕。
+结论：注入的 prop_area 结构正确；guest 侧 add 失败另有原因（非注入 trie 缺陷），
+且非致命（init 继续），从 P0 降为观察项。
+
+### 主线程卡点 —— 定性为解释执行的性能墙，非 ABI bug
+`GRAFT_BT` + addr2line（libc.so 符号）把循环符号化：
+- `scudo::SizeClassAllocator64::releaseToOSMaybe → collectGroupsToRelease → markFreeBlocks`
+- `scudo::MapAllocator::deallocate`
+syscall 节奏：`mmap(4K) → mprotect(PROT_NONE guard) → prctl(PR_SET_VMA "SVMA") →
+madvise(DONTNEED) → clock_gettime`，地址每次 +4K 推进。
+1.2B 步长跑（已中止）证据：RSS 在 100M 步后**稳定在 1903MB**（不再增长），
+50 万步窗口内 **7432 个不同 pc**，地址持续推进 —— 是真实施放工作，非死循环/泄漏。
+被 ppoll 修复 park 的 4 个子线程保持 Blocked，主线程独占执行。
+
+曾假设「单调时钟 1ms/1000 步导致 scudo 每次 free 都触发 release」，做了 1000× 降速实验
+（STEPS_PER_SEC=1e6）；实测卡点与 RSS 完全不变，假设被证伪，已撤销该改动。
+
+### 结论 / 下一步（诚实）
+- 到桌面的真正障碍是**解释执行 1.9GB scudo 堆的吞吐**，不是可一行修复的 ABI 缺口。
+- 按用户「先补未实现、不过度定位」的要求，本轮不继续深挖 scudo。
+- 剩余功能缺口仍需补齐：SELinux sehandle、zygote/system_server/SurfaceFlinger、
+  binder Parcel、GPU。这些是达到桌面的必要条件。
+
+`cargo test --release --all-targets` 全绿（196 单测 + 集成/doc）。
