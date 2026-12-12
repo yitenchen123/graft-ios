@@ -1,6 +1,5 @@
 import Foundation
 import Combine
-import Darwin
 
 /// JIT capability detection and entitlement acquisition.
 ///
@@ -136,24 +135,20 @@ final class JITManager: ObservableObject {
         ]
         if paths.contains(where: { fm.fileExists(atPath: $0) }) { return true }
 
-        // Sandbox escape probe: a stock app cannot write outside its container.
-        // An unsandboxed (jailbroken/TrollStore) app can. This catches setups
-        // with no on-disk marker at all.
-        let probe = "/tmp/.graft_sandbox_probe_\(ProcessInfo.processInfo.processIdentifier)"
+        // Sandbox escape probe: read a path that exists on EVERY iOS device
+        // but is invisible inside a stock app's sandbox. /bin/launchd is such
+        // a path — a sandboxed app gets "no such file", an unsandboxed one
+        // (jailbroken/TrollStore) sees it. This is compile-safe (no fork) and
+        // does not depend on any particular jailbreak's file layout.
+        if fm.fileExists(atPath: "/bin/launchd") { return true }
+
+        // Writing to the real filesystem root also proves no sandbox. NOTE:
+        // /tmp is redirected into the sandbox on iOS, so it is NOT usable.
+        let probe = "/.graft_sandbox_probe_\(ProcessInfo.processInfo.processIdentifier)"
         if fm.createFile(atPath: probe, contents: Data([0x67])) {
             let ok = fm.fileExists(atPath: probe)
             try? fm.removeItem(atPath: probe)
             if ok { return true }
-        }
-
-        // fork() is forbidden by the iOS sandbox; availability implies an
-        // unsandboxed process (jailbroken/TrollStore). Use POSIX directly.
-        let pid = fork()
-        if pid == 0 { _exit(0) }       // child: exit immediately
-        if pid > 0 {                   // parent: reap child, we can fork -> unsandboxed
-            var status: Int32 = 0
-            _ = waitpid(pid, &status, 0)
-            return true
         }
         return false
     }
