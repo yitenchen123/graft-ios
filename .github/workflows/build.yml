@@ -61,6 +61,35 @@ jobs:
           name: graft-core-ios
           path: core/target/aarch64-apple-ios/release/libgraft_core.a
 
+  native-exec:
+    name: Native execution path (Apple Silicon, real RX page)
+    runs-on: xcode-27
+    needs: core
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust Apple Silicon target
+        run: rustup target add aarch64-apple-darwin
+
+      # The iDroid route needs runtime-generated arm64 code to actually run.
+      # On aarch64-apple-darwin execute_selfcheck() mmap()s an RX page and calls
+      # it; a real `jit backend = Native, selfcheck = Some(42)` proves the
+      # native-execution foundation is live on the target-class CPU.
+      - name: Build and run native-execution check on Apple Silicon
+        working_directory: core
+        run: |
+          set -euo pipefail
+          cargo build --release --target aarch64-apple-darwin --example native_exec_check
+          ./target/aarch64-apple-darwin/release/examples/native_exec_check | tee native_exec.log
+          grep -q 'jit backend = Native, selfcheck = Some(42)' native_exec.log
+          grep -q '^PASS: native execution path is live' native_exec.log
+
+      - name: Upload native-exec proof
+        uses: actions/upload-artifact@v4
+        with:
+          name: graft-native-exec-proof
+          path: core/native_exec.log
+
   ipa:
     name: Build IPA (${{ inputs.channel || 'trollstore' }})
     runs-on: xcode-27

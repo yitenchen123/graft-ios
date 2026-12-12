@@ -786,3 +786,52 @@ TLS（`mrs tpidr_el0`），每次 scudo mmap 后被调用记录日志。**程序
 3. **[P1] framework 栈**：zygote → system_server → SurfaceFlinger、binder Parcel、GPU。
 
 **说明**：这些是长期工程，不存在"今晚进桌面"的捷径；此前 b809a4d 的 197 单测全绿。
+
+## 第三十六节（2026-12-12）：iDroid 镜像项目验证 —— 原生执行路线实锤可用
+
+**用户线索**：iDroid（tiann，即两仪/KernelSU 作者）能在 Android 上原生运行 iOS 27 进主屏幕。
+用户要求参考它找有希望的路。本项目是它的镜像问题（iOS 宿主跑 Android guest）。
+
+### iDroid 方法论（已读源码 /tmp/iDroid，9.7MB，GPL-3.0）
+1. **不解释、不翻译**：guest 与 host 同为 arm64，guest 代码原生全速执行。
+2. **svc patch 跳板**：`kernel/entry.S` + `loader.cpp::patch_shared_cache_fast_svc()`
+   把 `svc #0x80` 改写成用户态跳板，直接跳 `idroid_fast_svc_entry`，零 syscall 往返；
+   漏网的用 seccomp + SIGSYS 兜底。
+3. **ikernel 冒充 XNU**：用户态 C++ 应答 BSD/Mach/IOKit，共享内存 arena 放内核对象。
+4. **每 iOS 进程 = 一个 Linux 进程（fork）**，Metal→Vulkan（reims-vgpu）。
+5. 支持在 **Apple Silicon Mac 的 arm64 Linux VM**（Docker/OrbStack/Colima）运行。
+
+### 与本项目的精确对应（关键结论：组件齐全，只是没接线）
+| iDroid | graft-ios | 状态 |
+|---|---|---|
+| svc→用户态跳板 | `core/src/native.rs::plan_image`（寄存器透明 b/blr 跳板，全实现） | 已实现，孤立 |
+| 原生直通块 | `core/src/jit.rs` / `codegen.rs`（Henge 式 passthrough） | 已实现，孤立 |
+| ikernel 应答 syscall | 本项目 syscall/VFS/property/signal（197 单测全绿） | 已实现 |
+| 进主屏幕 | boot 主循环仍走 `step_scheduled()` 逐条软解释 | **缺的就是接线** |
+
+### 本轮实锤（core/examples/native_exec_check.rs，qemu-aarch64-static 真跑）
+交叉编译 `aarch64-unknown-linux-gnu` + qemu-user 运行结果：
+```
+jit backend = Native, selfcheck = Some(42)      # 运行时生成的 arm64 码真执行
+native rewrite: 1 sites, svc_eliminated=true, patches_ok=true, stubs_ok=true
+PASS: native execution path is live on this host
+```
+证明：iDroid 那条路的**执行地基在本工具链上是活的**，`native.rs` 跳板机制正确。
+复现命令见 `core/examples/native_exec_check.rs` 文件头。
+
+### 宿主硬差异（不回避）
+- iDroid 宿主 Linux：fork + seccomp + mprotect(RWX) 三件套齐全，普通 App 无 root 可用。
+- iOS/XNU 沙箱：三者皆缺。RWX 需 Apple Silicon Mac（xcode-27 runner）或越狱/调试器授权。
+- **可行宿主**：先用 Apple Silicon Mac 的 arm64 环境（GitHub `xcode-27` runner）跑原生执行
+  + 用户态内核，把 Android 17 用户态原生启动到桌面；再处理 iOS 沙箱适配。
+
+### 收敛的待办（按依赖顺序）
+1. **[P0] 接线**：把 `native.rs`/`jit.rs` 原生执行接进 `boot_image.rs` 主循环，
+   让 guest init 原生执行、svc 落到用户态内核，而非 `step_scheduled()` 软解释。
+2. **[P0] 宿主验证**：在 `xcode-27`（Apple Silicon）上跑 `native_exec_check` + boot，
+   拿 `jit backend = Native` 的真实结果。
+3. **[P1] kernel 服务**：binder/ashmem/SELinux/namespace 的用户态实现。
+4. **[P1] 图形**：MoltenVK / Metal 呈现层。
+
+**状态**：本轮新增并实跑 `native_exec_check.rs`（arm64 通过），未改解释器主循环；
+b809a4d 的 197 单测仍全绿。

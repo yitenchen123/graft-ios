@@ -1763,3 +1763,24 @@ madvise(DONTNEED) → clock_gettime`，地址每次 +4K 推进。
 目标不变（原生 Android 17，A11 / iOS 16.7 起，最终进桌面）。剩余为长期工程：
 吞吐（Split/scudo）→ SELinux 进程上下文 → zygote/system_server/SurfaceFlinger → binder → GPU。
 此前进度保留：b809a4d，197 单测全绿。本轮无代码改动。
+
+## 第三十六节（2026-12-12）：iDroid 镜像验证 —— 切换原生执行路线
+
+用户指出 iDroid（Android 上原生跑 iOS 27 进桌面）并要求参考。读源码（/tmp/iDroid）后确认：
+这是本项目的**镜像问题**，它证明"用户态内核 + arm64 原生执行 + svc patch 跳板"能进桌面，
+无需解释器、无需越狱（Linux 宿主上）。
+
+**关键结论**：graft-ios 三块组件齐全——`native.rs`（svc 跳板）、`jit.rs/codegen.rs`（原生直通）、
+syscall/VFS/property 模拟（197 测试）——唯独 boot 主循环还在用 `step_scheduled()` 软解释，
+从没接原生引擎。这就是几周卡住的真正原因：走错了分支，不是能力不够。
+
+**实锤**：新增 `core/examples/native_exec_check.rs`，交叉编译 aarch64 + qemu-user 真跑：
+`jit backend = Native, selfcheck = Some(42)` + svc 跳板 verify 全通过 → PASS。
+iDroid 路线的执行地基在本工具链上是活的。
+
+**宿主差异**：Linux 宿主（iDroid）有 fork/seccomp/RWX；iOS 沙箱无。RWX 需 Apple Silicon
+Mac（GitHub `xcode-27` runner）或越狱/调试器。可行顺序：先在 Apple Silicon Mac 上原生启动
+Android 17 用户态到桌面，再做 iOS 沙箱适配。
+
+**下一步（P0）**：把原生引擎接进 boot 主循环；在 xcode-27 上复现并推进；再补 binder/ashmem/SELinux 与图形。
+此前 b809a4d 197 单测全绿，本轮只增验证例程。
