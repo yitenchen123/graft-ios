@@ -986,3 +986,34 @@ libMoltenVK.dylib(缺失)、MesaEGL.framework(加载失败)、MesaGallium.framew
 
 **未变**：JIT 真机 selfcheck 仍未过（TrollStore 需在 App 里单独开 JIT 或调试器 attach），
 但 JIT 是优化项、不阻断启动（解释器/块引擎可用）。完整进桌面仍需多进程 VM/binder/zygote/GPU。
+
+## 第四十二节（2026-12-12）：澄清 iDroid 的"多进程/VM"到底指什么（读源码实证）
+
+用户问：你说的 VM/binder/zygote，iDroid 需要吗？它怎么做到的？读 /tmp/iDroid 源码后诚实澄清。
+
+### iDroid 的真实机制（docs/architecture.md + kernel/ 实证）
+- **多进程 = 宿主 Linux 的 `fork()`**（kernel/proc.cpp:58 `::fork()`）。每个 iOS 进程就是一个
+  真 Linux 进程，guest 的 fork()/posix_spawn() 直接翻译成宿主 fork。没有"自己写地址空间_vm"。
+- **跨进程内核状态 = 一个 8GB 共享 mmap arena**（kernel/shm.cpp，memfd + MAP_SHARED），
+  端口/消息/进程表/IOSurface 全放里面，各进程映射同一块虚拟地址。锁用 futex 实现。
+- **syscall 拦截 = seccomp + 用户态 fast-svc 跳板**（kernel/entry.S）。guest 的 `svc #0x80`
+  被改写成直接跳到用户态 trampoline（无 SIGSYS 往返），落到 ikernel 的 syscall 分发器。
+- **IPC = Mach IPC（端口/权限/消息/MIG）**，因为 guest 是 iOS。**没有 binder**——binder 是
+  Android 的，iDroid 的 guest 是 iOS，根本不需要 binder/zygote/system_server/SurfaceFlinger。
+- **图形 = Metal→Vulkan→宿主 GPU**（reims-vgpu + metal2vulkan），无 GPU 时回退 CPU 帧缓冲。
+- **桌面能进 = launchd 起 SpringBoard**，因为 iOS 的"桌面"就是 SpringBoard。
+
+### 纠正我之前的表述
+我此前反复说"进桌面还需多进程 VM、binder、zygote、SurfaceFlinger" —— **这套清单是 Android
+用户态的需求，不是 iDroid 的需求**。iDroid 跑的是 iOS guest：它要的是 fork + 共享内存 + Mach
+IPC + IOKit + dyld shared cache rebase，这些它用一个用户态 ikernel 全做了，所以能进桌面。
+
+### 对 graft-ios 的真正含义
+- iDroid 证明了"用户态内核 + 原生执行 + svc 拦截 + 真 fork 能进桌面"这条路可行。
+- 关键差异在**宿主能力**：iDroid 宿主是 Android/Linux，fork/seccomp/futex/RWX/MAP_SHARED
+  都是普通 App 可用的（lift 子进程限制即可）；iOS/XNU 上 fork 被禁、无 seccomp、RWX 需越狱。
+- 越狱 iPhone X 补上了 fork/RWX 缺口（palera1n 无沙盒），所以 graft-ios 理论上能复刻 iDroid
+  的 fork + 共享 arena + fast-svc 骨架；但 graft 的 guest 是 **Android**，需要的是 Linux ABI
+  （binder/ashmem/zygote/SurfaceFlinger），这块 iDroid 源码不能直接抄（它实现的是 Mach/IOKit）。
+- 结论：方向不是"自己写 VM"，而是"用户态内核 + 真 fork + 共享 arena + svc 跳板"，跟 iDroid
+  同构。Android guest 的 binder/zygote 仍要自己做，但这是"模拟 Linux ABI"，不是"手写 VM"。
