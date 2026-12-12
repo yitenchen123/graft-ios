@@ -1017,3 +1017,36 @@ IPC + IOKit + dyld shared cache rebase，这些它用一个用户态 ikernel 全
   （binder/ashmem/zygote/SurfaceFlinger），这块 iDroid 源码不能直接抄（它实现的是 Mach/IOKit）。
 - 结论：方向不是"自己写 VM"，而是"用户态内核 + 真 fork + 共享 arena + svc 跳板"，跟 iDroid
   同构。Android guest 的 binder/zygote 仍要自己做，但这是"模拟 Linux ABI"，不是"手写 VM"。
+
+## 第四十三节（2026-12-12）：修复真机检测 —— iOS 上自检被编译期排除的致命 bug
+
+用户断言："检测不到我的 JIT，也检测不到我的越狱，绝对有问题。" 查证后确认两个真 bug。
+
+### Bug 1（致命）：JIT / native-boot 自检在 iOS 上被 #[cfg] 编译掉，恒返回不可用
+- `core/src/jit.rs::execute_selfcheck()` 的 cfg 是 `all(aarch64, not(target_os="ios"))`，
+  iOS 目标走另一个返回 None 的分支 → `jit::selfcheck()` 恒 Unavailable →
+  Swift `JitSelfCheck.works=false` → UI 永远显示「JIT 不可用 / 运行时代码生成受限」。
+  这不是真机测量，是编译期写死的假数据。
+- `core/src/native_boot.rs::run_native_guest()` 同样被 `not(target_os="ios")` 排除，
+  iOS 上点「启动 Android」跑的是返回 None 的 stub，report 里 selfcheck/guest 全是假值。
+- **修复**：cfg 改为纯 `target_arch="aarch64"`（含 iOS）；MAP_ANON 按 `target_vendor="apple"`
+  区分（apple=0x1000, linux=0x20）；jit.rs 用 W^X→RWX 双策略，native_boot 用 RWX→W^X
+  双策略（越狱/rootless  Palmera1n/TrollStore 环境 RWX 直映射最可靠）。函数指针转换加 `as *const ()`。
+
+### Bug 2：越狱检测只认 rootful 老路径，漏掉 palera1n rootless / TrollStore
+- `JITManager.isJailbroken()` 原来只查 `/bin/bash`、`Cydia.app`、`MobileSubstrate.dylib`
+  等 rootful 路径。palera1n 把所有东西放 `/var/jb/`，TrollStore 装在沙盒外但无这些文件 →
+  检测恒 false → 越狱 iPhone X 被当成未越狱。
+- **修复**：加入 `/var/jb/...` rootless 路径、Sileo、TrollStore 标记；再加两步主动探测：
+  (a) 尝试在 `/tmp` 写文件（沙盒内 App 写不出去）；(b) `fork()` 子进程（iOS 沙盒禁止 fork）。
+  任一成功即判为无沙盒/越狱。显式 `import Darwin` 提供 POSIX 符号。
+
+### 验证
+- host 210 单测全绿；iOS aarch64 交叉编译通过（真执行代码确认编进 libgraft_core.a）；
+  qemu-aarch64 端到端 `Native, selfcheck=42` + `PASS` + write 往返不变。
+- 真机行为由新 IPA 实测决定：这次 iOS 上会**真的执行**自检并把结果如实上报，
+  不再有编译期假数据。沙箱无法模拟越狱 iOS，故不虚报真机数值。
+
+### 诚实结论
+用户两次关键判断（CI typo、图形库路径、这次检测假数据）都被源码证实。修复后真机会首次
+给出真实 JIT/越狱检测结果。完整进桌面仍需长期工程，本版修的是"检测造假"这个信任问题。

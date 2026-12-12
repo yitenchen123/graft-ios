@@ -14,7 +14,7 @@
 //! what the App shows on-device; it never claims a desktop that was not reached.
 
 use std::ffi::c_int;
-#[cfg(all(target_arch = "aarch64", not(target_os = "ios")))]
+#[cfg(target_arch = "aarch64")]
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -140,13 +140,13 @@ impl NativeBootReport {
 /// Returns `(retval, dispatch_calls, syscall_seen, guest_write)` on hosts that
 /// can execute runtime-generated code (aarch64 Linux/macOS, and a jailbroken
 /// iPhone X where `mmap(PROT_EXEC)` is available). `None` on non-executing hosts.
-#[cfg(all(target_arch = "aarch64", not(target_os = "ios")))]
+#[cfg(target_arch = "aarch64")]
 fn run_native_guest() -> Option<(i32, u64, u64, String)> {
     use crate::native::{self, Region};
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     const MAP_ANON: c_int = 0x1000;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     const MAP_ANON: c_int = 0x20;
     const PROT_READ: c_int = 0x1;
     const PROT_WRITE: c_int = 0x2;
@@ -163,14 +163,29 @@ fn run_native_guest() -> Option<(i32, u64, u64, String)> {
     reset_guest_state();
     let page = 4096usize;
     unsafe {
-        let base = mmap(
+        // Prefer a direct RWX mapping: on a jailbroken/rootless iPhone X
+        // (palera1n/TrollStore + JIT) this is the reliable path. Fall back to
+        // W^X (RW then mprotect RX) where W^X is permitted instead.
+        let mut base = mmap(
             std::ptr::null_mut(),
             2 * page,
-            PROT_READ | PROT_WRITE,
+            PROT_READ | PROT_WRITE | PROT_EXEC,
             MAP_PRIVATE | MAP_ANON,
             -1,
             0,
         );
+        let mut needs_mprotect = false;
+        if base == usize::MAX as *mut c_void {
+            base = mmap(
+                std::ptr::null_mut(),
+                2 * page,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANON,
+                -1,
+                0,
+            );
+            needs_mprotect = true;
+        }
         if base == usize::MAX as *mut c_void {
             return None;
         }
@@ -194,7 +209,7 @@ fn run_native_guest() -> Option<(i32, u64, u64, String)> {
         let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         code.extend_from_slice(b"GRAFT\n");
         let stub_base = base as u64 + page as u64;
-        let dispatch = userspace_dispatch as u64;
+        let dispatch = userspace_dispatch as *const () as u64;
         let regions = [Region { vaddr: base as u64, bytes: &code }];
         let plan = native::plan(&regions, stub_base, dispatch).ok()?;
         if plan.len() != 1 {
@@ -209,7 +224,7 @@ fn run_native_guest() -> Option<(i32, u64, u64, String)> {
         std::ptr::copy_nonoverlapping(code.as_ptr(), base as *mut u8, code.len());
         let stubs = plan.stub_bytes();
         std::ptr::copy_nonoverlapping(stubs.as_ptr(), stub_base as *mut u8, stubs.len());
-        if mprotect(base, 2 * page, PROT_READ | PROT_EXEC) != 0 {
+        if needs_mprotect && mprotect(base, 2 * page, PROT_READ | PROT_EXEC) != 0 {
             munmap(base, 2 * page);
             return None;
         }
@@ -227,7 +242,7 @@ fn run_native_guest() -> Option<(i32, u64, u64, String)> {
     }
 }
 
-#[cfg(not(all(target_arch = "aarch64", not(target_os = "ios"))))]
+#[cfg(not(target_arch = "aarch64"))]
 fn run_native_guest() -> Option<(i32, u64, u64, String)> {
     None
 }

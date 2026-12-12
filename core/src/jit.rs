@@ -156,22 +156,36 @@ pub enum JitBackend {
     Unavailable,
 }
 
-/// Attempt the real self-check: allocate RW, write `SELFCHECK`, make RX, call.
+/// Attempt the real self-check on ANY aarch64 host — including iOS.
+///
+/// IMPORTANT: an earlier version excluded `target_os = "ios"` via `#[cfg]`,
+/// which meant the on-device self-check was compiled out and ALWAYS returned
+/// `None` — a jailbroken iPhone X with working RWX was reported as "no JIT".
+/// That was a compile-time lie, not a measurement. This version actually runs
+/// on iOS and lets the hardware decide.
+///
+/// Strategy (first success wins):
+///   1. W^X: mmap RW -> write `SELFCHECK` -> mprotect RX -> execute.
+///   2. RWX fallback: some jailbroken/rootless setups only permit a direct
+///      RWX mapping (palera1n/TrollStore with JIT enabled). Try that too.
 ///
 /// Returns `Some(42)` only when runtime-generated code actually executed.
-/// `None` means this host/build cannot (or must not) create executable pages.
-#[cfg(all(target_arch = "aarch64", not(target_os = "ios")))]
+/// `None` means this host genuinely cannot create executable pages — never a
+/// compile-time assumption.
+#[cfg(target_arch = "aarch64")]
 pub fn execute_selfcheck() -> Option<i32> {
     use std::ffi::{c_int, c_void};
 
-    #[cfg(target_os = "macos")]
+    // Apple platforms (macOS/iOS) define MAP_ANON as 0x1000; Linux as 0x20.
+    #[cfg(target_vendor = "apple")]
     const MAP_ANON: c_int = 0x1000;
-    #[cfg(not(target_os = "macos"))]
-    const MAP_ANON: c_int = 0x20; // Linux MAP_ANONYMOUS
+    #[cfg(not(target_vendor = "apple"))]
+    const MAP_ANON: c_int = 0x20;
     const PROT_READ: c_int = 0x1;
     const PROT_WRITE: c_int = 0x2;
     const PROT_EXEC: c_int = 0x4;
     const MAP_PRIVATE: c_int = 0x2;
+    const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
 
     extern "C" {
         fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64)
@@ -180,8 +194,26 @@ pub fn execute_selfcheck() -> Option<i32> {
         fn munmap(addr: *mut c_void, len: usize) -> c_int;
     }
 
+    fn fill(code: *mut u8) {
+        let mut bytes = [0u8; 8];
+        for (i, w) in SELFCHECK.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), code, bytes.len()) }
+    }
+
+    fn run(code: *mut c_void) -> Option<i32> {
+        unsafe {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            let f: extern "C" fn() -> i32 = std::mem::transmute(code as *const ());
+            let result = f();
+            if result == 42 { Some(result) } else { None }
+        }
+    }
+
     let page = 4096usize;
     unsafe {
+        // Strategy 1: W^X (map RW, seal RX).
         let rw = mmap(
             std::ptr::null_mut(),
             page,
@@ -190,29 +222,40 @@ pub fn execute_selfcheck() -> Option<i32> {
             -1,
             0,
         );
-        if rw == usize::MAX as *mut c_void {
+        if rw != MAP_FAILED {
+            fill(rw as *mut u8);
+            if mprotect(rw, page, PROT_READ | PROT_EXEC) == 0 {
+                let result = run(rw);
+                munmap(rw, page);
+                if result.is_some() {
+                    return result;
+                }
+            } else {
+                munmap(rw, page);
+            }
+        }
+
+        // Strategy 2: direct RWX mapping (jailbroken/rootless with JIT).
+        let rwx = mmap(
+            std::ptr::null_mut(),
+            page,
+            PROT_READ | PROT_WRITE | PROT_EXEC,
+            MAP_PRIVATE | MAP_ANON,
+            -1,
+            0,
+        );
+        if rwx == MAP_FAILED {
             return None;
         }
-        let mut bytes = [0u8; 8];
-        for (i, w) in SELFCHECK.iter().enumerate() {
-            bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
-        }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), rw as *mut u8, bytes.len());
-        // Split W^X: seal the page RX before executing (never RWX).
-        if mprotect(rw, page, PROT_READ | PROT_EXEC) != 0 {
-            munmap(rw, page);
-            return None;
-        }
-        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-        let f: extern "C" fn() -> i32 = std::mem::transmute(rw as *const ());
-        let result = f();
-        munmap(rw, page);
-        if result == 42 { Some(result) } else { None }
+        fill(rwx as *mut u8);
+        let result = run(rwx);
+        munmap(rwx, page);
+        result
     }
 }
 
-/// Non-executing hosts (x86_64 dev boxes, stock iOS before JIT grant).
-#[cfg(not(all(target_arch = "aarch64", not(target_os = "ios"))))]
+/// Non-aarch64 hosts (x86_64 dev boxes) cannot run AArch64 code.
+#[cfg(not(target_arch = "aarch64"))]
 pub fn execute_selfcheck() -> Option<i32> {
     None
 }

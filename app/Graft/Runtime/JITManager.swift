@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import Darwin
 
 /// JIT capability detection and entitlement acquisition.
 ///
@@ -112,11 +113,48 @@ final class JITManager: ObservableObject {
         return .none
     }
 
+    /// Jailbreak / unsandboxed detection that actually covers modern iOS.
+    ///
+    /// The old list only had ROOTFUL paths (/bin/bash, Cydia, MobileSubstrate).
+    /// palera1n (rootless) and TrollStore put everything under /var/jb, and
+    /// TrollStore apps are unsandboxed WITHOUT any of those files. So the old
+    /// probe returned false on exactly the setups we target — hence "检测不到越狱".
     static func isJailbroken() -> Bool {
+        let fm = FileManager.default
         let paths = [
+            // rootless (palera1n / Dopamine) — the common case on iOS 16.7
+            "/var/jb", "/var/jb/bin/bash", "/var/jb/usr/bin/ssh",
+            "/var/jb/etc/apt/sources.list.d", "/var/jb/Library/LaunchDaemons",
+            "/var/jb/usr/libexec/substrate", "/var/jb/var/lib/dpkg/status",
+            // rootful (legacy)
             "/bin/bash", "/usr/bin/ssh", "/var/lib/dpkg/status",
-            "/Applications/Cydia.app", "/Library/MobileSubstrate/MobileSubstrate.dylib"
+            "/Applications/Cydia.app", "/Applications/Sileo.app",
+            "/Library/MobileSubstrate/MobileSubstrate.dylib",
+            // TrollStore markers (app itself is unsandboxed)
+            "/var/containers/Bundle/Application/.TrollStore",
+            "/usr/local/bin/trollstore", "/var/jb/Library/TrollStore"
         ]
-        return paths.contains { FileManager.default.fileExists(atPath: $0) }
+        if paths.contains(where: { fm.fileExists(atPath: $0) }) { return true }
+
+        // Sandbox escape probe: a stock app cannot write outside its container.
+        // An unsandboxed (jailbroken/TrollStore) app can. This catches setups
+        // with no on-disk marker at all.
+        let probe = "/tmp/.graft_sandbox_probe_\(ProcessInfo.processInfo.processIdentifier)"
+        if fm.createFile(atPath: probe, contents: Data([0x67])) {
+            let ok = fm.fileExists(atPath: probe)
+            try? fm.removeItem(atPath: probe)
+            if ok { return true }
+        }
+
+        // fork() is forbidden by the iOS sandbox; availability implies an
+        // unsandboxed process (jailbroken/TrollStore). Use POSIX directly.
+        let pid = fork()
+        if pid == 0 { _exit(0) }       // child: exit immediately
+        if pid > 0 {                   // parent: reap child, we can fork -> unsandboxed
+            var status: Int32 = 0
+            _ = waitpid(pid, &status, 0)
+            return true
+        }
+        return false
     }
 }
