@@ -271,6 +271,45 @@ impl Memory {
         self.pages.get_mut(&page)
     }
 
+    /// Discard the materialised pages in `[addr, addr+len)` while keeping the
+    /// mapping: this is Linux `madvise(MADV_DONTNEED)`.
+    ///
+    /// Anonymous pages are replaced by fresh zero pages on next access: reads
+    /// see zero and writes re-materialise the page. The mapping's protection is
+    /// preserved by re-inserting a `Reserve` for every dropped page (materialised
+    /// pages no longer have a reserve entry, since `realise_page` consumed it).
+    /// Pages outside the range and reserves in the middle are left untouched.
+    pub fn discard_pages(&mut self, addr: u64, len: u64) -> Result<(), MemError> {
+        if addr % GUEST_PAGE != 0 {
+            return Err(MemError::BadAlignment(addr));
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let end = addr.checked_add(len).ok_or(MemError::InvalidRange)?;
+        let first = align_down(addr, GUEST_PAGE);
+        let last = align_down(end - 1, GUEST_PAGE) + GUEST_PAGE;
+
+        let mut page = first;
+        while page < last {
+            if let Some(removed) = self.pages.remove(&page) {
+                // Re-establish a lazy zero page with the same protection.
+                if self.reserve_at(page).is_none() {
+                    self.reserved.insert(
+                        page,
+                        Reserve {
+                            start: page,
+                            end: page + GUEST_PAGE,
+                            prot: removed.prot,
+                        },
+                    );
+                }
+            }
+            page = page.checked_add(GUEST_PAGE).ok_or(MemError::InvalidRange)?;
+        }
+        Ok(())
+    }
+
     /// Remove every page in `[addr, addr+len)`.
     ///
     /// Like Linux `munmap`, `addr` must be page-aligned, `len` is rounded up,
@@ -798,6 +837,22 @@ mod tests {
         // Second munmap of the same range is still successful.
         mem.unmap(0x800000, GUEST_PAGE).unwrap();
         assert_eq!(mem.read(0x801000, 1).unwrap(), vec![0u8]);
+    }
+
+    #[test]
+    fn madvise_dontneed_zeroes_pages_but_keeps_mapping() {
+        // MADV_DONTNEED drops materialised pages while keeping the mapping:
+        // reads see zero and writes re-materialise with the original protection.
+        let mut mem = Memory::new();
+        mem.map_zeroed(0xa00000, GUEST_PAGE * 2, Prot::RW).unwrap();
+        mem.write(0xa00000, b"dirty").unwrap();
+        assert_eq!(mem.read(0xa00000, 5).unwrap(), b"dirty");
+        mem.discard_pages(0xa00000, GUEST_PAGE).unwrap();
+        // Dropped page reads as zero; the neighbouring page is untouched.
+        assert_eq!(mem.read(0xa00000, 5).unwrap(), vec![0u8; 5]);
+        mem.write(0xa00000, b"fresh").unwrap();
+        assert_eq!(mem.read(0xa00000, 5).unwrap(), b"fresh");
+        assert_eq!(mem.read(0xa00000 + GUEST_PAGE, 1).unwrap(), vec![0u8]);
     }
 
     #[test]

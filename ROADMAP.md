@@ -1716,3 +1716,43 @@ madvise(DONTNEED) → clock_gettime`，地址每次 +4K 推进。
   binder Parcel、GPU。这些是达到桌面的必要条件。
 
 `cargo test --release --all-targets` 全绿（196 单测 + 集成/doc）。
+
+## 第三十四节（2026-12-12）：全寄存器 trace 修正卡点定性 + 补齐 madvise(MADV_DONTNEED)
+
+### 用 GRAFT_TRACE_OUT 全寄存器 trace 纠正上一节的误判
+上一节把 scudo 循环统计为「7432 个不同 pc = 真实工作」。本轮用
+`GRAFT_TRACE_OUT` 记录每步全部 31 个通用寄存器（格式：pc x0..x30 sp nzcv q0..q31），
+逐条解析 128KB `plat_property_contexts` 解析阶段，得到决定性结论：
+
+- **修正 syscall 号误读**：167=PRCTL（PR_SET_VMA），215=MUNMAP，222=MMAP，233=MADVISE。
+  之前把循环读成「getrandom→mmap→mprotect」是错的；真实 syscall 节奏是
+  `madvise(DONTNEED) → clock_gettime → munmap(4K) → mmap(4K) → prctl(PR_SET_VMA)`。
+- **真正的主循环热点**是 `libbase.so!android::base::Split`（pc 0x10018cf4-d2c），
+  对 128217 字节的 `/system/etc/selinux/plat_property_contexts` 做 `Split('\n')`。
+  反汇编：`18cf4 ldrb w15,[x10]`（分隔符='\n'）、`18d08 ldrb w0,[x16],#1`、`18d24 add x10,x10,#1`、
+  `18d2c b.ne 18cf4`。trace 中 x10（扫描指针）从 `0x200210002b20` 单调推进到
+  `0x200210021ff8`（精确等于文件长度 0x1f4d9）、**0 次回退、7576 次到达末尾**。
+  调用栈 `main→ReadFileToString(plat_property_contexts)→Split→逐行校验字段数(cmp w0,#0x1d)`。
+- 结论：**这是有界、单调推进的真实工作**（init 加载 SELinux property contexts），
+  不是死循环；上一节的「纯 scudo 性能墙」定性不准确——主耗时其实是逐字节解释执行
+  Split 与 scudo markFreeBlocks 交替。两者都因解释执行而慢，但都会推进。
+
+### 补齐 ABI 缺口：madvise(MADV_DONTNEED)（此前是 no-op）
+- `core/src/mem.rs` 新增 `Memory::discard_pages(addr,len)`：丢弃区间内已物化页，
+  但保留映射（为每页重新插入同 prot 的 Reserve），使「下次读为 0、下次写重新物化」，
+  与 Linux MADV_DONTNEED 语义一致。
+- `core/src/interp.rs`：SYS_MADVISE(233) 从 no-op 分支拆出，a2==4(MADV_DONTNEED)
+  且 a1!=0 时调用 discard_pages(a0,a1)；其余 advice 仍 no-op。
+- 回归测试 `madvise_dontneed_zeroes_pages_but_keeps_mapping`（丢弃→读0→重写→邻接页不变）。
+
+### 验证（真实 LineageOS 24 stage.erofs，200M 步）
+- 全量测试 `cargo test --release --all-targets` 全绿：197 单测 + 集成/doc。
+- 200M 步：4 个子线程保持 Blocked（ppoll 修复稳定），主线程在 scudo/libbase 交替推进；
+  RSS 稳定 1901MB。madvise 修复不改变 RSS 峰值与卡点（证实卡点非 madvise no-op 所致），
+  但补齐了 scudo 内存归还的正确语义。
+
+### 结论 / 下一步（诚实）
+- 到桌面的障碍是**解释执行吞吐**：init 加载 SELinux contexts（128KB Split 逐字节）
+  + scudo markFreeBlocks 都是真实但极慢的工作。无「一行 ABI 修复」可解。
+- 剩余功能缺口仍需补齐：SELinux sehandle（exec service process context）、
+  zygote → system_server → SurfaceFlinger、binder Parcel、GPU。

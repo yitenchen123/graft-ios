@@ -2741,8 +2741,21 @@ impl Vm {
                     self.cpu.x[0] = 0;
                 }
             }
-            SYS_MADVISE | SYS_SET_ROBUST_LIST => {
-                // Advice and robust-list registration are no-ops.
+            SYS_SET_ROBUST_LIST => {
+                // Robust-list registration is a no-op (single-threaded guest).
+                self.cpu.x[0] = 0;
+            }
+            SYS_MADVISE => {
+                // MADV_DONTNEED (4): scudo calls this to hand freed pages back to
+                // the OS. Previously a no-op, so the guest believed pages were
+                // still dirty and repeatedly re-scanned regions in
+                // `releaseToOSMaybe`. Dropping the materialised pages (keeping
+                // the mapping) matches Linux: next read sees zero, next write
+                // re-materialises. Other advice values stay no-ops.
+                const MADV_DONTNEED: u64 = 4;
+                if a2 == MADV_DONTNEED && a1 != 0 {
+                    let _ = self.mem.discard_pages(a0, a1);
+                }
                 self.cpu.x[0] = 0;
             }
             SYS_IOCTL => {

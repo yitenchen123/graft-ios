@@ -755,3 +755,21 @@ TLS（`mrs tpidr_el0`），每次 scudo mmap 后被调用记录日志。**程序
 3. **[P1] zygote → system_server → SurfaceFlinger → binder Parcel → GPU**。
 
 **回归测试**：`injected_area_accepts_all_build_prop_names`（boot_image.rs）。
+
+## 第三十四节（2026-12-12，进行中）：madvise 缺口已补；卡点定性修正为 SELinux contexts 解析
+
+**已修复**：`SYS_MADVISE(MADV_DONTNEED)` 从 no-op 改为丢弃物化页但保留映射
+（`Memory::discard_pages`），语义对齐 Linux。+1 回归测试，全量 197 单测全绿。
+
+**已修正定性**（全寄存器 trace 决定性证据）：
+- syscall 号：167=PRCTL / 215=MUNMAP / 233=MADVISE（此前误读）。
+- 主热点 = `android::base::Split` 解析 128KB `plat_property_contexts`，
+  扫描指针单调推进、0 次回退——有界真实工作，非死循环。
+- scudo markFreeBlocks 与 Split 交替，均为解释执行吞吐瓶颈。
+
+**未实现（真实缺口，按顺序）**：
+1. **[P0] 吞吐**：降低 Split/scudo 逐字节解释开销，否则难到 late-init。
+2. **[P1] SELinux sehandle**：exec service `Could not get process context`。
+3. **[P1] zygote → system_server → SurfaceFlinger → binder Parcel → GPU**。
+
+**诊断能力**：`GRAFT_TRACE_OUT=<file>` 记录每步全寄存器；本轮据此纠正卡点定性。
