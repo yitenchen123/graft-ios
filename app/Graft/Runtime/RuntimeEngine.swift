@@ -22,6 +22,15 @@ final class RuntimeEngine: ObservableObject {
     let jit = JITManager()
     let aot = AOTManager()
 
+    /// Native-execution self-check state, surfaced to the setup wizard's
+    /// device-check step. Forwarded from JITManager's real movz-w0-#42 probe.
+    var selfCheckNative: Bool { jit.selfCheckPassed }
+    var selfCheckDetail: String {
+        jit.selfCheckPassed
+            ? "用户态内核自检通过：运行时生成的原生码真执行"
+            : jit.detail.isEmpty ? "待检测（到「启动」页运行自检）" : jit.detail
+    }
+
     /// Guards against the repeated `prepare()` calls made by `onAppear` and by
     /// the boot pipeline, so the log does not stack duplicate banners.
     private var prepared = false

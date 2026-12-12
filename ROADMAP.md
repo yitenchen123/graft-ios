@@ -1807,3 +1807,10 @@ Android 17 用户态到桌面，再做 iOS 沙箱适配。
 - 200 单测全绿，iOS 库含 `_graft_native_boot`。
 
 剩余（长期）：多进程地址空间、binder、zygote/system_server/SurfaceFlinger、GPU。本版仍不宣称进桌面。
+
+## 第三十九节（2026-12-12）：iDroid 五步引导向导完整复刻
+
+- WelcomeView 重写为 5 步向导（设备检查/图形/后台/系统镜像/首次启动），
+  逐项对齐 iDroid 截图结构，检测项用 graft 真实数据，镜像为 LineageOS ~1GB。
+- RuntimeEngine 转发 JIT 自检状态；GraftApp @AppStorage 控制在向导完成后进入主界面。
+- Swift 括号配平/引用检查通过；真机编译由 CI xcode-27 完成。不改变"进桌面仍需长期工程"结论。

@@ -7,7 +7,8 @@ struct GraftApp: App {
     @StateObject private var lab = ExecutionLab()
     @StateObject private var root = RootManager()
     @StateObject private var boot: BootCoordinator
-    /// iDroid-style first-launch onboarding. False until the user taps "开始".
+    /// iDroid-style 5-step first-launch onboarding. False until the user
+    /// completes the wizard and taps "开始使用".
     @AppStorage("graft.onboarded") private var onboarded = false
     /// Whether onboarding just finished — opens the "安装系统" tab.
     @State private var jumpToSetup = false

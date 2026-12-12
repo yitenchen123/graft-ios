@@ -902,3 +902,31 @@ RWX/JIT 与无沙盒条件齐备；要求放弃解释器、走 iDroid 那条路�
 
 ### 诚实结论（不变）
 - 这是 iDroid 地基 + 首次引导体验，不是桌面。完整桌面仍需多进程地址空间、binder、zygote/system_server/SurfaceFlinger、GPU。
+
+## 第三十九节（2026-12-12）：iDroid 五步引导向导（完整复刻）
+
+**用户线索**：连发 5 张 iDroid 首次启动界面截图 —— 第1步设备检查 / 第2步图形 /
+第3步后台运行 / 第4步 iOS 固件 / 第5步首次启动，每步「第 N 步，共 5 步」+ 绿色「下一步」。
+用户要求 graft-ios 做成一样的引导。
+
+### 落地（app/Graft/Views/WelcomeView.swift 重写为 5 步向导）
+按 iDroid 结构逐项对齐，但每项用 graft-ios 的真实检测、镜像用 LineageOS：
+1. **设备检查**：64位ARM（guest/host 同指令集）· 原生执行内核自检（真实 movz w0,#42）
+   · 物理内存 · 可用存储（>1.5GB 判定）。
+2. **图形**：GPU 绘制，MoltenVK→Metal 链路（engine.graphicsChain），A11+ GPU 可绘制。
+3. **后台运行**：越狱无沙盒（jit.source）、RWX 运行时代码生成（jit.selfCheckPassed）。
+4. **系统镜像**：LineageOS 24（Android 17），约 1GB（AOT 更小），直链断点续传下载 +
+   EROFS 超级块校验，文案明确远小于 iOS 10.8GB 固件；下载期间可离开 App。
+5. **首次启动**：说明建立应用注册/桌面、保持前台、返回手势/音量键、完整桌面仍在开发中。
+
+- UI 复刻 iDroid 视觉：顶部「第 N 步，共 5 步」大标题、绿色勾选清单项（CheckRow）、
+  底部「上一步 / 下一步」，第5步为「开始使用」。
+- `RuntimeEngine` 加 `selfCheckNative` / `selfCheckDetail` 转发 JIT 自检，供第1/3步显示。
+- `GraftApp` 用 `@AppStorage("graft.onboarded")` 控制：完成向导后进主界面并落到「安装系统」tab。
+
+### 验证
+- 7 个 Swift 文件括号配平全 OK；monoSmall 字体、DeviceGPUClass.unknown、CheckRow 引用合法。
+- 本沙箱无 swiftc/xcodebuild，未做真机编译；CI（xcode-27）构建 IPA 时编译验证。
+- Rust 侧不受影响，200 单测仍全绿（上一节实测）。
+
+**诚实结论**：这是引导体验的忠实复刻，不改变"完整进桌面仍需长期工程"的结论。
