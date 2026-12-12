@@ -126,7 +126,7 @@ static ABORT_DIAG_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 static POLL_DIAG_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Anonymous `mmap` cursor. Sits between the loaded image/heap and the stack.
-const MMAP_BASE: u64 = 0x0000_2000_0000_0000;
+pub const MMAP_BASE: u64 = 0x0000_2000_0000_0000;
 
 /// Where `CLOCK_MONOTONIC` starts counting from, in seconds.
 ///

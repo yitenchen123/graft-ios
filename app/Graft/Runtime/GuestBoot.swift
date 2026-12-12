@@ -2,9 +2,10 @@ import Foundation
 
 /// Locates the Android guest system image.
 ///
-/// The Android 17 (LineageOS 24) rootfs is packaged into the app at build
-/// time, so a shipped IPA is self-contained: the image is on the device the
-/// moment install finishes, with no extra download.
+/// The Android 17 (LineageOS 24) rootfs can come from two places, mirroring
+/// iDroid (which downloads its IPSW before booting): a build-time bundled image
+/// for a self-contained IPA, or a real image the user downloads with
+/// `ImageDownloader` into Documents (preferred, checked first after bundle).
 ///
 /// Validation and boot sequencing live in `BootCoordinator` — this type only
 /// answers "where is the image", so a missing or placeholder image can never

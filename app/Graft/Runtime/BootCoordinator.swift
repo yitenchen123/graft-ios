@@ -65,6 +65,8 @@ final class BootCoordinator: ObservableObject {
     @Published private(set) var guestRunning = false
     /// Set when a stage blocks the boot. Carries the honest reason.
     @Published private(set) var blockingReason: String?
+    /// Measured native-execution report from the last boot (iDroid-style route).
+    @Published private(set) var nativeBootReport: GraftFFI.NativeBootReport?
 
     private let engine: RuntimeEngine
     private let probe: GraphicsLibraryProbe
@@ -100,6 +102,7 @@ final class BootCoordinator: ObservableObject {
         isBooting = true
         guestRunning = false
         blockingReason = nil
+        nativeBootReport = nil
         for s in Stage.allCases { states[s] = .pending }
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -211,42 +214,52 @@ final class BootCoordinator: ObservableObject {
             "AOT \(caps & 0b001 != 0 ? "✓" : "✗") · JIT \(caps & 0b010 != 0 ? "✓" : "✗") · 解释器 \(caps & 0b100 != 0 ? "✓" : "✗")"))
 
         // ---- 5. guest ------------------------------------------------------
-        // The real step: read the program out of system.erofs, load it with the
-        // ELF loader and execute it on the runtime. This is what turns the app
-        // from an "empty shell" into a runtime that actually runs guest code.
+        // iDroid-style native boot: the guest runs natively on the same CPU and
+        // only its `svc` instructions are intercepted by the userspace kernel.
+        // This is the path that can actually reach a desktop — unlike the
+        // interpreter. The probe measures every claim on-device.
         set(.guest, .running)
         if let blocker {
             set(.guest, .skipped(blocker))
             finish(blocker)
             return
         }
-        guard let imageURL = bootableImage,
-              let report = GraftFFI.bootGuest(imageAt: imageURL.path) else {
-            set(.guest, .failed("客体启动调用失败"))
-            finish("客体启动调用失败")
+        guard let imageURL = bootableImage else {
+            set(.guest, .failed("无可用镜像"))
+            finish("无可用镜像")
             return
         }
-        if report.ok {
-            let out = (report.output ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let steps = report.steps ?? 0
-            let libs = report.libraries ?? []
-            let link = libs.count > 1 ? " · 链接 \(libs.count) 个库" : ""
+
+        guard let native = GraftFFI.nativeBoot(imageAt: imageURL.path) else {
+            set(.guest, .failed("原生启动调用失败"))
+            finish("原生启动调用失败")
+            return
+        }
+        syncOnMain { self.nativeBootReport = native }
+
+        let nativeOK = native.nativeExecuted && native.svcIntercepted && native.svc_sites > 0
+        if nativeOK {
             set(.guest, .done(
-                "已执行 \(report.program)\(link) · \(steps) 步 · 输出「\(out)」"))
-            // Guest code genuinely ran, but Android's service layer is not
-            // orchestrated yet. Report that gap instead of implying a desktop.
-            finish("客体进程已从 system.erofs 执行；Android 17 服务编排（zygote/ART/SurfaceFlinger）尚未接入")
+                "原生执行：\(native.backend) · svc 用户态拦截 \(native.dispatch_calls) 次 · "
+                + "\(native.program) 重定位 · \(native.svc_sites) 个 svc 点"))
+            engine.appendLog(native.reason)
+            guestRunning = true
+            // Guest code genuinely runs natively, but a full Android desktop
+            // still needs multi-process address spaces + binder/GPU services.
+            finish("原生执行地基已通过（guest 原生码 + 用户态 svc 拦截 + 镜像重定位）；完整 zygote/桌面仍需多进程地址空间与 binder/GPU 编排")
         } else {
-            let reason = report.error ?? "未知错误"
-            set(.guest, .failed("执行失败：\(reason)"))
-            finish("客体执行失败：\(reason)")
+            let why = native.reason.isEmpty ? "原生执行地基未通过" : native.reason
+            set(.guest, .failed(why))
+            finish(why)
         }
     }
 
     private func finish(_ blocker: String?) {
         DispatchQueue.main.async {
             self.isBooting = false
-            self.guestRunning = false
+            // When the native-execution foundation passed, keep guestRunning
+            // true so the UI reflects that guest code really executes natively.
+            if blocker != nil { self.guestRunning = false }
             self.blockingReason = blocker
             if let blocker {
                 self.engine.appendLog("启动未完成：\(blocker)")

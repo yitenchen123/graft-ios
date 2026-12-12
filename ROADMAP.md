@@ -1784,3 +1784,16 @@ Android 17 用户态到桌面，再做 iOS 沙箱适配。
 
 **下一步（P0）**：把原生引擎接进 boot 主循环；在 xcode-27 上复现并推进；再补 binder/ashmem/SELinux 与图形。
 此前 b809a4d 197 单测全绿，本轮只增验证例程。
+
+## 第三十七节（2026-12-12）：iDroid 式原生启动接线（真机可测版）
+
+用户越狱 iPhone X（A11/iOS16.7.15）+ 明确放弃解释器。本轮把 iDroid 地基接成真机能测：
+- `graft_native_boot` FFI：JIT selfcheck + 自包含 guest 原生执行/svc 拦截 + 真实镜像
+  在 rebase slide 重定位并统计 svc 点，全实测 JSON。
+- 修复 native.rs stub 字面量被当指令执行的真 bug（端到端 aarch64 实测 PASS）。
+- App：BootCoordinator guest 走原生 probe；新增 iDroid 式 SetupView（检测+断点续传下载
+  Android 镜像+EROFS 校验）；RootView 加「安装系统」tab。
+- link 参数化可重定位基址，199 单测全绿，iOS 静态库含 `_graft_native_boot` 符号。
+
+剩余（长期）：多进程地址空间、binder、zygote/system_server/SurfaceFlinger、GPU 呈现。
+本版交付的是原生执行地基的可测版本，不宣称进桌面。

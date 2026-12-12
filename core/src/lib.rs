@@ -32,6 +32,7 @@ pub mod loader;
 pub mod lz4;
 pub mod mem;
 pub mod native;
+pub mod native_boot;
 pub mod package;
 pub mod symbols;
 pub mod vfs;

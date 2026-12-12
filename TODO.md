@@ -835,3 +835,41 @@ PASS: native execution path is live on this host
 
 **状态**：本轮新增并实跑 `native_exec_check.rs`（arm64 通过），未改解释器主循环；
 b809a4d 的 197 单测仍全绿。
+
+## 第三十七节（2026-12-12）：iDroid 式原生启动接线 —— 真机可测版本
+
+**背景**：用户提供越狱 iPhone X（A11 / iOS 16.7.15），checkm8+palera1n 完整支持，
+RWX/JIT 与无沙盒条件齐备；要求放弃解释器、走 iDroid 那条路，产出真机能测的 IPA。
+
+### 本轮落地（均为真实代码，不是画饼）
+1. **核心 FFI `graft_native_boot`**（`core/src/native_boot.rs`）：
+   - Stage1 `jit::selfcheck()`：运行时生成 arm64 码并真执行（真机应 returning 42）。
+   - Stage1b 自包含 guest：原生码执行 → `svc` 被 patch 到用户态 dispatcher →
+     应答 → 恢复执行（retval=0x2b, dispatch_calls=1, syscall_seen=0x123）。
+   - Stage2 真实镜像：`Erofs` 取 `/system/bin/init`，`link_with_resolver_at` 在
+     iDroid rebase slide（0x180_0000_0000）重定位 + 链接 DT_NEEDED，统计 exec 段
+     可 patch 的 svc 点。返回全实测 JSON 报告。
+   - link 已参数化可重定位基址（`link_with_resolver_at`），原 `link()` 行为不变。
+2. **修复 `native.rs` stub 真 bug**：dispatcher 64 位地址字面量原先紧跟 `str x0,[sp]`
+   被 CPU 当指令执行 → SIGILL；已移到 stub 末尾并让 `ldr x16,#84` 指向它、`b` 提前跳出。
+   端到端 qemu-aarch64 实测：`PASS: native guest executed, svc intercepted, resumed`。
+3. **App 接线**：
+   - `GraftFFI.NativeBootReport` + `nativeBoot()`。
+   - `BootCoordinator` guest 阶段改走原生启动 probe（不再只做解释器 boot_guest），
+     报告实测的 backend / svc 拦截次数 / 镜像重定位 / svc 点数。
+   - iDroid 式 `SetupView`（安装系统 tab）：先检测越狱/RWX/空间，再按 URL 断点续传
+     下载 Android 17 EROFS 镜像到 Documents（`ImageDownloader`，校验 0xE0F5E1E2）。
+   - `RootView` 新增「安装系统」tab。
+
+### 验证
+- 199 单测全绿（新增 native_boot 2 个，native stub 修复后 9 个 native 测试通过）。
+- iOS 静态库交叉编译成功，`_graft_native_boot` 符号已进 libgraft_core.a。
+- 端到端原生执行闭环在 aarch64 实测通过（沙箱用地基验证，本轮不再反复定位）。
+
+### 诚实结论（不粉饰）
+- 已打通"iDroid 式地基"：guest 原生码真执行 + svc 用户态拦截 + 真实镜像重定位。
+- **完整进桌面仍需**：多进程地址空间（fork/clone + 独立 VM）、binder Parcel、
+  zygote→system_server→SurfaceFlinger、GPU 呈现。这是后续长期工程，本版不宣称进桌面。
+- 用户在越狱 iPhone X 上点「启动 Android」可看到原生执行地基的真实测量值。
+
+**CI**：`native-exec` job 在 xcode-27（Apple Silicon）跑端到端门禁；IPA 照常构建。

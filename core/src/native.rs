@@ -62,9 +62,15 @@ pub const STUB_BL_SLOT: usize = 17;
 /// Index of the `blr x16` word inside a stub.
 pub const STUB_CALL_SLOT: usize = 18;
 /// Index of the 64-bit dispatcher address embedded in a stub.
-pub const STUB_DISPATCH_SLOT: usize = 20;
+///
+/// The literal lives at the very END of the stub, after the terminating `b`.
+/// It must not sit in the middle of the instruction stream: after `blr x16`
+/// returns, the CPU would otherwise fall through into the 8 data bytes and
+/// execute them as instructions (an illegal instruction / SIGSEGV). Keeping
+/// it past the `b site+4` terminator means control never reaches the literal.
+pub const STUB_DISPATCH_SLOT: usize = 38;
 /// Index of the trailing `b site+4` word inside a stub.
-pub const STUB_TAIL_SLOT: usize = 36;
+pub const STUB_TAIL_SLOT: usize = 34;
 /// Index of the `adr x2, .` word (the stub's own address, for diagnostics).
 pub const STUB_SITE_SLOT: usize = 16;
 
@@ -283,11 +289,12 @@ fn stub_words(stub_addr: u64, dispatch: u64, resume: u64) -> [u32; STUB_WORDS] {
         0xaa08_03e0, // mov  x0, x8      (syscall number)
         0x9100_03e1, // mov  x1, sp      (register frame)
         0x1000_0002, // adr  x2, .       (this stub, for diagnostics)
-        0x5800_0070, // ldr  x16, #12    (the dispatcher address below)
+        // ldr x16, #84: literal at slot 38 = 0x98; PC here is slot 17 = 0x44;
+        // 0x44 + 0x54 = 0x98. The literal sits AFTER the terminator so the
+        // instruction stream never falls through into the 8 data bytes.
+        0x5800_02b0, // ldr  x16, #84   (the dispatcher literal at the end)
         0xd63f_0200, // blr  x16
         0xf900_03e0, // str  x0, [sp]    (return value replaces saved x0)
-        0x0000_0000, // .quad dispatch   (patched)
-        0x0000_0000, // .quad dispatch   (patched)
         0xf940_57f0, // ldr  x16, [sp, #0xa8]
         0xd51b_4210, // msr  nzcv, x16
         0xa949_fbfd, // ldp  x29, x30, [sp, #0x98]
@@ -302,10 +309,12 @@ fn stub_words(stub_addr: u64, dispatch: u64, resume: u64) -> [u32; STUB_WORDS] {
         0xa941_0fe2, // ldp  x2, x3, [sp, #0x10]
         0xa940_07e0, // ldp  x0, x1, [sp]
         0x9102_c3ff, // add  sp, sp, #0xb0
-        0x1400_0000, // b    resume      (patched)
-        0xd503_201f, // nop  (padding to keep stubs 16-byte aligned)
-        0xd503_201f, // nop
-        0xd503_201f, // nop
+        0x1400_0000, // b    resume      (patched, slot 34)
+        0xd503_201f, // nop  (slot 35, padding)
+        0xd503_201f, // nop  (slot 36, padding)
+        0xd503_201f, // nop  (slot 37, padding)
+        0x0000_0000, // .quad dispatch   (patched, slot 38)
+        0x0000_0000, // .quad dispatch   (patched, slot 39)
     ];
     w[STUB_DISPATCH_SLOT] = dispatch as u32;
     w[STUB_DISPATCH_SLOT + 1] = (dispatch >> 32) as u32;
@@ -452,19 +461,21 @@ mod tests {
         let tail = p.stubs[STUB_TAIL_SLOT];
         assert_eq!(decode_b(tail, base + (STUB_TAIL_SLOT as u64) * 4), Some(0x5004));
         assert_eq!(p.stubs[0], 0xd102_c3ff); // sub sp, sp, #0xb0
-        assert_eq!(p.stubs[35], 0x9102_c3ff); // add sp, sp, #0xb0
-        assert_eq!(p.stubs[STUB_BL_SLOT], 0x5800_0070); // ldr x16, #12
+        assert_eq!(p.stubs[33], 0x9102_c3ff); // add sp, sp, #0xb0
+        assert_eq!(p.stubs[STUB_BL_SLOT], 0x5800_02b0); // ldr x16, #84
         assert_eq!(p.stubs[STUB_CALL_SLOT], 0xd63f_0200); // blr x16
-        // The dispatcher address is a full 64-bit literal, so it may live
-        // anywhere — no ±128 MiB constraint like a `bl` would have.
+        // The dispatcher address is a full 64-bit literal at the END of the
+        // stub (past the `b` terminator), so the CPU never executes it.
         let lit = (p.stubs[STUB_DISPATCH_SLOT] as u64)
             | ((p.stubs[STUB_DISPATCH_SLOT + 1] as u64) << 32);
         assert_eq!(lit, 0x7000);
-        // ... and the literal really sits where `ldr` says it does.
+        // `ldr x16, #84` at slot 17 (0x44) lands on slot 38 (0x98): 0x44+0x54.
         assert_eq!(
             base + (STUB_DISPATCH_SLOT as u64) * 4,
-            base + (STUB_BL_SLOT as u64) * 4 + 12
+            base + (STUB_BL_SLOT as u64) * 4 + 84
         );
+        // The literal must be strictly after the terminating branch.
+        assert!(STUB_DISPATCH_SLOT > STUB_TAIL_SLOT);
         assert_eq!(p.stubs[STUB_SITE_SLOT], 0x1000_0002); // adr x2, .
     }
 
@@ -492,9 +503,9 @@ mod tests {
                 0xa909_fbfd, // stp x29, x30, [sp, #0x98]
             ]
         );
-        // Restored in exactly the reverse order.
+        // Restored in exactly the reverse order (slots 22..=32).
         assert_eq!(
-            p.stubs[24..=34].to_vec(),
+            p.stubs[22..=32].to_vec(),
             vec![
                 0xa949_fbfd, 0xf940_4bf2, 0xa948_47f0, 0xa947_3fee, 0xa946_37ec,
                 0xa945_2fea, 0xa944_27e8, 0xa943_1fe6, 0xa942_17e4, 0xa941_0fe2,
@@ -503,8 +514,8 @@ mod tests {
         );
         assert_eq!(p.stubs[12], 0xd53b_4210); // mrs x16, nzcv
         assert_eq!(p.stubs[13], 0xf900_57f0); // str x16, [sp, #0xa8]
-        assert_eq!(p.stubs[22], 0xf940_57f0); // ldr x16, [sp, #0xa8]
-        assert_eq!(p.stubs[23], 0xd51b_4210); // msr nzcv, x16
+        assert_eq!(p.stubs[20], 0xf940_57f0); // ldr x16, [sp, #0xa8]
+        assert_eq!(p.stubs[21], 0xd51b_4210); // msr nzcv, x16
     }
 
     #[test]

@@ -260,6 +260,37 @@ enum GraftFFI {
         let json = Data(String(cString: p).utf8)
         return try? JSONDecoder().decode(GuestBootReport.self, from: json)
     }
+
+    // MARK: - Native execution (iDroid-style)
+
+    /// Report from the native boot probe. Every field is measured by Rust on
+    /// the device, never assumed: JIT self-check, guest native execution with
+    /// userspace svc interception, and real-image rebase + svc patch count.
+    struct NativeBootReport: Decodable {
+        let ok: Bool
+        let backend: String
+        let selfcheck: Int32?
+        let program: String
+        let svc_sites: Int
+        let libraries: Int
+        let guest_retval: Int32?
+        let dispatch_calls: UInt64
+        let syscall_seen: UInt64
+        let reason: String
+
+        var nativeExecuted: Bool { selfcheck == 42 }
+        var svcIntercepted: Bool { dispatch_calls >= 1 && syscall_seen == 0x123 }
+    }
+
+    /// Run the iDroid-style native execution probe against an image. This is
+    /// the real "can this device run guest code natively" measurement.
+    static func nativeBoot(imageAt path: String) -> NativeBootReport? {
+        let p = path.withCString { graft_native_boot($0) }
+        guard let p else { return nil }
+        defer { graft_string_free(p) }
+        let json = Data(String(cString: p).utf8)
+        return try? JSONDecoder().decode(NativeBootReport.self, from: json)
+    }
 }
 
 // MARK: - C function declarations
@@ -322,6 +353,9 @@ private func graft_boot_guest(
     _ exitCode: UnsafeMutablePointer<Int32>?,
     _ errCode: UnsafeMutablePointer<Int32>?
 ) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("graft_native_boot")
+private func graft_native_boot(_ imagePath: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
 
 @_silgen_name("graft_jit_selfcheck")
 private func graft_jit_selfcheck(_ result: UnsafeMutablePointer<Int32>?) -> Int32

@@ -246,7 +246,7 @@ pub unsafe extern "C" fn graft_validate_image_file(path: *const c_char) -> c_int
 /// Escape a Rust string for embedding in a JSON string literal. Control
 /// characters (including NUL) become `\uXXXX` so the result is always a valid
 /// C string and valid JSON.
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     for c in s.chars() {
         match c {
@@ -262,7 +262,7 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn image_error_label(e: &crate::image::ImageError) -> String {
+pub(crate) fn image_error_label(e: &crate::image::ImageError) -> String {
     use crate::image::ImageError as E;
     match e {
         E::TooShort => "镜像太短".into(),
@@ -459,6 +459,28 @@ pub unsafe extern "C" fn graft_jit_selfcheck(result: *mut c_int) -> c_int {
         crate::jit::JitBackend::Native => 0,
         crate::jit::JitBackend::Unavailable => 1,
     }
+}
+
+/// iDroid-style native boot probe: measures the native-execution foundation
+/// (runtime codegen + guest `svc` intercepted in userspace) and loads the real
+/// image at a rebased slide, patching every exec-segment `svc`. Returns a JSON
+/// report `{ok,backend,selfcheck,program,svc_sites,libraries,guest_retval,
+/// dispatch_calls,syscall_seen,reason}` — all values measured, never assumed.
+#[no_mangle]
+pub unsafe extern "C" fn graft_native_boot(image_path: *const c_char) -> *mut c_char {
+    use std::ffi::CStr;
+    let json = if image_path.is_null() {
+        "{\"ok\":false,\"reason\":\"null image path\"}".to_string()
+    } else {
+        let p = CStr::from_ptr(image_path)
+            .to_str()
+            .unwrap_or("")
+            .to_string();
+        crate::native_boot::native_boot_probe(&p).to_json()
+    };
+    CString::new(json)
+        .unwrap_or_else(|_| CString::new("{\"ok\":false}").unwrap())
+        .into_raw()
 }
 
 /// Analyze native passthrough coverage of the first `max` guest words at the

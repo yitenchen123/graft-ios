@@ -103,18 +103,34 @@ pub fn link_with_resolver(
     provider: &dyn LibraryProvider,
     host: &dyn SymbolResolver,
 ) -> Result<Linked, InterpError> {
+    link_with_resolver_at(main, provider, host, 0)
+}
+
+/// Link with an explicit load bias (`slide`) applied to every mapping.
+///
+/// Native execution needs `guest VA == host VA`: the rebased ELF is copied
+/// verbatim into an `mmap` region at the same addresses the linker resolved,
+/// so ADRP/ADR and every load/store run natively on the host CPU (iDroid's
+/// fixed-window technique). Existing callers use `slide == 0` and are unchanged.
+pub fn link_with_resolver_at(
+    main: &[u8],
+    provider: &dyn LibraryProvider,
+    host: &dyn SymbolResolver,
+    slide: u64,
+) -> Result<Linked, InterpError> {
     let main_image = ElfImage::parse(main)?;
     let main_span = span_of(&main_image)?;
     let mut libs = vec![PendingLib {
         soname: "<main>".to_string(),
         bytes: main.to_vec(),
-        base: 0,
+        base: slide,
         image: main_image,
         span: main_span,
     }];
+    let tls_base = TLS_BASE.wrapping_add(slide);
 
     // Breadth-first: load every dependency reachable through DT_NEEDED.
-    let mut next_base = FIRST_DEP_BASE;
+    let mut next_base = FIRST_DEP_BASE.wrapping_add(slide);
     let mut seen: HashMap<String, ()> = HashMap::new();
     let mut i = 0;
     while i < libs.len() {
@@ -148,6 +164,9 @@ pub fn link_with_resolver(
     }
 
     let mut vm = Vm::new();
+    // Rebase the guest mmap allocator above the slide so native mmaps never
+    // collide with the loaded image / TLS / heap.
+    vm.mmap_cursor = crate::interp::MMAP_BASE.wrapping_add(slide);
     let mut max_end = 0u64;
 
     // Map every PT_LOAD writable first so relocations can touch rodata.
@@ -204,9 +223,9 @@ pub fn link_with_resolver(
         //                                         it write to address 0)
         //   [tp]                                  TCB (self + thread-id slot)
         //   [dtv_base .. +4096)                   minimal 256-slot dtv array
-        let dtv_base = TLS_BASE + tls_total + 0x100;
+        let dtv_base = tls_base + tls_total + 0x100;
         let span = align_up(tls_total + 0x2000, GUEST_PAGE);
-        vm.mem.map_zeroed(TLS_BASE, span, Prot::RW)?;
+        vm.mem.map_zeroed(tls_base, span, Prot::RW)?;
         // Copy each module's .tdata initialiser into its slot.
         for (lib, slot) in libs.iter().zip(lib_tls.iter()) {
             if let (Some(t), Some((off, _))) = (lib.image.tls, slot) {
@@ -219,7 +238,7 @@ pub fn link_with_resolver(
                         return Err(InterpError::Unsupported("tls template out of range"));
                     }
                     vm.mem
-                        .write(TLS_BASE + off, &lib.bytes[start..end])?;
+                        .write(tls_base + off, &lib.bytes[start..end])?;
                 }
             }
         }
@@ -228,7 +247,7 @@ pub fn link_with_resolver(
         // (thread-id slot -> pthread_internal_t -> errno field); pointing the
         // slot back at the TCB keeps every such access inside the mapped,
         // writable block instead of dereferencing null.
-        let tp = TLS_BASE + tls_total + 16;
+        let tp = tls_base + tls_total + 16;
         vm.mem.write(tp, &tp.to_le_bytes())?;        // [TP+0] self
         vm.mem.write(tp + 8, &tp.to_le_bytes())?;    // [TP+8] thread id slot
         // [TP-8] = dtv pointer. bionic's __tls_get_addr / TLS slot allocator
@@ -456,7 +475,7 @@ pub fn link_with_resolver(
         }
     }
 
-    let heap_base = align_up(max_end.max(0x0001_0000), GUEST_PAGE);
+    let heap_base = align_up(max_end.max(slide + 0x0001_0000), GUEST_PAGE);
     let heap_end = heap_base
         .checked_add(HEAP_INITIAL)
         .ok_or(InterpError::Unsupported("heap overflow"))?;
