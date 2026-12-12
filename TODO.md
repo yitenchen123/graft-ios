@@ -774,41 +774,15 @@ TLS（`mrs tpidr_el0`），每次 scudo mmap 后被调用记录日志。**程序
 
 **诊断能力**：`GRAFT_TRACE_OUT=<file>` 记录每步全寄存器；本轮据此纠正卡点定性。
 
-## 第三十五节（2026-12-12）：真内核路线调研结论 —— Apple 生态硬门槛，非工程量问题
+## 第三十五节（2026-12-12）：路线决策 —— 专注自研，不依赖外部现成项目
 
-**用户诉求**：10 点前用自研 graft-ios 在目标设备（A11 / iOS 16.7）进 Android 17 桌面。
-**结论**：在纯解释器路线上不可能；转到真内核（UML）路线也受 Apple 生态硬门槛阻断，
-不是"再给两小时"能解决的工程量问题。以下为逐条实证，供后续决策，不再重复调研。
+**决策（用户拍板）**：不参考、不移植、不依赖 Andarium / Kernarium 等现成项目；
+它们对 graft-ios 没有直接帮助。路线锁定为**继续自研纯用户态解释器**，目标不变：
+原生运行 Android 17（A11 / iOS 16.7 起），最终进桌面。
 
-### 实证 1：唯一能进桌面的现成实现是 Kernarium / Andarium
-- 仓库 `imxieyi/Kernarium`（GPL-2.0-or-later，浅克隆 199MB，7090 文件）。
-- 架构：Linux 6.18 编译成 arm64 原生码作为 UML 用户态进程跑；用户态用 iSH 式线程解释器；
-  GPU 用 KosmicKrisp（Vulkan→Metal，需 Metal 4）。
-- Release 产物：`Andarium-1.2-19.ipa`(1.2GB)、`android-6.18-arm64`(10.8MB 内核)、
-  `lineage24-...-aot.tar.gz`(144MB) / 非 AOT(1GB)。
+**由此收敛的待办（按依赖顺序，未变）**：
+1. **[P0] 吞吐**：降低 Split / scudo 逐字节解释开销，让 init 越过 SELinux contexts 解析进 late-init。
+2. **[P1] SELinux 进程上下文**：exec service 的 `Could not get process context`。
+3. **[P1] framework 栈**：zygote → system_server → SurfaceFlinger、binder Parcel、GPU。
 
-### 实证 2：目标设备不匹配
-- Andarium 要求 **iOS 26+ / A14+**（iPhone 12 及以后）。目标机是 A11 / iOS 16.7，装不上。
-- KosmicKrisp 需 Metal 4 = A14+；本项目为覆盖 A11 早已锁定 MoltenVK，两者图形栈不重叠。
-
-### 实证 3：Apple 私有权限门槛（开源代码给不了）
-- `Andarium.entitlements` 仅两个键，均为需 Apple 单独批准的私有 entitlement：
-  - `com.apple.developer.kernel.extended-virtual-addressing`
-  - `com.apple.developer.kernel.increased-memory-limit`
-- JIT：源码 `darwin/cpu/jit_memory/executable_memory.cpp` 写死
-  `#error "debugger-prepared JIT memory exists on an iOS device only"`，
-  必须在 iOS 真机经调试器（StikDebug）准备可执行内存区域。
-
-### 实证 4：GitHub Actions 无法构建
-- `CMakeLists.txt`：`if(NOT APPLE) message(FATAL_ERROR "The UML Apple emulator requires an Apple SDK")`。
-- 公有仓库 `.github/workflows/` 为空——作者自己也没在 GitHub 上跑 CI。
-- 依赖需私有静态前缀（`dependencies/prepare.sh` + publish-prefix），非公开可复现。
-- 本开发沙箱实测：`x86_64 / 无 KVM / 无 qemu / 无 Xcode / 无 Apple SDK / 8G / 5 核`。
-
-### 决策项（需用户拍板，不再自行推进）
-1. **换设备**：拿到 iOS 26+ / A14+ 真机 → 侧载现成 Andarium IPA，分钟级进桌面（非自研代码）。
-2. **继续自研**：接受长期工程，目标是 A11 / iOS16 的纯解释器路线，补齐吞吐 +
-   SELinux sehandle + zygote/system_server/SurfaceFlinger + binder Parcel + GPU；今晚到不了桌面。
-3. **搭真内核链**：需要一台 Apple 设备/Xcode + 私有 entitlement 审批，当前环境不具备。
-
-**状态**：本轮为调研归档，未改动解释器代码；此前 b809a4d 的 197 单测仍全绿。
+**说明**：这些是长期工程，不存在"今晚进桌面"的捷径；此前 b809a4d 的 197 单测全绿。
