@@ -1814,3 +1814,11 @@ Android 17 用户态到桌面，再做 iOS 沙箱适配。
   逐项对齐 iDroid 截图结构，检测项用 graft 真实数据，镜像为 LineageOS ~1GB。
 - RuntimeEngine 转发 JIT 自检状态；GraftApp @AppStorage 控制在向导完成后进入主界面。
 - Swift 括号配平/引用检查通过；真机编译由 CI xcode-27 完成。不改变"进桌面仍需长期工程"结论。
+
+## 第四十节（2026-12-12）：解开 CI 死锁 —— 可测 IPA 落地
+
+- 根因：build.yml `native-exec` job 用 `working_directory`（下划线）非法键，
+  致 workflow 解析失败、连 4 次 run 全部空跑 failure；附带 PASS 门禁字符串与程序输出不符。
+- 修复后 run 48984403959 三 job 全绿，`output/Graft.ipa`（7.9MB）为首个真机可测构建：
+  原生执行地基（Apple Silicon 真 RX 页 selfcheck=42 + svc 用户态往返）+ 五步引导 + LineageOS 24 文案。
+- 剩余长期工程不变：多进程 VM、binder、zygote/system_server/SurfaceFlinger、GPU。

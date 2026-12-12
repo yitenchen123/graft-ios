@@ -1,0 +1,3 @@
+jit backend = Native, selfcheck = Some(42)
+native guest: retval=43 dispatcher_calls=1 syscall_seen=0x123
+PASS: native guest executed, svc intercepted in userspace, resumed

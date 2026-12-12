@@ -930,3 +930,31 @@ RWX/JIT 与无沙盒条件齐备；要求放弃解释器、走 iDroid 那条路�
 - Rust 侧不受影响，200 单测仍全绿（上一节实测）。
 
 **诚实结论**：这是引导体验的忠实复刻，不改变"完整进桌面仍需长期工程"的结论。
+
+## 第四十节（2026-12-12）：CI 构建阻塞根因修复 —— 真机 IPA 首次产出可测
+
+**问题**：从 `2157f6b4`（引入 iDroid 原生执行）起连续 4 次 CI run 全部 failure，
+且 `gh run view` 提示 "workflow file issue"、jobs 数为 0 —— 说明 workflow 根本没被解析，
+任何 job 都没执行。这就是用户这几天一直拿不到新版本、测不到五步向导/原生地基的直接原因。
+
+**根因（两个真实 bug）**：
+1. `.github/workflows/build.yml` 的 `native-exec` job 第 79 行写成
+   `working_directory: core`（下划线），GitHub Actions 只认 `working-directory`（连字符）。
+   未知键导致整个 workflow YAML 解析失败 → 所有 job 不执行。
+2. 同一 job 的门禁 `grep -q '^PASS: native execution path is live'` 与
+   `native_exec_check` 真实输出 `PASS: native guest executed...` 不匹配，即便解析通过也会 fail。
+
+**修复**：改键名为 `working-directory`；门禁改为匹配真实 PASS 行
+（`^PASS(: native guest executed|: byte-level)`），保留 selfcheck=Some(42) 门禁。
+
+**验证（推送 e0f2e17 后自动触发 run 48984403959）**：
+- 3 个 job 全部 success：Rust core（210 单测 + iOS 静态库）、
+  native-exec（Apple Silicon 真 RX 页执行）、Build IPA (trollstore)。
+- native_exec.log 实测：`jit backend = Native, selfcheck = Some(42)` +
+  `native guest: retval=43 dispatcher_calls=1 syscall_seen=0x123` + `PASS`。
+- IPA 7.9MB 下载验证：主二进制含 `nativeBoot` 符号、LineageOS 24 文案、minOS 16.0，
+  Mesa EGL/Gallium + MoltenVK 框架齐全。交付在 `output/Graft.ipa`。
+
+**诚实结论**：这是首个真正构建成功、包含原生执行地基 + iDroid 五步引导的可装机 IPA。
+装机方式：TrollStore 或越狱签名（palera1n）。完整进桌面仍需多进程地址空间、binder、
+zygote/system_server/SurfaceFlinger、GPU 呈现 —— 本版不宣称已进桌面。
