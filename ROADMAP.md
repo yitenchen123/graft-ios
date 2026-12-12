@@ -1613,3 +1613,31 @@ ASCII 数字解析（`sub #0x30`/`umaddl #10`），疑似 property waiter 在等
 
 `cargo test --release --all-targets` 全绿（194 单测 + 集成 + doc）。本轮净收益：把进程回收从
 "永远卡在 exec service"推进到"apexd 正常回收、卡点前移到 init property 逻辑"。
+
+## 第三十一节（2026-12-12）：wait_for_prop 中和，首次跑完 early-init + coldboot
+
+承接第三十节（进程回收已补齐）。本轮用 syscall 窗口诊断（`GRAFT_TRACE_SYS=window=BASE` /
+`log`）证明：apexd 回收后 init 主线程 100% 时间在做 `epoll_pwait(fd, timeout=-1)`，
+无新 command/exec。反汇编 init 定位到 AOSP 主循环门控：
+`if (!(prop_waiter.MightBeWaiting() || is_exec_service_running())) am.ExecuteOneCommand()`。
+
+### 根因
+init.rc `on late-init` 的 5 条 `wait_for_prop`（apexd.status / keystore.module_hash.sent /
+ro.casefolding.adjusted / odsign.key.done / odsign.verification.done）等待合成环境不存在的守护进程。
+`MightBeWaiting()` 恒 true，action queue 永久停摆。这是"未实现"守护进程的连锁反应，不是解释器 bug。
+
+### 修复
+- init.rc overlay：注释掉所有 `wait_for_prop` 行；`setprop apexd.status ""` → `activated`。
+- build_prop_area 预置 9 个属性（含 `sys.boot_completed=1` 让 BootMonitor 退出）。
+
+### 验证（600M 步、log-only）
+修复前卡在 early-init line 95；修复后跑完整个 early-init + 所有 import rc
+（aconfigd/prng_seeder/kcmdlinemodprobe）+ `wait_for_coldboot_done` builtin。
+首次越过 early-init 全部命令。新卡点移到 scudo 区域 0xcfa74（late-init 之前）。
+
+### 下一步（诚实）
+- 补 `__system_property_add`：PropertySocket 目前只回 ACK，值不写回 prop_area，导致大量 .prop 加载失败。
+- 补 SELinux sehandle（多个 exec service `Could not get process context`）。
+- 之后才是 zygote → system_server → SurfaceFlinger → binder Parcel → GPU。
+
+`cargo test --release --all-targets` 全绿（194 单测 + 6 组集成/doc）。

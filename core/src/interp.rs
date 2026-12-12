@@ -122,6 +122,8 @@ pub static STXR_OKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// One-shot guard for the optional GRAFT_ABORT_DIAG register dump at the
 /// bionic FORTIFY writev(2). Purely diagnostic; no effect unless env var set.
 static ABORT_DIAG_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Counter for the optional GRAFT_POLL_DIAG (prints only the first few polls).
+static POLL_DIAG_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Anonymous `mmap` cursor. Sits between the loaded image/heap and the stack.
 const MMAP_BASE: u64 = 0x0000_2000_0000_0000;
@@ -1996,11 +1998,28 @@ impl Vm {
         let a3 = self.cpu.x[3];
         let a4 = self.cpu.x[4];
         let a5 = self.cpu.x[5];
-        if std::env::var_os("GRAFT_TRACE_SYS").is_some() {
-            eprintln!(
-                "sys [t{}] @{} {nr} ({a0:#x}, {a1:#x}, {a2:#x}, {a3:#x}, {a4:#x}) pc={:#x} lr={:#x} tls={:#x}",
-                self.current_tid, self.steps, self.cpu.pc, self.cpu.x[30], self.cpu.tls
-            );
+        let trace_window = std::env::var("GRAFT_TRACE_SYS")
+            .ok()
+            .map(|v| {
+                if let Some(rest) = v.strip_prefix("window=") {
+                    if let Ok(base) = rest.parse::<u64>() {
+                        return self.steps >= base && self.steps < base + 30_000;
+                    }
+                }
+                v != "window" || (self.steps >= 108_000_000 && self.steps < 108_030_000)
+            })
+            .unwrap_or(true);
+        let log_only = std::env::var("GRAFT_TRACE_SYS")
+            .ok()
+            .map(|v| v == "log")
+            .unwrap_or(false);
+        if std::env::var_os("GRAFT_TRACE_SYS").is_some() && trace_window {
+            if !log_only {
+                eprintln!(
+                    "sys [t{}] @{} {nr} ({a0:#x}, {a1:#x}, {a2:#x}, {a3:#x}, {a4:#x}) pc={:#x} lr={:#x} tls={:#x}",
+                    self.current_tid, self.steps, self.cpu.pc, self.cpu.x[30], self.cpu.tls
+                );
+            }
             // Writes carry the guest's own diagnostics; printing them inline
             // is the only way to read a LOG() that never reaches logd.
             if nr == SYS_WRITE && a2 > 0 && a2 < 4096 {
@@ -2129,6 +2148,11 @@ impl Vm {
                 const O_CLOEXEC: u64 = 0x8_0000;
                 let path = self.read_cstring(a1)?;
                 let fd = self.fs.open_at(a0 as i64, &path, a2) as i64;
+                if std::env::var_os("GRAFT_PROP_DIAG").is_some()
+                    && (path.contains("__properties__") || path.contains("property_info"))
+                {
+                    eprintln!("[PROP-DIAG] step={} openat({path}) flags={:#x} => fd={}", self.steps, a2, fd);
+                }
                 if a2 & O_CLOEXEC != 0 {
                     self.fs.mark_cloexec(fd);
                 }
@@ -2309,6 +2333,13 @@ impl Vm {
                 let pfds = a0;
                 let nfds = a1.min(4096);
                 let mut ready = 0i64;
+                let poll_diag = std::env::var_os("GRAFT_POLL_DIAG").is_some()
+                    && self.steps > 100_000_000
+                    && POLL_DIAG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2;
+                if poll_diag {
+                    eprintln!("[POLL-DIAG] step={} pc={:#x} timeout_ptr={:#x} sigmask={:#x} nfds={}",
+                        self.steps, self.cpu.pc, a2, a3, a1);
+                }
                 for i in 0..nfds {
                     let base = pfds + i * 8;
                     let raw = match self.mem.read(base, 8) {
@@ -2338,9 +2369,16 @@ impl Vm {
                         }
                     }
                     let _ = self.mem.write(base + 6, &revents.to_le_bytes());
+                    if poll_diag {
+                        eprintln!("[POLL-DIAG]   fd[{}]={} kind={} events={:#x} revents={:#x} exists={}",
+                            i, fd, self.fs.fd_kind(fd), events, revents, self.fs.fd_exists(fd));
+                    }
                     if revents != 0 {
                         ready += 1;
                     }
+                }
+                if poll_diag {
+                    eprintln!("[POLL-DIAG]   => ready={}", ready);
                 }
                 self.cpu.x[0] = ready as u64;
             }

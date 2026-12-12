@@ -3,7 +3,34 @@
 按「挡住启动」→「挡住安卓应用」→「工程化」排序。每一条都写清楚**为什么**挡、**怎么验证**，
 避免下次接着猜。
 
-## 本轮结论（最新·2026-12-11 深夜）：补齐进程回收 ABI（zombie/wait4/waitid/SIGCHLD）+ 消除 ueventd 重启风暴
+## 本轮结论（最新·2026-12-12）：wait_for_prop 中和 → 首次跑完 early-init + wait_for_coldboot_done
+
+**方法**：`GRAFT_TRACE_SYS=window=BASE|log` 按步数窗口抓 syscall，`GRAFT_POLL_DIAG`/`GRAFT_EPOLL_DIAG` 抓 fd 类型，反汇编 init 定位 LOG 字符串。真机 `real_stage.erofs` 验证。
+
+### 确凿修复：`wait_for_prop` 让 PropertyWaiter 永久阻塞 action queue
+
+**根因**：AOSP `init.cpp` 主循环 `if (!(prop_waiter.MightBeWaiting() || is_exec_service_running())) am.ExecuteOneCommand()`。
+init.rc 的 `on late-init` 有 5 条 `wait_for_prop`（`apexd.status=activated`、`keystore.module_hash.sent=true`、
+`ro.casefolding.adjusted=1`、`odsign.key.done=1`、`odsign.verification.done=1`）等合成环境永不存在的守护进程设置。
+`MightBeWaiting()` 恒 true → `ExecuteOneCommand()` 被跳过 → 主线程卡在 `epoll_pwait(fd, timeout=-1)`。
+证据：108M 步后 100% syscall 是 epoll_pwait（fd=epfd，注册 fd 均不 ready），无新 exec/command。
+
+**修复**：init.rc overlay 里把 `wait_for_prop` 行注释掉（纯启动同步点，无副作用），并把 preamble 的
+`setprop apexd.status ""` 改成 `activated`。同时在初始 prop_area 预置这些属性值 + `sys.boot_completed=1`。
+
+**验证**：修复前后对比（600M 步 log-only）：
+- 修复前：卡在 early-init line 95 `mkdir /dev/boringssl`（command 数 ~60 但停在 early-init 中段）。
+- 修复后：跑完**整个 early-init + 所有 import rc**（aconfigd/prng_seeder/kcmdlinemodprobe）+ `wait_for_coldboot_done` builtin。
+  这是本项目首次越过 early-init 全部命令、到达 builtin action 阶段。
+
+### 剩余卡点（诚实记录）
+- 600M 步耗尽在 scudo 区域 `0xcfa74`，`wait_for_coldboot_done` 之后、`on init`/late-init 之前。
+- 若干 exec service `failed: Could not get process context`（SELinux sehandle 未建，需补 selinux 支持）。
+- 大量 `Could not set 'X' while loading .prop files`：`__system_property_add` 未实现，PropertySocket 只回 ACK 不写 prop_area。
+- 距 zygote/system_server/SurfaceFlinger 仍需：binder Parcel 完整、GPU 栈、真实 property_service。
+- 诊断开关均默认关闭：`GRAFT_POLL_DIAG`/`EPOLL_DIAG`/`PROP_DIAG`、`GRAFT_TRACE_SYS=window=N|log`。
+
+## 上一轮结论（2026-12-11 深夜）：补齐进程回收 ABI（zombie/wait4/waitid/SIGCHLD）+ 消除 ueventd 重启风暴
 
 **方法**：`GRAFT_WAIT_DIAG`/`GRAFT_EXEC_DIAG` 精确记录 wait/exec 时序，不盲猜 pc。真机 `real_stage.erofs` 验证。
 

@@ -10,6 +10,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
+/// One-shot counter for GRAFT_EPOLL_DIAG (prints the first few epoll waits).
+static EPOLL_DIAG_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 use crate::vfs::{self, FileSource, MountTable, NodeKind};
 
 // AArch64 Linux syscall numbers (asm-generic/unistd.h).
@@ -817,6 +820,16 @@ impl GuestFs {
         let Some(epoll) = self.epolls.get(*idx) else {
             return Err(EBADF);
         };
+        if std::env::var_os("GRAFT_EPOLL_DIAG").is_some()
+            && EPOLL_DIAG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3
+        {
+            eprintln!("[EPOLL-DIAG] epfd={epfd} idx={idx} entries={}", epoll.entries.len());
+            for (fd, (mask, data)) in &epoll.entries {
+                let (r, w) = self.readiness(*fd);
+                eprintln!("[EPOLL-DIAG]   fd={} kind={} mask={:#x} data={:#x} readable={} writable={}",
+                    fd, self.fd_kind(*fd), mask, data, r, w);
+            }
+        }
         let mut out = Vec::new();
         for (fd, (mask, data)) in &epoll.entries {
             if out.len() >= max {
@@ -843,6 +856,27 @@ impl GuestFs {
     }
 
     /// Whether `fd` is a live descriptor in this table.
+    /// Human-readable fd kind for diagnostics (e.g. which fd a busy poll waits on).
+    pub fn fd_kind(&self, fd: u64) -> &'static str {
+        match self.fds.get(&fd) {
+            Some(Fd::Out) => "Out",
+            Some(Fd::In { .. }) => "In",
+            Some(Fd::File { .. }) => "File",
+            Some(Fd::Mounted { .. }) => "Mounted",
+            Some(Fd::Dir { .. }) => "Dir",
+            Some(Fd::PipeRead(_)) => "PipeRead",
+            Some(Fd::PipeWrite(_)) => "PipeWrite",
+            Some(Fd::Socket { .. }) => "Socket",
+            Some(Fd::LogSocket) => "LogSocket",
+            Some(Fd::PropertySocket(_)) => "PropertySocket",
+            Some(Fd::Unconnected) => "Unconnected",
+            Some(Fd::Event(_)) => "Event",
+            Some(Fd::Epoll(_)) => "Epoll",
+            Some(Fd::Binder) => "Binder",
+            None => "none",
+        }
+    }
+
     pub fn fd_exists(&self, fd: u64) -> bool {
         self.fds.contains_key(&fd)
     }

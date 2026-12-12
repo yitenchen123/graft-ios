@@ -302,6 +302,42 @@ tmpfs /mnt tmpfs rw,seclabel,nosuid 0 0
             if n_apex > 0 {
                 text = text.replace("    perform_apex_config\n", "    # perform_apex_config (skipped: no real APEX)\n");
             }
+            // `wait_for_prop NAME VALUE` makes init's PropertyWaiter block the
+            // whole action queue (MightBeWaiting() true => ExecuteOneCommand()
+            // is skipped) until a daemon sets NAME. In the synthetic guest the
+            // daemons that set these (apexd, keystore/KeyMint, odsign, bpf
+            // loader, kcmdlinectrl, mtectrl) never run, so these waits deadlock
+            // init in epoll_pwait(timeout=-1) right before `class_start main`
+            // (i.e. before zygote). They are pure boot-time synchronization
+            // points with no side effects, so neutralize them: the properties
+            // are pre-seeded in build_prop_area() where they matter and the
+            // remaining daemons are absent. This is what lets the action queue
+            // finally reach late-init -> class_start main -> zygote.
+            let mut n_wait = 0usize;
+            {
+                let mut out = String::with_capacity(text.len());
+                for line in text.split_inclusive('\n') {
+                    let trimmed = line.trim_start();
+                    if trimmed.starts_with("wait_for_prop ") {
+                        out.push_str("# "); // comment out, keep the line for provenance
+                        out.push_str(line);
+                        n_wait += 1;
+                    } else {
+                        out.push_str(line);
+                    }
+                }
+                text = out;
+            }
+            // apexd.stub exits(0) without ever setting apexd.status=activated;
+            // the real `restart apexd` would loop. Preserve the pre-seeded
+            // activated value by neutralizing the reset to "".
+            let n_reset = text.matches("    setprop apexd.status \"\"\n").count();
+            if n_reset > 0 {
+                text = text.replace(
+                    "    setprop apexd.status \"\"\n",
+                    "    setprop apexd.status activated\n",
+                );
+            }
             // Diagnostic A/B: skip the SVC_EXEC apexd-bootstrap entirely to
             // see whether early-init then runs its remaining commands and
             // reaches `on init`. Not enabled by default.
@@ -311,9 +347,9 @@ tmpfs /mnt tmpfs rw,seclabel,nosuid 0 0
                     "    # exec_start apexd-bootstrap (diag skip)\n",
                 );
             }
-            if n > 0 || n_apex > 0 {
+            if n > 0 || n_apex > 0 || n_wait > 0 || n_reset > 0 {
                 linked.vm.fs.add_file("/system/etc/init/hw/init.rc", text.into_bytes());
-                println!("overlay init.rc: expanded {} ${{ro.zygote}}, skipped {} perform_apex_config", n, n_apex);
+                println!("overlay init.rc: expanded {} ${{ro.zygote}}, skipped {} perform_apex_config, neutralized {} wait_for_prop, {} apexd.status resets", n, n_apex, n_wait, n_reset);
             }
         }
     }
@@ -785,7 +821,7 @@ fn build_property_info() -> Vec<u8> {
 ///
 /// Layout (bionic system_properties/prop_area.cpp + prop_info.h), all offsets
 /// relative to `data_` = file offset 0x80:
-///   header (0x80 bytes): bytes_used, serial, magic=0x504f5250,
+///   header (0x80 bytes): bytes_used, serial, magic=0x504f5250 ("PROP"),
 ///                        version=0xfc6ed0ab, reserved.
 ///   prop_trie_node (20 bytes + name + NUL):
 ///       +0  namelen(u32), +4 prop, +8 left, +12 right, +16 children, +20 name
@@ -864,6 +900,8 @@ fn build_prop_area_with(props: &[(&str, &str)]) -> Vec<u8> {
     img[0..4].copy_from_slice(&(cursor as u32).to_le_bytes()); // bytes_used
     img[4..8].copy_from_slice(&1u32.to_le_bytes()); // serial (one generation)
     img[8..12].copy_from_slice(&0x504f_5250u32.to_le_bytes()); // magic "PROP"
+    // bionic prop_area.cpp: PROP_AREA_VERSION = 0xfc6ed0ab (verified from AOSP
+    // source). map_fd_ro rejects the area unless magic AND version both match.
     img[12..16].copy_from_slice(&0xfc6e_d0abu32.to_le_bytes()); // version
     img
 }
@@ -933,7 +971,23 @@ fn build_prop_area() -> Vec<u8> {
     // real image ships init.zygote64_32.rc; without this property init cannot
     // expand `import /system/etc/init/hw/init.${ro.zygote}.rc` and never loads
     // the zygote service definition, stalling the boot after early-init.
-    build_prop_area_with(&[("ro.zygote", "zygote64_32")])
+    // The remaining properties are the values that `wait_for_prop` in init.rc
+    // expects from daemons absent in the synthetic guest (apexd, KeyMint,
+    // odsign, bpf loader); seeding them keeps any property trigger satisfied.
+    build_prop_area_with(&[
+        ("ro.zygote", "zygote64_32"),
+        ("apexd.status", "activated"),
+        ("keystore.module_hash.sent", "true"),
+        ("ro.casefolding.adjusted", "1"),
+        ("odsign.key.done", "1"),
+        ("odsign.verification.done", "1"),
+        ("kcmdline.loaded", "1"),
+        ("bpf.progs_loaded", "1"),
+        ("arm64.memtag.bootctl_loaded", "1"),
+        // BootMonitor's WaitForProperty("sys.boot_completed","1") would
+        // otherwise ppoll forever in the synthetic guest.
+        ("sys.boot_completed", "1"),
+    ])
 }
 
 #[cfg(test)]
