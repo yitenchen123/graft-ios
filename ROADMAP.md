@@ -1756,3 +1756,24 @@ madvise(DONTNEED) → clock_gettime`，地址每次 +4K 推进。
   + scudo markFreeBlocks 都是真实但极慢的工作。无「一行 ABI 修复」可解。
 - 剩余功能缺口仍需补齐：SELinux sehandle（exec service process context）、
   zygote → system_server → SurfaceFlinger、binder Parcel、GPU。
+
+## 第三十五节（2026-12-12）：真内核路线调研 —— Apple 生态硬门槛（决策归档）
+
+用户要求当晚进 Android 17 桌面。经实证，此目标在纯解释器路线不可达，转真内核路线
+又被 Apple 生态门槛阻断，属环境/商业限制而非可加派的工程量。归档如下，不再重复调研。
+
+- **唯一现成实现**：`imxieyi/Kernarium`（GPL-2.0，UML 真 arm64 内核 + iSH 解释器 + KosmicKrisp）。
+  Release 有预编译内核、LineageOS 24 镜像与完整 IPA。
+- **设备门槛**：Andarium 需 iOS 26+ / A14+；目标 A11 / iOS 16.7 不匹配，KosmicKrisp 需 Metal 4。
+- **权限门槛**：`Andarium.entitlements` 的两个 `com.apple.developer.kernel.*` 均为 Apple 私有审批项；
+  JIT 需真机调试器准备可执行内存，源码有硬 `#error`。
+- **构建门槛**：`CMakeLists.txt` 非 Apple 即 FATAL_ERROR；公有仓库无 CI workflow；依赖需私有静态前缀。
+  本沙箱 x86_64、无 KVM/qemu/Xcode/Apple SDK。
+- **结论**：进桌面=false，今晚不可兑现，非态度问题。
+
+### 三条决策路径（待用户选择）
+1. 换 iOS26+/A14+ 设备 → 侧载现成 IPA，分钟级桌面（非自研）。
+2. 继续 A11 纯解释器长期工程（吞吐 + SELinux + framework + GPU），无当晚桌面。
+3. 搭真内核链，需 Apple 设备 + 私有 entitlement 审批，当前环境不具备。
+
+此前进度保留：b809a4d，197 单测全绿。本轮无代码改动。
