@@ -36,48 +36,76 @@ final class GraphicsLibraryProbe: ObservableObject {
     @Published private(set) var entries: [Entry] = []
     @Published private(set) var probed = false
 
-    /// Libraries Graft ships, in load order (MoltenVK first: MesaGallium links it).
-    private static let manifest: [(name: String, path: String)] = [
-        ("libMoltenVK.dylib", "Frameworks/libMoltenVK.dylib"),
-        ("MoltenVK.framework", "Frameworks/MoltenVK.framework/MoltenVK"),
-        ("MesaEGL.framework", "Frameworks/MesaEGL.framework/MesaEGL"),
-        ("MesaGallium.framework", "Frameworks/MesaGallium.framework/MesaGallium"),
+    /// Libraries Graft ships, in DEPENDENCY order. MesaEGL -> MesaGallium ->
+    /// libMoltenVK, so the Vulkan ICD must be loaded first and its handle kept
+    /// alive; otherwise dyld cannot resolve `@rpath/libMoltenVK.dylib`.
+    /// `candidates` are bundle-relative: XcodeGen's resource copy of a bare
+    /// .dylib historically lands at the bundle ROOT while frameworks land in
+    /// Frameworks/, so we accept both and prefer the Frameworks/ copy (which
+    /// is what @rpath needs for Mesa's own dependency resolution).
+    private static let manifest: [(name: String, candidates: [String])] = [
+        ("libMoltenVK.dylib", ["Frameworks/libMoltenVK.dylib", "libMoltenVK.dylib"]),
+        ("MoltenVK.framework", ["Frameworks/MoltenVK.framework/MoltenVK"]),
+        ("MesaGallium.framework", ["Frameworks/MesaGallium.framework/MesaGallium"]),
+        ("MesaEGL.framework", ["Frameworks/MesaEGL.framework/MesaEGL"]),
     ]
 
-    /// Probe every shipped library. Safe to call repeatedly — each call
-    /// re-runs dlopen so a library that failed once can be retried.
+    /// Handles kept open for the lifetime of the probe. Releasing the Vulkan
+    /// ICD before Mesa loads would make `@rpath/libMoltenVK.dylib` unresolvable.
+    private var keptHandles: [UnsafeMutableRawPointer] = []
+
+    /// Probe every shipped library in dependency order. Safe to call
+    /// repeatedly — each call re-runs dlopen so a library that failed once can
+    /// be retried.
     func probe() {
         let bundlePath = Bundle.main.bundlePath
         var result: [Entry] = []
+        // Preload the root-level dylib into Frameworks/ at runtime when a
+        // stale bundle lacks it there. Best-effort; failures are non-fatal.
+        Self.ensureMoltenVKInFrameworks(bundlePath: bundlePath)
+
+        //RTLD_GLOBAL exports MoltenVK's symbols so MesaGallium can bind to it.
+        let flags = RTLD_LAZY | RTLD_GLOBAL
 
         for item in Self.manifest {
-            let full = (bundlePath as NSString).appendingPathComponent(item.path)
-            let exists = FileManager.default.fileExists(atPath: full)
-            let size = exists
-                ? (try? FileManager.default.attributesOfItem(atPath: full)[.size] as? Int64) ?? 0
-                : 0
+            let resolved = item.candidates
+                .map { (bundlePath as NSString).appendingPathComponent($0) }
+                .first { FileManager.default.fileExists(atPath: $0) }
 
+            guard let full = resolved else {
+                result.append(Entry(
+                    name: item.name,
+                    expectedPath: item.candidates.joined(separator: " | "),
+                    resolvedPath: nil,
+                    fileSize: 0,
+                    loadState: .missing,
+                    minIOS: nil,
+                    detail: "bundle 中不存在该文件（已找：\(item.candidates.joined(separator: ", "))）"
+                ))
+                continue
+            }
+
+            let size = (try? FileManager.default.attributesOfItem(atPath: full)[.size] as? Int64) ?? 0
             var state: Entry.LoadState = .missing
-            var detail = exists ? "" : "bundle 中不存在该文件"
-            if exists {
-                if let handle = dlopen(full, RTLD_LAZY | RTLD_LOCAL) {
-                    state = .loaded
-                    detail = "dlopen 成功"
-                    dlclose(handle)
-                } else {
-                    state = .failed
-                    let err = dlerror().map { String(cString: $0) } ?? "未知错误"
-                    detail = err
-                }
+            var detail = ""
+            if let handle = dlopen(full, flags) {
+                state = .loaded
+                detail = "dlopen 成功"
+                // Keep the handle alive so dependent libraries stay resolvable.
+                keptHandles.append(handle)
+            } else {
+                state = .failed
+                let err = dlerror().map { String(cString: $0) } ?? "未知错误"
+                detail = err
             }
 
             result.append(Entry(
                 name: item.name,
-                expectedPath: item.path,
-                resolvedPath: exists ? full : nil,
+                expectedPath: item.candidates[0],
+                resolvedPath: full,
                 fileSize: size,
                 loadState: state,
-                minIOS: exists ? Self.readMinIOS(path: full) : nil,
+                minIOS: Self.readMinIOS(path: full),
                 detail: detail
             ))
         }
@@ -86,6 +114,20 @@ final class GraphicsLibraryProbe: ObservableObject {
             self.entries = result
             self.probed = true
         }
+    }
+
+    /// If the bare .dylib only exists at the bundle root (old XcodeGen copy
+    /// behaviour) and Frameworks/ lacks it, copy it there so MesaGallium's
+    /// `@rpath/libMoltenVK.dylib` resolves. Writable on jailbroken/TrollStore
+    /// installs; on a sandboxed app this is a harmless no-op.
+    private static func ensureMoltenVKInFrameworks(bundlePath: String) {
+        let fm = FileManager.default
+        let root = (bundlePath as NSString).appendingPathComponent("libMoltenVK.dylib")
+        let fwDir = (bundlePath as NSString).appendingPathComponent("Frameworks")
+        let dest = (fwDir as NSString).appendingPathComponent("libMoltenVK.dylib")
+        guard fm.fileExists(atPath: root), !fm.fileExists(atPath: dest) else { return }
+        try? fm.createDirectory(atPath: fwDir, withIntermediateDirectories: true)
+        try? fm.copyItem(atPath: root, toPath: dest)
     }
 
     var allLoaded: Bool {

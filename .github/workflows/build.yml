@@ -215,6 +215,25 @@ jobs:
             OTHER_LDFLAGS='$(inherited) '"$LIB" \
             build
 
+      - name: Place libMoltenVK in Frameworks/ (@rpath resolution)
+        working-directory: app
+        run: |
+          set -euo pipefail
+          APP=build/Build/Products/Release-iphoneos/Graft.app
+          mkdir -p "$APP/Frameworks"
+          # XcodeGen copies a bare .dylib to the bundle ROOT, but MesaGallium
+          # links @rpath/libMoltenVK.dylib and LD_RUNPATH is @executable_path/Frameworks.
+          # Put a copy where @rpath actually resolves; keep the root copy too.
+          if [ -f "$APP/libMoltenVK.dylib" ]; then
+            cp -f "$APP/libMoltenVK.dylib" "$APP/Frameworks/libMoltenVK.dylib"
+          elif [ -f Graft/Frameworks/libMoltenVK.dylib ]; then
+            cp -f Graft/Frameworks/libMoltenVK.dylib "$APP/Frameworks/libMoltenVK.dylib"
+          else
+            echo "::error::libMoltenVK.dylib not found anywhere"; exit 1
+          fi
+          ls -lh "$APP/Frameworks/libMoltenVK.dylib"
+          echo "libMoltenVK staged into Frameworks/"
+
       - name: Package IPA (unsigned)
         working-directory: app
         run: |
@@ -231,7 +250,7 @@ jobs:
           LIST=$(unzip -l ipa/Graft.ipa)
           for p in 'MesaEGL.framework/MesaEGL' \
                    'MesaGallium.framework/MesaGallium' \
-                   'libMoltenVK.dylib' \
+                   'Frameworks/libMoltenVK.dylib' \
                    'MoltenVK.framework/MoltenVK'; do
             echo "$LIST" | grep -q "$p" || { echo "MISSING in IPA: $p" >&2; exit 1; }
           done
