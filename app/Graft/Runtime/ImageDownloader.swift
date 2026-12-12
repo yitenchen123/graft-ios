@@ -33,8 +33,10 @@ final class ImageDownloader: NSObject, ObservableObject {
         return docs.appendingPathComponent("system.erofs")
     }
 
-    /// Default Android 17 image URL. Users can override with any direct
-    /// system.erofs / system.img link; empty means "use bundled image".
+    /// Default LineageOS 24 (Android 17) image URL. Users paste a direct
+    /// `system.erofs` link from a LineageOS build; empty means "use the image
+    /// bundled in the IPA". A LineageOS rootfs is ~1 GB (AOT builds smaller),
+    /// far smaller than the ~10.8 GB iOS firmware iDroid downloads.
     static let defaultURL = ""
 
     private var task: URLSessionDownloadTask?

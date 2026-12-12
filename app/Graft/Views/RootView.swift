@@ -10,7 +10,14 @@ import SwiftUI
 /// - 应用: APK import
 /// - 设置: JIT, root, device coverage
 struct RootView: View {
-    @State private var tab = 0
+    /// Set by onboarding so "开始" lands directly on the setup/download page.
+    var initialTab: Int = 0
+    @State private var tab: Int
+
+    init(initialTab: Int = 0) {
+        self.initialTab = initialTab
+        _tab = State(initialValue: initialTab)
+    }
 
     var body: some View {
         TabView(selection: $tab) {

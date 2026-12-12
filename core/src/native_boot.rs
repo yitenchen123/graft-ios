@@ -17,24 +17,69 @@ use std::ffi::c_int;
 #[cfg(all(target_arch = "aarch64", not(target_os = "ios")))]
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// Number of guest `svc` instructions that reached the userspace dispatcher.
 pub static DISPATCH_CALLS: AtomicU64 = AtomicU64::new(0);
 /// Last syscall number (guest x8) seen by the dispatcher.
 pub static LAST_SYSCALL: AtomicU64 = AtomicU64::new(0);
 
+/// Bytes the guest wrote through `write()` syscalls, captured by the userspace
+/// kernel. The guest's buffer is a real address (guest VA == host VA, the whole
+/// point of the iDroid fixed window), so the dispatcher reads it directly —
+/// exactly how iDroid's `ikernel` answers bionic's `write`.
+static GUEST_OUTPUT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+fn reset_guest_state() {
+    DISPATCH_CALLS.store(0, Ordering::SeqCst);
+    LAST_SYSCALL.store(0, Ordering::SeqCst);
+    if let Ok(mut out) = GUEST_OUTPUT.lock() {
+        out.clear();
+    }
+}
+
 /// The signature the patched `svc` trampoline branches to.
 ///
 /// Per `native.rs` stub layout the guest register frame is saved on the stack:
 /// frame[0]=x0(arg0) ... frame[5]=x5(arg5), frame[8]=x8(syscall nr).
 /// The return value is written back into frame[0] by the stub.
-extern "C" fn userspace_dispatch(syscall_num: u64, _frame: *const u64) -> u64 {
+extern "C" fn userspace_dispatch(syscall_num: u64, frame: *const u64) -> u64 {
+    use crate::abi::syscalls::{
+        SYS_EXIT, SYS_EXIT_GROUP, SYS_GETPID, SYS_GETTID, SYS_WRITE,
+    };
+
     DISPATCH_CALLS.fetch_add(1, Ordering::SeqCst);
     LAST_SYSCALL.store(syscall_num, Ordering::SeqCst);
-    // Minimal, honest userspace kernel: acknowledge the syscall. Real syscall
-    // semantics (binder/property/vfs) live in `Vm::syscall` and are layered on
-    // in the interpreter path; this dispatcher proves the *trap* mechanism.
-    0x2a // 42 — recognisable sentinel for the self-contained guest
+
+    // A null frame only happens in a direct unit-test call; never dereference.
+    if frame.is_null() {
+        return 0;
+    }
+    let arg = |i: usize| unsafe { *frame.add(i) };
+
+    match syscall_num {
+        SYS_WRITE => {
+            let _fd = arg(0); // x0
+            let buf = arg(1) as *const u8; // x1 — real guest address
+            let len = arg(2) as usize; // x2
+            // guest VA == host VA: the buffer is directly readable. Bound the
+            // length so a malformed guest cannot make the host read wildly.
+            if !buf.is_null() && len <= 64 * 1024 {
+                let bytes = unsafe { std::slice::from_raw_parts(buf, len) };
+                if let Ok(mut out) = GUEST_OUTPUT.lock() {
+                    out.extend_from_slice(bytes);
+                }
+                len as u64 // write() returns bytes written
+            } else {
+                (-9i64) as u64 // -EBADF
+            }
+        }
+        SYS_GETPID | SYS_GETTID => 1, // the guest is PID/TID 1
+        SYS_EXIT | SYS_EXIT_GROUP => 0,
+        // No guest code on the real-device path relies on these yet; answer
+        // -ENOSYS rather than fabricating a value.
+        _ => (-38i64) as u64, // -ENOSYS
+    }
 }
 
 #[derive(Debug, Default)]
@@ -57,6 +102,8 @@ pub struct NativeBootReport {
     pub dispatch_calls: u64,
     /// Last syscall number the dispatcher saw.
     pub syscall_seen: u64,
+    /// Bytes the guest actually wrote via the write() syscall (via svc).
+    pub guest_write: String,
     /// Human-readable stage result / reason.
     pub reason: String,
 }
@@ -70,7 +117,7 @@ impl NativeBootReport {
                 "{{\"ok\":{},\"backend\":\"{}\",\"selfcheck\":{},",
                 "\"program\":\"{}\",\"svc_sites\":{},\"libraries\":{},",
                 "\"guest_retval\":{},\"dispatch_calls\":{},\"syscall_seen\":{},",
-                "\"reason\":\"{}\"}}"
+                "\"guest_write\":\"{}\",\"reason\":\"{}\"}}"
             ),
             self.ok,
             esc(&self.backend),
@@ -81,6 +128,7 @@ impl NativeBootReport {
             self.guest_retval.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             self.dispatch_calls,
             self.syscall_seen,
+            esc(&self.guest_write),
             esc(&self.reason),
         )
     }
@@ -89,11 +137,11 @@ impl NativeBootReport {
 /// Execute a self-contained guest program natively: real arm64 code, `svc`
 /// patched to `userspace_dispatch`, dispatcher answers, execution resumes.
 ///
-/// Returns `(retval, dispatch_calls, syscall_seen)` on hosts that can execute
-/// runtime-generated code (aarch64 Linux/macOS, and a jailbroken iPhone X where
-/// `mmap(PROT_EXEC)` is available). `None` on non-executing hosts.
+/// Returns `(retval, dispatch_calls, syscall_seen, guest_write)` on hosts that
+/// can execute runtime-generated code (aarch64 Linux/macOS, and a jailbroken
+/// iPhone X where `mmap(PROT_EXEC)` is available). `None` on non-executing hosts.
 #[cfg(all(target_arch = "aarch64", not(target_os = "ios")))]
-fn run_native_guest() -> Option<(i32, u64, u64)> {
+fn run_native_guest() -> Option<(i32, u64, u64, String)> {
     use crate::native::{self, Region};
 
     #[cfg(target_os = "macos")]
@@ -112,8 +160,7 @@ fn run_native_guest() -> Option<(i32, u64, u64)> {
         fn munmap(addr: *mut c_void, len: usize) -> c_int;
     }
 
-    DISPATCH_CALLS.store(0, Ordering::SeqCst);
-    LAST_SYSCALL.store(0, Ordering::SeqCst);
+    reset_guest_state();
     let page = 4096usize;
     unsafe {
         let base = mmap(
@@ -127,15 +174,25 @@ fn run_native_guest() -> Option<(i32, u64, u64)> {
         if base == usize::MAX as *mut c_void {
             return None;
         }
-        // movz w8,#0x123 ; movz w0,#7 ; svc #0 ; add w0,w0,#1 ; ret
-        let words: [u32; 5] = [
-            0x5280_2468,
-            0x5280_00e0,
-            0xd400_0001,
-            0x1100_0400,
-            0xd65f_03c0,
+        // A real guest that asks the userspace kernel to write "GRAFT\n":
+        //   mov  x0, #1          ; fd = stdout
+        //   adr  x1, msg         ; buf (real address, guest VA == host VA)
+        //   mov  x2, #6          ; len("GRAFT\n")
+        //   mov  x8, #64         ; SYS_WRITE
+        //   svc  #0              ; -> userspace_dispatch (patched to `b stub`)
+        //   ret                  ; x0 = write() return value (6)
+        //   msg: "GRAFT\n"
+        // Generated with aarch64-linux-gnu-as; see TODO section 38.
+        let words: [u32; 6] = [
+            0xd280_0020, // mov x0, #1
+            0x1000_00a1, // adr x1, msg (+0x18)
+            0xd280_00c2, // mov x2, #6
+            0xd280_0808, // mov x8, #64 (SYS_WRITE)
+            0xd400_0001, // svc #0
+            0xd65f_03c0, // ret
         ];
         let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        code.extend_from_slice(b"GRAFT\n");
         let stub_base = base as u64 + page as u64;
         let dispatch = userspace_dispatch as u64;
         let regions = [Region { vaddr: base as u64, bytes: &code }];
@@ -162,12 +219,16 @@ fn run_native_guest() -> Option<(i32, u64, u64)> {
         munmap(base, 2 * page);
         let calls = DISPATCH_CALLS.load(Ordering::SeqCst);
         let seen = LAST_SYSCALL.load(Ordering::SeqCst);
-        Some((result, calls, seen))
+        let written = GUEST_OUTPUT
+            .lock()
+            .map(|o| String::from_utf8_lossy(&o).into_owned())
+            .unwrap_or_default();
+        Some((result, calls, seen, written))
     }
 }
 
 #[cfg(not(all(target_arch = "aarch64", not(target_os = "ios"))))]
-fn run_native_guest() -> Option<(i32, u64, u64)> {
+fn run_native_guest() -> Option<(i32, u64, u64, String)> {
     None
 }
 
@@ -239,11 +300,13 @@ pub fn native_boot_probe(image_path: &str) -> NativeBootReport {
     };
     report.selfcheck = selfcheck;
 
-    // Stage 1: native execution + userspace svc interception.
-    if let Some((retval, calls, seen)) = run_native_guest() {
+    // Stage 1: native execution + userspace svc interception, where the guest
+    // asks the userspace kernel to write() a real string.
+    if let Some((retval, calls, seen, written)) = run_native_guest() {
         report.guest_retval = Some(retval);
         report.dispatch_calls = calls;
         report.syscall_seen = seen;
+        report.guest_write = written;
     }
 
     // Stage 2: load + rebase + svc-patch the real image.
@@ -266,19 +329,26 @@ pub fn native_boot_probe(image_path: &str) -> NativeBootReport {
     }
 
     let native_ok = report.selfcheck == Some(42);
-    let svc_ok = report.guest_retval == Some(0x2b)
+    // The guest's write("GRAFT\n") must return 6, reach SYS_WRITE(64), and the
+    // userspace kernel must have captured exactly those bytes — proving a real
+    // syscall round-trip, not a canned sentinel.
+    let svc_ok = report.guest_retval == Some(6)
         && report.dispatch_calls >= 1
-        && report.syscall_seen == 0x123;
+        && report.syscall_seen == 64
+        && report.guest_write == "GRAFT\n";
     report.ok = native_ok && svc_ok && report.svc_sites > 0;
     report.reason = if report.ok {
         format!(
-            "原生执行地基通过：guest 原生码执行 + {} 次 svc 用户态拦截；{} 已重定位链接，{} 个 svc 点可 patch。完整 zygote/桌面仍需多进程地址空间与 binder/GPU 编排。",
-            report.dispatch_calls, report.program, report.svc_sites
+            "用户态内核通过：guest 原生码执行 write() → svc 被用户态拦截并真实应答（写回 {} 字节「{}」）→ 恢复执行；{} 已重定位链接，{} 个 svc 点可 patch。完整 zygote/桌面仍需多进程地址空间与 binder/GPU 编排。",
+            report.guest_retval.unwrap_or(0),
+            report.guest_write.trim_end(),
+            report.program,
+            report.svc_sites
         )
     } else {
         format!(
-            "地基未全部通过：native={} svc={} sites={}",
-            native_ok, svc_ok, report.svc_sites
+            "地基未全部通过：native={} svc={} sites={} write={:?}",
+            native_ok, svc_ok, report.svc_sites, report.guest_write
         )
     };
     report
@@ -298,18 +368,37 @@ mod tests {
         for key in [
             "\"ok\"", "\"backend\"", "\"selfcheck\"", "\"program\"",
             "\"svc_sites\"", "\"libraries\"", "\"guest_retval\"",
-            "\"dispatch_calls\"", "\"syscall_seen\"", "\"reason\"",
+            "\"dispatch_calls\"", "\"syscall_seen\"", "\"guest_write\"",
+            "\"reason\"",
         ] {
             assert!(j.contains(key), "missing {key} in {j}");
         }
     }
 
     #[test]
-    fn dispatcher_counts_calls() {
-        DISPATCH_CALLS.store(0, Ordering::SeqCst);
-        let v = userspace_dispatch(0x123, std::ptr::null());
-        assert_eq!(v, 0x2a);
+    fn dispatcher_answers_write_with_real_bytes() {
+        use crate::abi::syscalls::SYS_WRITE;
+
+        reset_guest_state();
+        let msg = b"GRAFT\n";
+        // frame[0]=x0(fd), frame[1]=x1(buf), frame[2]=x2(len), frame[8]=x8(nr)
+        let mut frame = [0u64; 16];
+        frame[0] = 1;
+        frame[1] = msg.as_ptr() as u64;
+        frame[2] = msg.len() as u64;
+        let ret = userspace_dispatch(SYS_WRITE, frame.as_ptr());
+        assert_eq!(ret, msg.len() as u64, "write() must return byte count");
         assert_eq!(DISPATCH_CALLS.load(Ordering::SeqCst), 1);
-        assert_eq!(LAST_SYSCALL.load(Ordering::SeqCst), 0x123);
+        assert_eq!(LAST_SYSCALL.load(Ordering::SeqCst), SYS_WRITE);
+        assert_eq!(GUEST_OUTPUT.lock().unwrap().as_slice(), msg);
+    }
+
+    #[test]
+    fn dispatcher_null_frame_is_safe() {
+        reset_guest_state();
+        // Direct test call with no guest frame must not dereference null.
+        let ret = userspace_dispatch(0x123, std::ptr::null());
+        assert_eq!(ret, 0);
+        assert_eq!(DISPATCH_CALLS.load(Ordering::SeqCst), 1);
     }
 }

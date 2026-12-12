@@ -1797,3 +1797,13 @@ Android 17 用户态到桌面，再做 iOS 沙箱适配。
 
 剩余（长期）：多进程地址空间、binder、zygote/system_server/SurfaceFlinger、GPU 呈现。
 本版交付的是原生执行地基的可测版本，不宣称进桌面。
+
+## 第三十八节（2026-12-12）：iDroid 式引导 + 真 syscall 内核
+
+- 首次引导页 `WelcomeView`（欢迎→开始→检测+下载 LineageOS），`@AppStorage` 控制，落到安装 tab。
+- 文案纠正：Android 用 LineageOS（~1GB），非 iOS 固件（10.8GB）。
+- `userspace_dispatch` 真应答 write/getpid/exit（不再硬编码 42）；guest 真调用 write("GRAFT\n")；
+  aarch64+qemu 实测 write 往返成功（retval=6, syscall=64, 输出捕获）。
+- 200 单测全绿，iOS 库含 `_graft_native_boot`。
+
+剩余（长期）：多进程地址空间、binder、zygote/system_server/SurfaceFlinger、GPU。本版仍不宣称进桌面。

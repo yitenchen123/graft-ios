@@ -873,3 +873,32 @@ RWX/JIT 与无沙盒条件齐备；要求放弃解释器、走 iDroid 那条路�
 - 用户在越狱 iPhone X 上点「启动 Android」可看到原生执行地基的真实测量值。
 
 **CI**：`native-exec` job 在 xcode-27（Apple Silicon）跑端到端门禁；IPA 照常构建。
+
+## 第三十八节（2026-12-12）：iDroid 式首次引导 + 真用户态 syscall 内核
+
+**用户线索**：给出 iDroid 首次打开界面截图（欢迎页 → 开始 → 检查设备 → 下载 iOS 固件约10.8GB）。
+要求 graft-ios 做成同样流程，并纠正：Android 侧用 LineageOS，镜像没那么大。
+
+### 落地
+1. **iDroid 式首次引导页**（`app/Graft/Views/WelcomeView.swift`）：
+   - 全屏欢迎页「欢迎使用 Graft / 在这个 App 里原生运行 Android 17」。
+   - 文案对齐 iDroid 截图：首次启动检查设备（越狱/JIT/RWX/空间）→ 下载 LineageOS 镜像 → 准备；只需一次，可离开 App。
+   - 明确标注「LineageOS 约 1 GB（AOT 更小），远小于 iOS 10.8GB 固件」。
+   - 绿色「开始」按钮 → `@AppStorage("graft.onboarded")` 置位 → 进入主界面并直接落到「安装系统」tab。
+   - `GraftApp` 用 `onboarded` 状态在 WelcomeView / RootView 间切换；`RootView` 加 `initialTab` 参数。
+2. **下载页/下载器文案统一 LineageOS**：SetupView 下载卡片、ImageDownloader 注释均改 LineageOS 24 / ~1GB。
+3. **dispatcher 从假应答升级为真用户态内核**（`core/src/native_boot.rs`）：
+   - 之前 `userspace_dispatch` 硬编码返回 42（只证明陷阱机制）。本轮真正应答
+     `SYS_WRITE(64)`：guest 的 buf 是真实地址（guest VA==host VA），内核直接读取并捕获输出；
+     另应答 `getpid/gettid/exit/exit_group`，其余返回 -ENOSYS。
+   - guest 程序改为真调用 `write(1,"GRAFT\n",6)` 后 `ret`（汇编器生成机器码，TODO 内含字节）。
+   - aarch64+qemu 端到端实测：`guest_retval=6, dispatch_calls=1, syscall_seen=64, guest_write="GRAFT\n"`。
+   - report 加 `guest_write` 字段；Swift `NativeBootReport` 同步，`svcIntercepted` 判定改为 write 往返。
+
+### 验证
+- 200 单测全绿（新增 2 个 dispatcher 测试：真 write 字节捕获 + null frame 安全）。
+- iOS 静态库含 `_graft_native_boot` 符号；aarch64 端到端 write 往返通过。
+- Swift 文件大括号配平检查全 OK（本沙箱无 swiftc，未做真机编译）。
+
+### 诚实结论（不变）
+- 这是 iDroid 地基 + 首次引导体验，不是桌面。完整桌面仍需多进程地址空间、binder、zygote/system_server/SurfaceFlinger、GPU。

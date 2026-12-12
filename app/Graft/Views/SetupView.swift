@@ -81,9 +81,12 @@ struct SetupView: View {
     // MARK: - Download
 
     private var downloadCard: some View {
-        GraftCard(title: "第二步：下载 Android 17 镜像", systemImage: "arrow.down.circle") {
+        GraftCard(title: "第二步：下载 LineageOS 24（Android 17）镜像", systemImage: "arrow.down.circle") {
             VStack(spacing: 12) {
-                TextField("system.erofs 直链（留空用 IPA 内置镜像）", text: $urlText)
+                Text("LineageOS 镜像约 1 GB（AOT 版更小），远小于 iOS 固件。填入 system.erofs 直链即可断点续传下载。")
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                TextField("LineageOS system.erofs 直链（留空用 IPA 内置镜像）", text: $urlText)
                     .font(GraftTheme.Type_.monoSmall)
                     .textFieldStyle(.roundedBorder)
                     .autocapitalization(.none)

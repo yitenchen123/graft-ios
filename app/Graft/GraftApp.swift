@@ -7,6 +7,10 @@ struct GraftApp: App {
     @StateObject private var lab = ExecutionLab()
     @StateObject private var root = RootManager()
     @StateObject private var boot: BootCoordinator
+    /// iDroid-style first-launch onboarding. False until the user taps "开始".
+    @AppStorage("graft.onboarded") private var onboarded = false
+    /// Whether onboarding just finished — opens the "安装系统" tab.
+    @State private var jumpToSetup = false
 
     init() {
         // `BootCoordinator` depends on the engine and the graphics probe, so
@@ -21,13 +25,24 @@ struct GraftApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootView()
-                .environmentObject(engine)
-                .environmentObject(boot)
-                .environmentObject(lab)
-                .environmentObject(probe)
-                .environmentObject(root)
-                .preferredColorScheme(.dark)
+            Group {
+                if onboarded {
+                    RootView(initialTab: jumpToSetup ? 1 : 0)
+                } else {
+                    WelcomeView {
+                        jumpToSetup = true
+                        withAnimation {
+                            onboarded = true
+                        }
+                    }
+                }
+            }
+            .environmentObject(engine)
+            .environmentObject(boot)
+            .environmentObject(lab)
+            .environmentObject(probe)
+            .environmentObject(root)
+            .preferredColorScheme(.dark)
         }
     }
 }

@@ -276,10 +276,15 @@ enum GraftFFI {
         let guest_retval: Int32?
         let dispatch_calls: UInt64
         let syscall_seen: UInt64
+        let guest_write: String
         let reason: String
 
         var nativeExecuted: Bool { selfcheck == 42 }
-        var svcIntercepted: Bool { dispatch_calls >= 1 && syscall_seen == 0x123 }
+        /// SYS_WRITE (aarch64 = 64) reached the userspace kernel and the guest's
+        /// real bytes ("GRAFT\n") were captured — a true syscall round-trip.
+        var svcIntercepted: Bool {
+            dispatch_calls >= 1 && syscall_seen == 64 && guest_write == "GRAFT\n"
+        }
     }
 
     /// Run the iDroid-style native execution probe against an image. This is

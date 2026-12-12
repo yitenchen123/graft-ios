@@ -239,14 +239,16 @@ final class BootCoordinator: ObservableObject {
 
         let nativeOK = native.nativeExecuted && native.svcIntercepted && native.svc_sites > 0
         if nativeOK {
+            let written = native.guest_write.trimmingCharacters(in: .whitespacesAndNewlines)
             set(.guest, .done(
-                "原生执行：\(native.backend) · svc 用户态拦截 \(native.dispatch_calls) 次 · "
+                "用户态内核：\(native.backend) · guest write()→svc→写回 \(native.guest_retval.map(String.init) ?? "?") 字节「\(written)」· "
                 + "\(native.program) 重定位 · \(native.svc_sites) 个 svc 点"))
             engine.appendLog(native.reason)
             guestRunning = true
-            // Guest code genuinely runs natively, but a full Android desktop
-            // still needs multi-process address spaces + binder/GPU services.
-            finish("原生执行地基已通过（guest 原生码 + 用户态 svc 拦截 + 镜像重定位）；完整 zygote/桌面仍需多进程地址空间与 binder/GPU 编排")
+            // The guest genuinely executed a write() syscall through the
+            // userspace kernel, but a full Android desktop still needs
+            // multi-process address spaces + binder/GPU services.
+            finish("用户态内核已通过（guest 原生码 + write() 系统调用被用户态真实应答 + 镜像重定位）；完整 zygote/桌面仍需多进程地址空间与 binder/GPU 编排")
         } else {
             let why = native.reason.isEmpty ? "原生执行地基未通过" : native.reason
             set(.guest, .failed(why))
