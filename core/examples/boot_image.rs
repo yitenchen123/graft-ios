@@ -457,6 +457,15 @@ service apexd-snapshotde /system/bin/apexd --snapshotde
             break;
         }
         last_pc = linked.vm.cpu.pc;
+        // GRAFT_TD=<period>: print every guest thread's tid/state/pc/pid.
+        if let Ok(period) = std::env::var("GRAFT_TD") {
+            let p: u64 = period.parse().unwrap_or(0);
+            if p > 0 && steps % p == 0 {
+                eprintln!("[TD] step={} cur_tid={} cur_pc={:#x} cur_state={:?} threads={:?}",
+                    steps, linked.vm.current_tid, last_pc, linked.vm.current_state,
+                    linked.vm.threads.iter().map(|t| (t.tid, format!("{:?}", t.state), format!("{:#x}", t.cpu.pc), t.pid)).collect::<Vec<_>>());
+            }
+        }
         if let Some(f) = trace_file.as_mut() {
             use std::io::Write;
             let c = &linked.vm.cpu;

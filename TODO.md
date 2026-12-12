@@ -721,3 +721,21 @@ TLS（`mrs tpidr_el0`），每次 scudo mmap 后被调用记录日志。**程序
 | `GRAFT_BT=<pc>` | 命中时打印 sp、栈顶 16 个字和 `x29` 帧链 |
 | `GRAFT_WATCH_LO/HI` | 监视一段地址的每一次写入（含 pc） |
 | `GRAFT_TRACE_SYS` | 打印每个 syscall 的参数、pc、lr、返回值 |
+
+## 第三十二节（2026-12-12，进行中）：ppoll/epoll 阻塞语义已补，scudo 释放循环待解
+
+**已修复并验证**：
+- `SYS_PPOLL`/`SYS_EPOLL_PWAIT` 无限等待无就绪 fd 时 park（wait_fd），由 `wake_readers()` 唤醒，
+  消除 4 个子线程忙轮询 livelock（`GRAFT_TD` 显示线程全部 `Blocked`）。
+- 2 条 ppoll 回归测试 + 全量 196 单测全绿。
+
+**未实现 / 未定位（按此顺序推进）**：
+1. **[P0] 主线程 scudo 释放循环**：t1 停在 `0x10477c70`（`markFreeBlocksInRegion`），
+   RSS 1903MB 且持续增长，未进 late-init。需抓该窗口 syscall + 反汇编调用者，
+   判断是真实分配还是 size 计算错误导致的大块释放。
+2. **[P0] `__system_property_add failed` ×20**：`ro.build.*` 等 guest 属性写不进 prop_area trie，
+   注入的 128KiB trie 空间不足/布局不对。修 `build_prop_area_with` 让 build.prop 属性可见。
+3. **[P1] SELinux sehandle**：exec service `Could not get process context`。
+4. **[P1] zygote → system_server → SurfaceFlinger → binder Parcel → GPU**。
+
+**新诊断开关**：`GRAFT_TD=<period>` 打印所有线程 tid/state/pc/pid。

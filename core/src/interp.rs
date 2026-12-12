@@ -2380,7 +2380,36 @@ impl Vm {
                 if poll_diag {
                     eprintln!("[POLL-DIAG]   => ready={}", ready);
                 }
-                self.cpu.x[0] = ready as u64;
+                // An infinite ppoll()/poll() never returns 0: it blocks until
+                // some fd becomes readable/writable or a signal arrives. Our
+                // old "return 0" behaviour made bionic's poll() retry loop
+                // spin forever (init's SELinux subcontext and the property
+                // service busy-polled fd 803/808 for hundreds of millions of
+                // steps, starving the main thread). Park on wait_fd instead,
+                // exactly like read()/recvfrom(); a later write()/sendto()
+                // calls wake_readers() and the syscall is retried on resume.
+                // A NULL timespec or a negative tv_sec means "infinite"; a
+                // zero timeout is a real non-blocking poll and returns 0.
+                if ready == 0 && self.has_runnable_other() {
+                    let infinite = if a2 == 0 {
+                        true
+                    } else {
+                        let tv_sec = self
+                            .mem
+                            .read(a2, 8)
+                            .ok()
+                            .map(|b| i64::from_le_bytes(b[..8].try_into().unwrap()))
+                            .unwrap_or(0);
+                        tv_sec < 0
+                    };
+                    if infinite {
+                        self.block_current(0, true);
+                    } else {
+                        self.cpu.x[0] = 0;
+                    }
+                } else {
+                    self.cpu.x[0] = ready as u64;
+                }
             }
             SYS_EPOLL_PWAIT => {
                 // epoll_pwait(epfd, events, maxevents, timeout, sigmask)
@@ -2395,7 +2424,16 @@ impl Vm {
                         if !buf.is_empty() {
                             self.mem.write(a1, &buf)?;
                         }
-                        self.cpu.x[0] = ready.len() as u64;
+                        // epoll_pwait timeout is a3 in milliseconds; -1 means
+                        // wait forever. Report zero ready events faithfully:
+                        // park on wait_fd (woken by any write) rather than
+                        // returning 0 immediately, which spun bionic's looper.
+                        let timeout_ms = a3 as i32;
+                        if ready.is_empty() && timeout_ms < 0 && self.has_runnable_other() {
+                            self.block_current(0, true);
+                        } else {
+                            self.cpu.x[0] = ready.len() as u64;
+                        }
                     }
                     Err(e) => self.cpu.x[0] = e as u64,
                 }
@@ -6590,5 +6628,75 @@ mod tests {
         // checkService("nonexistent") -> 0 (null binder / not found).
         let miss = sm_transaction(&mut vm, fd, 2, "nosuchservice");
         assert_eq!(sm_reply_payload(&miss), 0);
+    }
+
+    #[test]
+    fn infinite_ppoll_with_no_ready_fd_parks_thread() {
+        // Linux poll()/ppoll() with an infinite timeout never returns 0. When
+        // no fd is ready and another thread could later produce data, the
+        // caller must park (wait_fd) rather than spin — otherwise bionic's
+        // poll() retry loop burns the entire step budget (init subcontext +
+        // property service busy-poll regression).
+        use crate::abi::syscalls::{SYS_PPOLL, SYS_SOCKET};
+        let mut vm = Vm::new();
+        // A second runnable thread makes has_runnable_other() true.
+        vm.threads.push(Thread {
+            cpu: Cpu::default(),
+            tid: vm.next_tid,
+            state: ThreadState::Runnable,
+            wait_addr: 0,
+            wait_fd: false,
+            clear_tid: 0,
+            pid: 2,
+        });
+        vm.next_tid += 1;
+        // One unconnected socket with no data.
+        let fd = syscall(&mut vm, SYS_SOCKET, [1, 1, 0, 0, 0, 0]) as u64;
+        let pfds = 0x1000u64;
+        vm.mem.map(pfds, vec![0u8; 0x100]).unwrap();
+        // pollfd { fd, events=POLLIN, revents=0 }.
+        let mut pfd = Vec::new();
+        pfd.extend_from_slice(&(fd as u32).to_le_bytes());
+        pfd.extend_from_slice(&1u16.to_le_bytes());
+        pfd.extend_from_slice(&0u16.to_le_bytes());
+        vm.mem.write(pfds, &pfd).unwrap();
+        // timeout == NULL => infinite; sigmask == NULL.
+        syscall(&mut vm, SYS_PPOLL, [pfds, 1, 0, 0, 0, 0]);
+        assert_eq!(vm.current_state, ThreadState::Blocked);
+        assert!(vm.pending_wait_fd);
+        assert!(vm.pending_block);
+    }
+
+    #[test]
+    fn zero_timeout_ppoll_returns_zero_without_parking() {
+        // A genuine non-blocking poll (timeout {0,0}) must return 0 instead
+        // of parking, or init's polling loops would deadlock.
+        use crate::abi::syscalls::{SYS_PPOLL, SYS_SOCKET};
+        let mut vm = Vm::new();
+        vm.threads.push(Thread {
+            cpu: Cpu::default(),
+            tid: vm.next_tid,
+            state: ThreadState::Runnable,
+            wait_addr: 0,
+            wait_fd: false,
+            clear_tid: 0,
+            pid: 2,
+        });
+        vm.next_tid += 1;
+        let fd = syscall(&mut vm, SYS_SOCKET, [1, 1, 0, 0, 0, 0]) as u64;
+        let pfds = 0x1000u64;
+        vm.mem.map(pfds, vec![0u8; 0x100]).unwrap();
+        let mut pfd = Vec::new();
+        pfd.extend_from_slice(&(fd as u32).to_le_bytes());
+        pfd.extend_from_slice(&1u16.to_le_bytes());
+        pfd.extend_from_slice(&0u16.to_le_bytes());
+        vm.mem.write(pfds, &pfd).unwrap();
+        // timespec { tv_sec=0, tv_nsec=0 } at 0x2000.
+        let ts = 0x2000u64;
+        vm.mem.map(ts, vec![0u8; 0x20]).unwrap();
+        let ret = syscall(&mut vm, SYS_PPOLL, [pfds, 1, ts, 0, 0, 0]);
+        assert_eq!(ret, 0);
+        assert_eq!(vm.current_state, ThreadState::Runnable);
+        assert!(!vm.pending_block);
     }
 }

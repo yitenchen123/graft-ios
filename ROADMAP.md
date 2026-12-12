@@ -1641,3 +1641,45 @@ ro.casefolding.adjusted / odsign.key.done / odsign.verification.done）等待合
 - 之后才是 zygote → system_server → SurfaceFlinger → binder Parcel → GPU。
 
 `cargo test --release --all-targets` 全绿（194 单测 + 6 组集成/doc）。
+
+## 第三十二节（2026-12-12）：补齐 ppoll/epoll_pwait 阻塞语义，消除 busy-poll livelock
+
+### 根因（决定性证据）
+上一节修复 wait_for_prop 后，主线程仍卡在 scudo `0x1047b178`，300M 步耗尽。
+逐层反汇编 + `GRAFT_TD` 线程快照 + `GRAFT_POLL_DIAG` / `GRAFT_EPOLL_DIAG` 定位到
+**明确的未实现 ABI 语义缺口**（非猜测）：
+
+- `SYS_PPOLL`(73) 与 `SYS_EPOLL_PWAIT`(22) 在「无就绪 fd」时无条件返回 `0`，
+  但 Linux 语义：无限等待（timeout=NULL 或 -1）**永不返回 0**，只会被数据/信号/EINTR 唤醒。
+- bionic 的 `poll()`/`epoll_wait()` 包装看到返回值 0 会当作 spurious wakeup 立即重试。
+- 结果：pid=4 的 `/system/bin/init`（SELinux subcontext）卡在 `poll(fd=803, 1, -1)`，
+  fd=803 是 `Unconnected` socket 永不就绪；property service 的 t2/t3 卡在
+  `epoll_pwait(fd=808, timeout=-1)`。`GRAFT_TD` 显示 4 个子线程全部 `Runnable`
+  且 pc 停在 poll 返回点 —— 全局 step budget 被忙轮询吃光，主线程分不到执行机会。
+
+POLL-DIAG 决定性输出：`fd[0]=803 events=0x1 revents=0x0 exists=true => ready=0`。
+
+### 修复（core/src/interp.rs）
+- `SYS_PPOLL`：计算 ready 后若为 0 且 timeout 为无限（a2==NULL 或 tv_sec<0），
+  且存在其它 runnable 线程，则 `block_current(0, true)` park 到 wait_fd；
+  否则按原样返回 ready（零超时是非阻塞 poll，必须返回 0，不能 park）。
+- `SYS_EPOLL_PWAIT`：timeout_ms(a3)<0 且无事件时同样 park。
+- 复用已有 `wake_readers()`：`SYS_WRITE`/`SYS_SENDTO` 写入 >0 字节时唤醒，
+  调度器 `step_scheduled` 在无其它可运行线程时兜底恢复，避免死锁。
+- 修复前 socketpair 两端本就通过共享 `Channel` 正确关联，`read`/`PropertySocket`
+  写入返回 >0 会唤醒 reader，故 park 不破坏 setprop ACK 链路。
+
+### 验证（真实 LineageOS 24 stage.erofs，300M 步）
+- `GRAFT_TD` 快照：4 个子线程从「全部 Runnable 忙轮询」变为「全部 Blocked」，
+  livelock 消除（决定性验证）。
+- `cargo test --release --all-targets` 全绿：196 单测 + 2 条新增 ppoll 回归：
+  `infinite_ppoll_with_no_ready_fd_parks_thread`、`zero_timeout_ppoll_returns_zero_without_parking`。
+
+### 剩余卡点（诚实）
+- 主线程 t1 现在游走在 libc scudo `0x10477c70`（`PageReleaseContext::markFreeBlocksInRegion`），
+  RSS 增长到 1903MB —— scudo 释放循环，尚未进入 late-init。
+- `__system_property_add failed` ×20（`ro.build.*` 等）：注入 prop_area trie 空间不足，
+  非致命（init 继续），但 build.prop 属性在 guest 内不可见。
+- 之后仍是 SELinux sehandle → zygote → system_server → SurfaceFlinger → GPU。
+
+`GRAFT_TD=<period>` 线程状态诊断随本次提交保留。
