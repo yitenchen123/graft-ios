@@ -1153,7 +1153,17 @@ extern "C" fn kernel_thread(_arg: *mut c_void) -> *mut c_void {
     let mut cstrings: Vec<CString> = Vec::new();
     for a in args { cstrings.push(CString::new(&a[..a.len()-1]).unwrap()) }
     if let Some(root) = root {
-        if let Ok(r) = CString::new(format!("root={}", root)) { cstrings.push(r) }
+        // UML attaches a host file as a block device with `ubd0=<path>`; the
+        // guest then mounts that device. This is the only channel that lets
+        // the real kernel read the Android EROFS image. Anything that is not
+        // an existing file (the historical `erofs://...` placeholder) is
+        // still forwarded verbatim so old callers keep their exact cmdline.
+        if std::path::Path::new(&root).is_file() {
+            if let Ok(r) = CString::new(format!("ubd0={}", root)) { cstrings.push(r) }
+            cstrings.push(CString::new("root=/dev/ubda").unwrap());
+        } else if let Ok(r) = CString::new(format!("root={}", root)) {
+            cstrings.push(r);
+        }
     }
     let mut argv: Vec<*mut c_char> = cstrings.iter().map(|s| s.as_ptr() as *mut c_char).collect();
     argv.push(std::ptr::null_mut());
