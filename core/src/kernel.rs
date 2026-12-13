@@ -782,7 +782,11 @@ fn map_kernel(bytes: &[u8]) -> Result<(u64, Vec<Segment>), String> {
     let phentsize = rd_u16(bytes, 54) as usize;
     let phnum = rd_u16(bytes, 56) as usize;
     let entry = rd_u64(bytes, 24);
-    let page = 4096usize;
+    // Use the HOST page size: Apple Silicon / A11 use 16 KB pages, x86 Linux
+    // uses 4 KB. MAP_FIXED requires a host-page-aligned address; hardcoding
+    // 4096 fails on Apple Silicon (e.g. 0xc001db000 is 4K- but not 16K-aligned).
+    let sc_pagesize = if cfg!(target_os = "macos") || cfg!(target_os = "ios") { 86 } else { 30 };
+    let page = { let v = unsafe { sysconf(sc_pagesize) }; if v > 0 { v as usize } else { 4096 } };
     let mut segments = Vec::new();
     for i in 0..phnum {
         let p = phoff + i * phentsize;
