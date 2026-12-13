@@ -277,7 +277,6 @@ fn run_image_native(image_path: &str) -> Option<(String, String)> {
     #[cfg(not(target_vendor = "apple"))]
     const MAP_ANON: c_int = 0x20;
     const MAP_PRIVATE: c_int = 0x2;
-    const MAP_FIXED: c_int = 0x10;
     const PROT_READ: c_int = 0x1;
     const PROT_WRITE: c_int = 0x2;
     const PROT_EXEC: c_int = 0x4;
@@ -305,17 +304,16 @@ fn run_image_native(image_path: &str) -> Option<(String, String)> {
     let span = (hi - lo) as usize;
     let map_len = (span + page - 1) / page * page + 16 * page;
     unsafe {
-        // Prefer mapping at the guest VA (iDroid fixed window). If the host
-        // refuses that address (macOS/iOS high-entropy ASLR), map anywhere and
-        // translate by `delta`. All svc patches and stub branches are
-        // PC-relative, so moving the whole image+stub block preserves them;
-        // the dispatcher address is an absolute literal written into each stub.
-        let mut base = mmap(lo as *mut c_void, map_len, PROT_READ | PROT_WRITE | PROT_EXEC,
-                            MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
-        if base == usize::MAX as *mut c_void {
-            base = mmap(std::ptr::null_mut(), map_len, PROT_READ | PROT_WRITE | PROT_EXEC,
+        // Map anywhere and translate by `delta`. On Apple platforms (macOS/iOS)
+        // MAP_FIXED to a low guest VA like 0x400000 is rejected or collides with
+        // the dyld image, so we never rely on it. All svc patches and stub
+        // branches are PC-relative (b / ldr literal to local slots), so moving
+        // the whole image+stub block preserves them; the dispatcher address is
+        // written as an absolute literal into each stub. This is the iDroid
+        // rebase idea expressed as a uniform slide, and it works identically on
+        // Linux, macOS and iOS.
+        let base = mmap(std::ptr::null_mut(), map_len, PROT_READ | PROT_WRITE | PROT_EXEC,
                         MAP_PRIVATE | MAP_ANON, -1, 0);
-        }
         if base == usize::MAX as *mut c_void {
             return None;
         }
