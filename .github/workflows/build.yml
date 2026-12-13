@@ -168,6 +168,9 @@ jobs:
           curl -sSL --retry 3 "$KERNEL_URL" -o /tmp/vmlinux.xz
           xz -dk -c /tmp/vmlinux.xz > /tmp/vmlinux
           file /tmp/vmlinux | grep -q 'aarch64'
+          # Record which kernel build this run actually boots.
+          sha256sum /tmp/vmlinux 2>/dev/null || shasum -a 256 /tmp/vmlinux
+          strings /tmp/vmlinux | grep -m1 '^Linux version ' || true
           cargo build --release --target aarch64-apple-darwin --example kernel_boot_probe
           # The kernel's UML host layer installs/ignores host signals and its
           # main() never returns, so SIGALRM/SIGTERM are not reliable bounds.
