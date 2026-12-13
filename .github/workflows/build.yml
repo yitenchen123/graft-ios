@@ -24,6 +24,11 @@ on:
         required: false
         default: ""
         type: string
+      bundle_kernel:
+        description: "将自研 Android UML/Darwin vmlinux（约 222MB）打进 IPA。关闭时 App 从 Documents 读取内核"
+        required: false
+        default: false
+        type: boolean
 
   push:
     branches: [main]
@@ -46,6 +51,22 @@ jobs:
       - name: Test core on host
         working-directory: core
         run: cargo test --verbose
+
+      # Verify the real self-built Android kernel can be loaded by our ELF
+      # carrier: map all PT_LOAD segments at their linked VA and resolve all
+      # 134 dynamic imports (Darwin bridge + libc) to non-null targets. This
+      # is the hard prerequisite before the kernel's main() can ever run.
+      - name: Verify real kernel ELF loads and relocates
+        working-directory: core
+        env:
+          KERNEL_URL: https://github.com/yitenchen123/graft-linux-kernel/releases/download/vmlinux-6.18-android-uml-darwin/vmlinux.xz
+        run: |
+          set -euo pipefail
+          curl -sSL --retry 3 "$KERNEL_URL" -o /tmp/vmlinux.xz
+          xz -dk -c /tmp/vmlinux.xz > /tmp/vmlinux
+          file /tmp/vmlinux | grep -q 'aarch64'
+          GRAFT_VMLINUX=/tmp/vmlinux cargo test --lib kernel::tests::real_vmlinux_maps_and_relocates -- --nocapture | tee kernel_load.log
+          grep -q 'dynamic imports=134 unresolved=0' kernel_load.log
 
       - name: Build aotc host tool
         working-directory: tools/aotc
@@ -216,6 +237,22 @@ jobs:
           else
             echo "real Android 17 image staged (${SIZE} bytes)"
           fi
+
+      # Optionally embed the self-built Android UML/Darwin kernel so install
+      # == ready to boot. Off by default because it adds ~222 MB to the IPA;
+      # when off, the app reads vmlinux from Documents instead.
+      - name: Stage self-built kernel into bundle (optional)
+        working-directory: app
+        if: inputs.bundle_kernel
+        env:
+          KERNEL_URL: https://github.com/yitenchen123/graft-linux-kernel/releases/download/vmlinux-6.18-android-uml-darwin/vmlinux.xz
+        run: |
+          set -euo pipefail
+          curl -sSL --retry 3 "$KERNEL_URL" -o /tmp/vmlinux.xz
+          xz -dk -c /tmp/vmlinux.xz > Graft/Resources/vmlinux.bin
+          file Graft/Resources/vmlinux.bin | grep -q 'aarch64'
+          ls -lh Graft/Resources/vmlinux.bin
+          echo "self-built kernel staged into bundle"
 
       - name: Build unsigned app
         working-directory: app

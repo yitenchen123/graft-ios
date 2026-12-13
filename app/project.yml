@@ -32,6 +32,9 @@ targets:
     # CI replaces this placeholder with a real AOSP EROFS when available.
     resources:
       - path: Graft/Resources/system.erofs
+      # 自研 Android UML/Darwin 内核。CI 在 bundle_kernel 开启时注入真实
+      # vmlinux（~222MB）；否则为占位文件，App 会回退到 Documents 读取内核。
+      - path: Graft/Resources/vmlinux.bin
       # 真实 ELF 测试固件（由 core/tests/fixtures/make_fixtures.py 生成）。
       # 「执行实验室」页用它们驱动自研 core 的解释器 / 块引擎 / 覆盖率分析，
       # 让 UI 上每一个数字都来自真实执行，而不是写死的展示值。

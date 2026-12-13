@@ -27,6 +27,7 @@ pub mod guest;
 pub mod image;
 pub mod interp;
 pub mod jit;
+pub mod kernel;
 pub mod link;
 pub mod loader;
 pub mod lz4;

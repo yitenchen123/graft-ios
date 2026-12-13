@@ -301,6 +301,40 @@ enum GraftFFI {
         let json = Data(String(cString: p).utf8)
         return try? JSONDecoder().decode(NativeBootReport.self, from: json)
     }
+
+    // MARK: - Self-built Linux kernel (UML/Darwin)
+
+    /// Report from booting the self-built Android UML/Darwin `vmlinux`.
+    /// Every field is measured by the Rust core while the real kernel ELF is
+    /// mapped, relocated and its `main()` driven on a pthread with the guest
+    /// dispatched through the interpreter. `bootCompleted` is true only when
+    /// the guest userland actually reported `sys.boot_completed=1`.
+    struct KernelBootReport: Decodable {
+        let ok: Bool
+        let exit_code: Int32
+        let shutdown: Int32
+        let steps: UInt64
+        let guest_entries: UInt64
+        let boot_completed: Bool
+        let log: String
+        let reason: String
+
+        var bootCompleted: Bool { ok && boot_completed }
+        var tailLog: String { String(log.suffix(600)) }
+    }
+
+    /// Boot the real self-built kernel ELF against an EROFS rootfs. Returns a
+    /// report even on failure (kernel never claims boot without evidence).
+    static func bootKernel(kernelAt kernelPath: String,
+                           rootfsAt rootfsPath: String) -> KernelBootReport? {
+        let p = kernelPath.withCString { k in
+            rootfsPath.withCString { r in graft_kernel_boot(k, r) }
+        }
+        guard let p else { return nil }
+        defer { graft_string_free(p) }
+        let json = Data(String(cString: p).utf8)
+        return try? JSONDecoder().decode(KernelBootReport.self, from: json)
+    }
 }
 
 // MARK: - C function declarations
@@ -366,6 +400,12 @@ private func graft_boot_guest(
 
 @_silgen_name("graft_native_boot")
 private func graft_native_boot(_ imagePath: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("graft_kernel_boot")
+private func graft_kernel_boot(
+    _ kernelPath: UnsafePointer<CChar>?,
+    _ rootfsPath: UnsafePointer<CChar>?
+) -> UnsafeMutablePointer<CChar>?
 
 @_silgen_name("graft_jit_selfcheck")
 private func graft_jit_selfcheck(_ result: UnsafeMutablePointer<Int32>?) -> Int32

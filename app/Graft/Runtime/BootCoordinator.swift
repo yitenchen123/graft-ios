@@ -67,6 +67,8 @@ final class BootCoordinator: ObservableObject {
     @Published private(set) var blockingReason: String?
     /// Measured native-execution report from the last boot (iDroid-style route).
     @Published private(set) var nativeBootReport: GraftFFI.NativeBootReport?
+    /// Report from booting the self-built Android UML/Darwin kernel.
+    @Published private(set) var kernelBootReport: GraftFFI.KernelBootReport?
 
     private let engine: RuntimeEngine
     private let probe: GraphicsLibraryProbe
@@ -103,6 +105,7 @@ final class BootCoordinator: ObservableObject {
         guestRunning = false
         blockingReason = nil
         nativeBootReport = nil
+        kernelBootReport = nil
         for s in Stage.allCases { states[s] = .pending }
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -228,6 +231,46 @@ final class BootCoordinator: ObservableObject {
             set(.guest, .failed("无可用镜像"))
             finish("无可用镜像")
             return
+        }
+
+        // ---- Prefer the real self-built kernel ---------------------------
+        // The compiled Android UML/Darwin vmlinux is the actual OS kernel.
+        // If it is present, drive it against the EROFS rootfs and report only
+        // what it measures. Fall back to the native-execution foundation probe
+        // when no kernel binary is bundled (so the UI still shows real state).
+        switch GuestBoot.locateKernel() {
+        case .found(let kernelURL, let origin):
+            set(.guest, .running)
+            engine.appendLog("引导自研内核：\(origin) · \(kernelURL.lastPathComponent)")
+            if let kernelReport = GraftFFI.bootKernel(kernelAt: kernelURL.path,
+                                                       rootfsAt: imageURL.path) {
+                syncOnMain { self.kernelBootReport = kernelReport }
+                if kernelReport.bootCompleted {
+                    set(.guest, .done(
+                        "自研内核引导完成 · guest 执行 \(kernelReport.guest_entries) 次 / \(kernelReport.steps) 步 · "
+                        + "Android 用户态报告 boot_completed"))
+                    engine.appendLog(kernelReport.reason)
+                    guestRunning = true
+                    finish(nil) // genuinely reached Android userspace
+                    return
+                }
+                // Kernel started but Android userspace did not reach
+                // boot_completed. Report the measured reason honestly.
+                let tail = kernelReport.tailLog
+                set(.guest, .failed(
+                    "内核已映射并进入 guest（\(kernelReport.guest_entries) 次 / \(kernelReport.steps) 步），但未到 boot_completed：\(kernelReport.reason)"))
+                engine.appendLog("内核日志尾部：\(tail)")
+                finish(kernelReport.reason)
+                return
+            }
+            set(.guest, .failed("自研内核引导调用失败"))
+            finish("自研内核引导调用失败")
+            return
+
+        case .missing:
+            // No kernel bundled — fall through to the native foundation probe
+            // so the UI reflects the real execution-chain state.
+            engine.appendLog("未找到 vmlinux，回退到原生执行地基自检")
         }
 
         guard let native = GraftFFI.nativeBoot(imageAt: imageURL.path) else {
