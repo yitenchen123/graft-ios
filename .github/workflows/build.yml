@@ -288,12 +288,31 @@ jobs:
           ls -lh "$APP/Frameworks/libMoltenVK.dylib"
           echo "libMoltenVK staged into Frameworks/"
 
+      # XcodeGen's resource phase does not reliably copy the large binary
+      # resources (the guest image and the kernel). Copy them explicitly into
+      # the built .app so Bundle.main.url(forResource:) resolves them. This is
+      # deterministic and independent of XcodeGen resource rules / build cache.
+      - name: Force-copy image + kernel into app bundle
+        working-directory: app
+        run: |
+          set -euo pipefail
+          APP=build/Build/Products/Release-iphoneos/Graft.app
+          test -f Graft/Resources/vmlinux.bin
+          test -f Graft/Resources/system.erofs
+          cp Graft/Resources/vmlinux.bin "$APP/vmlinux.bin"
+          cp Graft/Resources/system.erofs "$APP/system.erofs"
+          ls -lh "$APP/vmlinux.bin" "$APP/system.erofs"
+          echo "forced image + kernel into app bundle"
+
       - name: Package IPA (unsigned)
         working-directory: app
         run: |
           mkdir -p Payload ipa
           cp -R build/Build/Products/Release-iphoneos/Graft.app Payload/
           zip -qry ipa/Graft.ipa Payload
+          ls -lh ipa/Graft.ipa
+          echo "=== kernel + image physically inside IPA ==="
+          unzip -l ipa/Graft.ipa | grep -E 'vmlinux\.bin|system\.erofs'
 
       # E1 verify: 图形栈必须物理打进 IPA。Mesa EGL/Gallium + 用户签名
       # libMoltenVK.dylib 缺一不可；KosmicKrisp 不得出现。
@@ -310,6 +329,10 @@ jobs:
           done
           ! echo "$LIST" | grep -q 'KosmicKrisp.framework' || { echo "KosmicKrisp.framework must not ship" >&2; exit 1; }
           echo "E1 OK: Mesa EGL/Gallium + libMoltenVK.dylib 已进 IPA，无 KosmicKrisp.framework"
+          # 内核 + 镜像必须物理进 IPA（否则启动链无从读取）。
+          echo "$LIST" | grep -q 'vmlinux.bin' || { echo "MISSING in IPA: vmlinux.bin" >&2; exit 1; }
+          echo "$LIST" | grep -q 'system.erofs' || { echo "MISSING in IPA: system.erofs" >&2; exit 1; }
+          echo "K1 OK: vmlinux.bin + system.erofs 已进 IPA"
 
       # NOTE: CI deliberately produces an UNSIGNED IPA. Code signing happens
       # at install time on the target device, not during the build.
