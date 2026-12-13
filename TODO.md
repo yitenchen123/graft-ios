@@ -1099,3 +1099,40 @@ App 仍无 binder/zygote/GPU 编排。本版证明「镜像程序能被原生执
 
 交付 output/Graft.ipa（9.3MB）+ native_exec.log。诚实边界不变：执行的是 16KB 占位镜像里的
 hello 桩，非 init；完整桌面仍需真 1.5GB 镜像 + binder/zygote/GPU。
+
+## 第四十六节（2026-12-13）：真 GSI 镜像落地验证 —— 从 hello 桩到真 init 的精确卡点
+
+用户指出 GitHub 有真镜像，要求用 23.2（Android 16，kernel<7.0 无 GSI 版本）。
+查证：LineageOS 24/Android17/kernel6.12 只有整机 ROM，**没有 GSI**；GSI 是纯 system
+分区不含内核。GitHub `MisterZtr/LineageOS_gsi` 最新 EROFS GSI 就是 23.2/VANILLA，
+直链 sourceforge（991MB .7z → 1.78GB .img）。
+
+### 实测进展（沙箱全验证，非推测）
+- 真镜像下载成功：`LineageOS-23.2-20260524-VANILLA-EROFS-GSI.img` 1,782,611,968B，
+  EROFS magic @1024 = 0xe0f5e1e2 ✓，8625 文件（7758 正则/344 symlink）。
+- 真 `/system/bin/init` 找到：2,725,064B，ET_DYN，entry=0x70000，**19 个 DT_NEEDED**
+  （libcutils/libfs_mgr/libselinux/libc++/libc.so...）。
+- 链接失败根因链（逐层定位）：
+  1. `/system/lib64/libc.so` 等是 **46 字节 symlink** → `/apex/com.android.runtime/lib64/bionic/libc.so`。
+     项目 EROFS reader 无 symlink 跟随 → 把链接目标文本当 ELF → Elf(TooShort)。
+  2. 真 bionic 库（libc.so 1.26MB）在 `com.android.runtime.apex` 内，APEX 是 ZIP，
+     里面 `apex_payload.img` 是 **ext2/ext4**（magic 0x53ef），不是 EROFS。
+     项目 reader 只支持 EROFS → 读不到。用 debugfs 成功提取真 libc.so/libm.so/libdl.so。
+  3. 补齐 APEX bionic 后链接推进到 `Unmapped(18)`——主程序 init 重定位阶段
+     （2321 relocs: 2250 RELATIVE + 33 ABS64 + 38 GLOB_DAT），符号多为 libc++ 的
+     `__cxa_pure_virtual`/`__shared_weak_count`；系符号解析/IFUNC 缺口。
+
+### 决定性距离（量化）
+- **native 路径 dispatcher 只有 5 个 syscall**（write/getpid/gettid/exit/exit_group）。
+- **解释器有 76 个完整 syscall**，含 init 启动必需的全部：
+  openat/read/mmap/mount/binder(49处)/epoll/futex/clone/execve/ioctl/prctl/socket/getrandom。
+- 结论：真 init 即使链接成功、跳进 entry，第一条 openat/mount/binder 就 -ENOSYS 死。
+  从 hello 桩到 Launcher 桌面的真实距离 = 补齐 native 路径的动态链接 + 76 syscall，
+  或改用解释器执行真 ELF（解释器已具备 syscall 但不走 native RX 页）。
+  这是数周工程量，非单晚可达；不宣称进桌面。
+
+### 本轮新增可复现工具（core/examples）
+- link_real_init.rs：从真镜像链接 init（报 TooShort）。
+- link_real_init2.rs： Hybrid provider（APEX 目录补 bionic）链接（报 Unmapped(18)）。
+- extract_apex.rs：从 EROFS 按路径提取任意文件（提取出 13MB runtime.apex）。
+真镜像留在 /tmp/gsi/（沙箱内，非交付）。
