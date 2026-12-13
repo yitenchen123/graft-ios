@@ -379,24 +379,47 @@ pub extern "C" fn darwin_uml_vm_sync_from_buffer(addr: c_ulong, buffer: *const c
 
 #[no_mangle]
 pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64,
-                                    length: c_ulong, _protection: c_int,
+                                    length: c_ulong, protection: c_int,
                                     _guest_code: c_int, _guest_writable: c_int) -> c_int {
     let addr = address as u64;
     let len = length as u64;
     if len == 0 { return 0 }
-    let mut data = vec![0u8; len as usize];
+
+    // The UML kernel runs NATIVELY on the host pthread, so its C code touches
+    // guest-physical addresses as REAL host pointers (e.g. memset on
+    // empty_zero_page in paging_init). We must therefore back `address` with a
+    // real host mapping, not only with the software interpreter page table —
+    // otherwise the first write to guest RAM raises SIGSEGV ("Segfault with
+    // no mm" in paging_init). Map host page-aligned, MAP_FIXED at the exact VA.
+    let page = { let v = unsafe { getpagesize() }; if v > 0 { v as usize } else { 4096 } };
+    let aligned = (addr as usize / page) * page;
+    let span = ((len as usize) + (addr as usize - aligned) + page - 1) / page * page;
+    let mut prot = PROT_READ | PROT_WRITE;
+    if protection & PROT_EXEC != 0 { prot |= PROT_EXEC; }
+    let real = unsafe {
+        mmap(aligned as *mut c_void, span, prot,
+             MAP_PRIVATE | MAP_ANON_APPLE | MAP_FIXED, -1, 0)
+    };
+    if real as usize == usize::MAX || real as usize != aligned { return -1 }
+
+    // Fill from the backing mem_fd when it is small (boot data, stub pages).
+    // Large guest-RAM maps are left zero-filled (macOS faults pages in lazily).
     if fd >= 0 && len <= 16 * 1024 * 1024 {
-        let got = unsafe { pread(fd, data.as_mut_ptr() as *mut c_void, data.len(), offset as i64) };
-        if got < 0 { return -1 }
-        data.truncate(got as usize);
-    }
-    if let Ok(mut st) = KERNEL_STATE.lock() {
-        if let Some(state) = st.as_mut() {
-            let _ = state.vm.mem.unmap(addr, len);
-            if state.vm.mem.map_with_prot(addr, data, Prot::RWX).is_ok() { return 0 }
+        let mut buf = vec![0u8; len as usize];
+        let got = unsafe { pread(fd, buf.as_mut_ptr() as *mut c_void, buf.len(), offset as i64) };
+        if got > 0 {
+            unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), address as *mut u8, got as usize) }
+        }
+        // Mirror small mappings into the software interpreter page table too,
+        // so guest instruction fetch/exec through the interpreter still works.
+        if let Ok(mut st) = KERNEL_STATE.lock() {
+            if let Some(state) = st.as_mut() {
+                let _ = state.vm.mem.unmap(addr, len);
+                let _ = state.vm.mem.map_with_prot(addr, buf, Prot::RWX);
+            }
         }
     }
-    -1
+    0
 }
 
 #[no_mangle]
