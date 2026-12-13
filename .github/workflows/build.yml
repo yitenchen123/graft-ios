@@ -124,6 +124,34 @@ jobs:
           grep -q '^PASS: native_boot_probe executed a real image ELF' image_exec.log
           cat image_exec.log >> native_exec.log
 
+      # THE REAL THING: actually execute the self-built Android UML/Darwin
+      # kernel's main() on this AArch64 host and report how far it gets. This
+      # is the first honest end-to-end boot attempt. We do NOT gate on success:
+      # the report (guest_entries / steps / exit / boot_completed) is the truth
+      # of where the kernel currently stands.
+      - name: Execute real kernel main() on Apple Silicon
+        working-directory: core
+        env:
+          KERNEL_URL: https://github.com/yitenchen123/graft-linux-kernel/releases/download/vmlinux-6.18-android-uml-darwin/vmlinux.xz
+        run: |
+          set -euo pipefail
+          curl -sSL --retry 3 "$KERNEL_URL" -o /tmp/vmlinux.xz
+          xz -dk -c /tmp/vmlinux.xz > /tmp/vmlinux
+          file /tmp/vmlinux | grep -q 'aarch64'
+          cargo build --release --target aarch64-apple-darwin --example kernel_boot_probe
+          # Bound the run: the kernel may loop in early boot or fault. Either
+          # way we capture whatever it printed — that IS the honest result.
+          set +e
+          GRAFT_VMLINUX=/tmp/vmlinux timeout 90s \
+            ./target/aarch64-apple-darwin/release/examples/kernel_boot_probe /tmp/vmlinux \
+            2>&1 | tee kernel_boot.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          echo "kernel probe exit code: $RC (124 = timed out after 90s)"
+          echo "=== real kernel boot facts ==="
+          grep -E '^(ok=|PASS:|PARTIAL:|FAIL:|=== KERNEL|kernel probe)' kernel_boot.log || true
+          echo "PROBE_RC=$RC"
+
       - name: Upload native-exec proof
         uses: actions/upload-artifact@v4
         with:
