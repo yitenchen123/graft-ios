@@ -88,6 +88,10 @@ jobs:
     name: Native execution path (Apple Silicon, real RX page)
     runs-on: xcode-27
     needs: core
+    # The real kernel main() probe intentionally never returns (UML scheduler
+    # loop), and it ignores SIGTERM/SIGALRM. Bound the whole job so a stuck
+    # probe cannot monopolize the shared macOS runner and starve the IPA job.
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
 
