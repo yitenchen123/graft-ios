@@ -405,7 +405,18 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
     // no mm" in paging_init). Map host page-aligned, MAP_FIXED at the exact VA.
     let page = { let v = unsafe { getpagesize() }; if v > 0 { v as usize } else { 4096 } };
     let aligned = (addr as usize / page) * page;
-    let span = ((len as usize) + (addr as usize - aligned) + page - 1) / page * page;
+    let mut span = ((len as usize) + (addr as usize - aligned) + page - 1) / page * page;
+
+    // end_iomem (used to size ZONE_NORMAL / memblock) = high_physmem +
+    // iomem_size, i.e. physmem_size PLUS the iomem region, while this mapping
+    // request only covers physmem_size. memblock_alloc_low() in paging_init()
+    // can therefore hand out a page in the iomem tail that we never mapped —
+    // the observed fault is always at end-1page ("Segfault with no mm").
+    // Back the mapping with slack past its end so the iomem tail is covered.
+    const GUEST_RAM_SLACK: usize = 64 * 1024 * 1024;
+    if len > 16 * 1024 * 1024 {
+        span += GUEST_RAM_SLACK;
+    }
     let mut prot = PROT_READ | PROT_WRITE;
     if protection & PROT_EXEC != 0 { prot |= PROT_EXEC; }
 
