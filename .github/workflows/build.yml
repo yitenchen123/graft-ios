@@ -142,12 +142,15 @@ jobs:
           # Bound the run: the kernel may loop in early boot or fault. Either
           # way we capture whatever it printed — that IS the honest result.
           set +e
-          GRAFT_VMLINUX=/tmp/vmlinux timeout 90s \
+          # macOS has no GNU `timeout`; use perl's alarm (available by default)
+          # so the probe is actually TERMINATED after 90s instead of failing to
+          # launch (which previously produced a misleading exit 127).
+          GRAFT_VMLINUX=/tmp/vmlinux perl -e 'alarm shift @ARGV; exec @ARGV' 90 \
             ./target/aarch64-apple-darwin/release/examples/kernel_boot_probe /tmp/vmlinux \
             2>&1 | tee kernel_boot.log
           RC=${PIPESTATUS[0]}
           set -e
-          echo "kernel probe exit code: $RC (124 = timed out after 90s)"
+          echo "kernel probe exit code: $RC (142 = SIGALRM after 90s)"
           echo "=== real kernel boot facts ==="
           grep -E '^(ok=|PASS:|PARTIAL:|FAIL:|=== KERNEL|kernel probe)' kernel_boot.log || true
           echo "PROBE_RC=$RC"
