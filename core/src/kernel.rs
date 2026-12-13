@@ -407,28 +407,45 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
     let aligned = (addr as usize / page) * page;
     let mut span = ((len as usize) + (addr as usize - aligned) + page - 1) / page * page;
 
-    // Do NOT pad this mapping. A 64 MB slack used to push the MAP_FIXED
-    // window across the dyld shared-cache region (0x180000000+ on macOS),
-    // causing mmap() to fail outright (MAP_FAILED) — which is the real reason
-    // paging_init() faulted at end-1page. With the kernel now loaded at its
-    // linked VA (bias == 0), __pa() is correct and the guest RAM window sits
-    // at 48 GB+, far from the host runtime. Map exactly the requested span.
+    // With the kernel now loaded at its linked VA (bias == 0), __pa() is
+    // correct and the guest RAM window sits at 48 GB+, far from the host
+    // runtime and its dyld shared cache.
     let mut prot = PROT_READ | PROT_WRITE;
     if protection & PROT_EXEC != 0 { prot |= PROT_EXEC; }
 
-    // Guest RAM is mapped with MAP_ANONYMOUS, never MAP_SHARED: the backing
-    // "memfd" (darwin_uml_open of "uml:anonymous-physical-memory") is only
-    // ftruncate'd to physmem_size, while our span includes the iomem slack.
-    // A MAP_SHARED access past the file's EOF raises SIGBUS — exactly the
-    // "Kernel mode signal 10" seen at end-1page. Anonymous mapping has no EOF.
-    let real = unsafe {
-        mmap(aligned as *mut c_void, span, prot,
-             MAP_PRIVATE | MAP_ANON_APPLE | MAP_FIXED, -1, 0)
-    };
-    let mmap_ok = real as usize != usize::MAX && real as usize == aligned;
-    eprintln!("[vmmap] mmap real={:#x} want={:#x} span={:#x} page={} ok={}",
-              real as usize, aligned, span, page, mmap_ok);
-    if !mmap_ok { return -1 }
+    // memblock_alloc_low() can hand out a page slightly past the requested
+    // physmem window (the iomem tail). The observed fault was at end+~252 KB.
+    // A small 2 MB slack covers it; a huge 64 MB slack pushed the single
+    // MAP_FIXED window across host mappings and made mmap fail outright.
+    span += 2 * 1024 * 1024;
+
+    // macOS/iOS refuse a SINGLE MAP_FIXED|MAP_ANON mapping of ~2 GB (verified:
+    // real=MAP_FAILED at both 0x10d400000 and 0xc01c00000), while the 22 MB
+    // kernel-image mapping succeeds. Split the guest-RAM window into 32 MB
+    // pieces and MAP_FIXED each one; the result is one contiguous RWX range.
+    // Guest RAM is anonymous (never MAP_SHARED) so there is no file EOF to
+    // SIGBUS on when the kernel touches the iomem tail.
+    const CHUNK: usize = 32 * 1024 * 1024;
+    let mut off = 0usize;
+    let mut all_ok = true;
+    while off < span {
+        let chunk = core::cmp::min(CHUNK, span - off);
+        let at = aligned + off;
+        let real = unsafe {
+            mmap(at as *mut c_void, chunk, prot,
+                 MAP_PRIVATE | MAP_ANON_APPLE | MAP_FIXED, -1, 0)
+        };
+        if real as usize == usize::MAX || real as usize != at {
+            eprintln!("[vmmap] chunk mmap FAILED at={:#x} chunk={:#x} real={:#x}",
+                      at, chunk, real as usize);
+            all_ok = false;
+            break;
+        }
+        off += chunk;
+    }
+    eprintln!("[vmmap] segmented mmap want={:#x} span={:#x} page={} mapped={:#x} ok={}",
+              aligned, span, page, off, all_ok);
+    if !all_ok { return -1 }
 
     // One-shot proof: paging_init() writes empty_zero_page at end-1page and
     // that exact access keeps faulting. Probe the tail page HERE, from Rust,
