@@ -240,15 +240,23 @@ final class BootCoordinator: ObservableObject {
         let nativeOK = native.nativeExecuted && native.svcIntercepted && native.svc_sites > 0
         if nativeOK {
             let written = native.guest_write.trimmingCharacters(in: .whitespacesAndNewlines)
+            // The decisive line: a real ELF from the image was natively
+            // executed and its write() answered by the userspace kernel.
+            let execLine = native.imageProgramExecuted
+                ? " · 镜像真实 ELF 已原生执行，write()→「\(native.image_output.trimmingCharacters(in: .whitespacesAndNewlines))」"
+                : " · 镜像真执行未发生（仅地基自检）"
             set(.guest, .done(
                 "用户态内核：\(native.backend) · guest write()→svc→写回 \(native.guest_retval.map(String.init) ?? "?") 字节「\(written)」· "
-                + "\(native.program) 重定位 · \(native.svc_sites) 个 svc 点"))
+                + "\(native.program) 重定位 · \(native.svc_sites) 个 svc 点" + execLine))
             engine.appendLog(native.reason)
             guestRunning = true
-            // The guest genuinely executed a write() syscall through the
-            // userspace kernel, but a full Android desktop still needs
-            // multi-process address spaces + binder/GPU services.
-            finish("用户态内核已通过（guest 原生码 + write() 系统调用被用户态真实应答 + 镜像重定位）；完整 zygote/桌面仍需多进程地址空间与 binder/GPU 编排")
+            // A real image ELF now runs natively with userspace-answered
+            // syscalls, but a full Android desktop still needs multi-process
+            // address spaces + binder/GPU services.
+            let tail = native.imageProgramExecuted
+                ? "镜像真实程序已原生执行并由用户态内核应答 syscall"
+                : "地基自检通过（镜像真执行未发生）"
+            finish("执行链地基已通过（\(tail)）；完整 zygote/桌面仍需多进程地址空间与 binder/GPU 编排")
         } else {
             let why = native.reason.isEmpty ? "原生执行地基未通过" : native.reason
             set(.guest, .failed(why))

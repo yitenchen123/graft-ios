@@ -86,6 +86,21 @@ jobs:
           # example prints a byte-level PASS. Accept either real proof line.
           grep -qE '^PASS(: native guest executed|: byte-level)' native_exec.log
 
+      # The execution-chain link: a REAL ELF extracted from the guest image is
+      # mapped at its guest VA, its svc patched to the userspace kernel, and its
+      # entry executed. This is the exact FFI path the App calls (native_boot_probe).
+      - name: Prove real image ELF executes via userspace kernel
+        working-directory: core
+        run: |
+          set -euo pipefail
+          cargo build --release --target aarch64-apple-darwin --example native_boot_probe_check
+          ./target/aarch64-apple-darwin/release/examples/native_boot_probe_check \
+            ../app/Graft/Resources/system.erofs | tee image_exec.log
+          grep -q 'image_executed=true' image_exec.log
+          grep -q 'image_output="hello' image_exec.log
+          grep -q '^PASS: native_boot_probe executed a real image ELF' image_exec.log
+          cat image_exec.log >> native_exec.log
+
       - name: Upload native-exec proof
         uses: actions/upload-artifact@v4
         with:

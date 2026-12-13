@@ -1050,3 +1050,37 @@ IPC + IOKit + dyld shared cache rebase，这些它用一个用户态 ikernel 全
 ### 诚实结论
 用户两次关键判断（CI typo、图形库路径、这次检测假数据）都被源码证实。修复后真机会首次
 给出真实 JIT/越狱检测结果。完整进桌面仍需长期工程，本版修的是"检测造假"这个信任问题。
+
+## 第四十四节（2026-12-13）：接上执行链最后一环 —— 从镜像真执行 ELF
+
+用户选「接执行链」。此前 guest 阶段跑写死的 6 字节 write("GRAFT\n") 自检桩，
+`analyse_image` 只做静态链接+数 svc 点，**从不执行镜像里的程序**。
+
+### 已实证打通（example image_native_exec + native_boot_probe_check，qemu aarch64 PASS）
+- 内置镜像的 /system/bin/hello 是**真 ELF**（1000B, ET_EXEC, entry=0x400078, 2 个 svc）。
+- 完整链路：EROFS 读 ELF → mmap 到 guest VA（失败则任意地址 + delta 平移，
+  svc patch/stub 分支均 PC-relative 故平移安全）→ native::plan patch 2 个 svc →
+  跳真实 entry → guest write svc → userspace_dispatch 真实捕获 "hello\n" →
+  exit svc 的 stub tail 重定向到 ret 哨兵（真内核 exit 不返回）→ 干净返回宿主。
+- App 真实调用路径 `native_boot_probe()` 实测：ok=true, image_executed=true,
+  image_output="hello\n"。这是地基自检之外的**真执行**。
+
+### 代码改动
+- native_boot.rs：新增 run_image_native()（aarch64 真执行 + 非 aarch64 stub）；
+  NativeBootReport 加 image_executed/image_output 字段；probe 加 Stage 3 并把
+  exec_ok 纳入 ok 判据；reason 改为「执行链已打通…」。
+- GraftFFI.swift：NativeBootReport 加 image_executed/image_output + imageProgramExecuted。
+- BootCoordinator.swift：guest 阶段展示镜像真执行结果与输出。
+- CI native-exec job：新增 image exec 门禁（native_boot_probe_check + grep image_executed）。
+- example image_native_exec.rs / native_boot_probe_check.rs 作为可复现证据。
+
+### 验证
+- host 210 单测全绿；iOS aarch64 交叉编译通过（真执行代码编进 libgraft_core.a）；
+  qemu aarch64 端到端 probe：image_executed=true, image_output="hello\n", PASS。
+
+### 诚实边界
+执行的是镜像里真实存在的 hello 桩程序，**不是 init**——内置镜像只有 16KB，
+/system/bin 只有 hello/sh，没有 init/zygote/system_server。真镜像（LineageOS 24
+Android 17，1.53GiB，直链见上）是完整 OTA zip（payload.bin），要打进去需解包且
+App 仍无 binder/zygote/GPU 编排。本版证明「镜像程序能被原生执行 + syscall 用户态应答」
+这条执行链成立，是通向桌面的必要非充分条件。不宣称进桌面。

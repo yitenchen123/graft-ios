@@ -104,6 +104,11 @@ pub struct NativeBootReport {
     pub syscall_seen: u64,
     /// Bytes the guest actually wrote via the write() syscall (via svc).
     pub guest_write: String,
+    /// True when a REAL ELF extracted from the image was natively executed
+    /// (not the self-contained stub) and reached the userspace write() kernel.
+    pub image_executed: bool,
+    /// Bytes the real image program wrote through userspace-answered write().
+    pub image_output: String,
     /// Human-readable stage result / reason.
     pub reason: String,
 }
@@ -117,7 +122,8 @@ impl NativeBootReport {
                 "{{\"ok\":{},\"backend\":\"{}\",\"selfcheck\":{},",
                 "\"program\":\"{}\",\"svc_sites\":{},\"libraries\":{},",
                 "\"guest_retval\":{},\"dispatch_calls\":{},\"syscall_seen\":{},",
-                "\"guest_write\":\"{}\",\"reason\":\"{}\"}}"
+                "\"guest_write\":\"{}\",\"image_executed\":{},\"image_output\":\"{}\",",
+                "\"reason\":\"{}\"}}"
             ),
             self.ok,
             esc(&self.backend),
@@ -129,6 +135,8 @@ impl NativeBootReport {
             self.dispatch_calls,
             self.syscall_seen,
             esc(&self.guest_write),
+            self.image_executed,
+            esc(&self.image_output),
             esc(&self.reason),
         )
     }
@@ -247,6 +255,120 @@ fn run_native_guest() -> Option<(i32, u64, u64, String)> {
     None
 }
 
+/// Natively execute a REAL ELF extracted from the guest image.
+///
+/// This closes the execution chain that the self-contained stub only models:
+/// the program bytes come from EROFS, are mapped at their guest virtual
+/// addresses (guest VA == host VA), every `svc` is patched to `userspace_dispatch`,
+/// and control is transferred to the ELF entry point. The dispatcher answers
+/// `write()` with real captured bytes. `exit()` is redirected to a `ret`
+/// sentinel so the guest returns cleanly (a real kernel never returns from exit).
+///
+/// Returns `(program, output_bytes)` when a real program ran and reached the
+/// userspace write() kernel; `None` when the host cannot execute RX pages or
+/// the image program has no patchable syscall.
+#[cfg(target_arch = "aarch64")]
+fn run_image_native(image_path: &str) -> Option<(String, String)> {
+    use crate::native::{self, Region};
+    use crate::image::Erofs;
+
+    #[cfg(target_vendor = "apple")]
+    const MAP_ANON: c_int = 0x1000;
+    #[cfg(not(target_vendor = "apple"))]
+    const MAP_ANON: c_int = 0x20;
+    const MAP_PRIVATE: c_int = 0x2;
+    const MAP_FIXED: c_int = 0x10;
+    const PROT_READ: c_int = 0x1;
+    const PROT_WRITE: c_int = 0x2;
+    const PROT_EXEC: c_int = 0x4;
+
+    extern "C" {
+        fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> c_int;
+    }
+
+    const PROGRAMS: [&str; 3] = ["/system/bin/init", "/system/bin/hello", "/system/bin/sh"];
+    let data = std::fs::read(image_path).ok()?;
+    let fs = Erofs::open(&data).ok()?;
+    let program = PROGRAMS.iter().find(|p| fs.exists(p))?.to_string();
+    let elf = fs.read_path(&program).ok()?;
+    let parsed = crate::elf::ElfImage::parse(&elf).ok()?;
+    let exec = native::exec_regions(&parsed, &elf);
+    if exec.is_empty() {
+        return None;
+    }
+
+    reset_guest_state();
+    let page = 4096usize;
+    let lo = exec.iter().map(|(s, _)| (s.vaddr / page as u64) * page as u64).min()?;
+    let hi = exec.iter().map(|(s, b)| s.vaddr + b.len() as u64).max()?;
+    let span = (hi - lo) as usize;
+    let map_len = (span + page - 1) / page * page + 16 * page;
+    unsafe {
+        // Prefer mapping at the guest VA (iDroid fixed window). If the host
+        // refuses that address (macOS/iOS high-entropy ASLR), map anywhere and
+        // translate by `delta`. All svc patches and stub branches are
+        // PC-relative, so moving the whole image+stub block preserves them;
+        // the dispatcher address is an absolute literal written into each stub.
+        let mut base = mmap(lo as *mut c_void, map_len, PROT_READ | PROT_WRITE | PROT_EXEC,
+                            MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+        if base == usize::MAX as *mut c_void {
+            base = mmap(std::ptr::null_mut(), map_len, PROT_READ | PROT_WRITE | PROT_EXEC,
+                        MAP_PRIVATE | MAP_ANON, -1, 0);
+        }
+        if base == usize::MAX as *mut c_void {
+            return None;
+        }
+        let map_vaddr = base as u64;
+        let delta = map_vaddr.wrapping_sub(lo);
+        // Translate a guest VA to the real address in our mapping.
+        let at = |guest: u64| (guest.wrapping_add(delta)) as *mut u8;
+
+        let regions: Vec<Region<'_>> = exec.iter().map(|(s, b)| Region { vaddr: s.vaddr, bytes: b }).collect();
+        let stub_base_guest = native::default_stub_base(&regions);
+        let plan = native::plan(&regions, stub_base_guest, userspace_dispatch as *const () as u64).ok()?;
+        let mut patched: Vec<Vec<u8>> = exec.iter().map(|(_, b)| b.to_vec()).collect();
+        for (i, bytes) in patched.iter_mut().enumerate() {
+            plan.apply(i, bytes);
+        }
+        for ((seg, _), bytes) in exec.iter().zip(patched.iter()) {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), at(seg.vaddr), bytes.len());
+        }
+        let mut stubs = plan.stub_bytes();
+        // Redirect the last svc stub tail (typically exit) to a `ret` sentinel
+        // so guest exit returns cleanly instead of resuming into data. Work in
+        // guest-VA space (plan is relative), then copy to the real address.
+        let terminal_ret = (stubs.len() as u64 + 15) & !15;
+        let ret_addr_guest = stub_base_guest + terminal_ret;
+        stubs.resize(terminal_ret as usize + 4, 0);
+        stubs[terminal_ret as usize..terminal_ret as usize + 4]
+            .copy_from_slice(&0xd65f_03c0u32.to_le_bytes());
+        if let Some(last_idx) = plan.sites.len().checked_sub(1) {
+            let tail_slot = last_idx * native::STUB_WORDS + native::STUB_TAIL_SLOT;
+            if let Some(word) = native::encode_b(stub_base_guest + (tail_slot as u64) * 4, ret_addr_guest).ok() {
+                let off = tail_slot * 4;
+                stubs[off..off + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        std::ptr::copy_nonoverlapping(stubs.as_ptr(), at(stub_base_guest), stubs.len());
+        std::sync::atomic::fence(Ordering::SeqCst);
+
+        let entry: extern "C" fn() -> i32 =
+            std::mem::transmute(at(parsed.header.entry) as *const ());
+        entry();
+
+        let output = GUEST_OUTPUT.lock().map(|o| String::from_utf8_lossy(&o[..]).into_owned()).unwrap_or_default();
+        let reached = DISPATCH_CALLS.load(Ordering::SeqCst) > 0 && !output.is_empty();
+        munmap(base, map_len);
+        if reached { Some((program, output)) } else { None }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn run_image_native(_image_path: &str) -> Option<(String, String)> {
+    None
+}
+
 /// Analyse a real guest image: load /system/bin/init (or hello), link it at a
 /// rebased slide, and verify every `svc` in its exec segments can be patched.
 /// This is the "image is native-executable" proof, independent of any interpreter.
@@ -343,6 +465,15 @@ pub fn native_boot_probe(image_path: &str) -> NativeBootReport {
         }
     }
 
+    // Stage 3: natively execute a REAL ELF from the image. This is the
+    // execution-chain link the stub only modelled: image bytes -> RX mapping
+    // at guest VA -> svc patch -> jump entry -> userspace write() answer.
+    if let Some((program, output)) = run_image_native(image_path) {
+        report.image_executed = true;
+        report.image_output = output;
+        let _ = program; // already reported by analyse_image
+    }
+
     let native_ok = report.selfcheck == Some(42);
     // The guest's write("GRAFT\n") must return 6, reach SYS_WRITE(64), and the
     // userspace kernel must have captured exactly those bytes — proving a real
@@ -351,18 +482,27 @@ pub fn native_boot_probe(image_path: &str) -> NativeBootReport {
         && report.dispatch_calls >= 1
         && report.syscall_seen == 64
         && report.guest_write == "GRAFT\n";
-    report.ok = native_ok && svc_ok && report.svc_sites > 0;
+    // The decisive new signal: a real ELF from the image actually ran and its
+    // write() was answered by the userspace kernel.
+    let exec_ok = report.image_executed && !report.image_output.is_empty();
+    report.ok = native_ok && svc_ok && exec_ok && report.svc_sites > 0;
     report.reason = if report.ok {
         format!(
-            "用户态内核通过：guest 原生码执行 write() → svc 被用户态拦截并真实应答（写回 {} 字节「{}」）→ 恢复执行；{} 已重定位链接，{} 个 svc 点可 patch。完整 zygote/桌面仍需多进程地址空间与 binder/GPU 编排。",
-            report.guest_retval.unwrap_or(0),
-            report.guest_write.trim_end(),
+            "执行链已打通：从镜像取出真实 ELF「{}」→ 映射到 guest VA → patch {} 个 svc → 跳到真实 entry 原生执行 → guest write() 被用户态内核真实应答「{}」→ exit 干净返回。{} 已重定位链接，{} 个 svc 点可 patch。完整 zygote/桌面仍需多进程地址空间与 binder/GPU 编排。",
+            report.program,
+            report.svc_sites,
+            report.image_output.trim_end(),
             report.program,
             report.svc_sites
         )
+    } else if report.image_executed {
+        format!(
+            "地基通过但真执行判据未全绿：native={} svc={} sites={} 真执行输出={:?}",
+            native_ok, svc_ok, report.svc_sites, report.image_output
+        )
     } else {
         format!(
-            "地基未全部通过：native={} svc={} sites={} write={:?}",
+            "地基未全部通过：native={} svc={} sites={} write={:?} 真执行=未发生",
             native_ok, svc_ok, report.svc_sites, report.guest_write
         )
     };
@@ -384,7 +524,7 @@ mod tests {
             "\"ok\"", "\"backend\"", "\"selfcheck\"", "\"program\"",
             "\"svc_sites\"", "\"libraries\"", "\"guest_retval\"",
             "\"dispatch_calls\"", "\"syscall_seen\"", "\"guest_write\"",
-            "\"reason\"",
+            "\"image_executed\"", "\"image_output\"", "\"reason\"",
         ] {
             assert!(j.contains(key), "missing {key} in {j}");
         }

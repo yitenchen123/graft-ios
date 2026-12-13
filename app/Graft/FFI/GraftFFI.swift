@@ -277,6 +277,8 @@ enum GraftFFI {
         let dispatch_calls: UInt64
         let syscall_seen: UInt64
         let guest_write: String
+        let image_executed: Bool
+        let image_output: String
         let reason: String
 
         var nativeExecuted: Bool { selfcheck == 42 }
@@ -285,6 +287,9 @@ enum GraftFFI {
         var svcIntercepted: Bool {
             dispatch_calls >= 1 && syscall_seen == 64 && guest_write == "GRAFT\n"
         }
+        /// A REAL ELF from the image ran natively and its write() was answered
+        /// by the userspace kernel — the execution-chain link, not the stub.
+        var imageProgramExecuted: Bool { image_executed && !image_output.isEmpty }
     }
 
     /// Run the iDroid-style native execution probe against an image. This is
