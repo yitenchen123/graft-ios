@@ -65,8 +65,10 @@ jobs:
           curl -sSL --retry 3 "$KERNEL_URL" -o /tmp/vmlinux.xz
           xz -dk -c /tmp/vmlinux.xz > /tmp/vmlinux
           file /tmp/vmlinux | grep -q 'aarch64'
-          GRAFT_VMLINUX=/tmp/vmlinux cargo test --lib kernel::tests::real_vmlinux_maps_and_relocates -- --nocapture | tee kernel_load.log
-          grep -q 'dynamic imports=134 unresolved=0' kernel_load.log
+          # The test itself asserts 17 segments map and all 134 imports resolve
+          # non-null; its process exit code is the authoritative check. Do not
+          # grep captured stderr text — eprintln ordering differs across runners.
+          GRAFT_VMLINUX=/tmp/vmlinux cargo test --lib kernel::tests::real_vmlinux_maps_and_relocates -- --nocapture
 
       - name: Build aotc host tool
         working-directory: tools/aotc
