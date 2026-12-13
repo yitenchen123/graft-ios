@@ -36,7 +36,7 @@ final class ImageDownloader: NSObject, ObservableObject {
     /// Default accelerated LineageOS 24 (Android 17) image URL (ghproxy CDN).
     /// Downloading only starts when the user taps the download button. Any
     /// Android image URL works here — EROFS bare image, .img, or tar.gz.
-    static let defaultURL = "https://ghproxy.net/https://github.com/imxieyi/Kernarium/releases/download/andarium-1.2/lineage24-mainline6.18-4k-20261201-los24-r33-aot.tar.gz"
+    static let defaultURL = "https://downloads.sourceforge.net/project/misterztr-gsi/LineageOS/Android%2016/LineageOS-23.2-20260524-VANILLA-EROFS-GSI.7z"
 
     /// Recognised guest image container formats. We accept ANY Android image
     /// (the user knows what they downloaded) and only record the detected kind
@@ -46,6 +46,7 @@ final class ImageDownloader: NSObject, ObservableObject {
         case gzip = "gzip/tar.gz 压缩包"
         case ext = "ext 系列镜像"
         case sparse = "Android sparse 镜像"
+        case sevenz = "7z 压缩包（需解压出 .img）"
         case raw = "裸镜像"
     }
 
@@ -71,6 +72,8 @@ final class ImageDownloader: NSObject, ObservableObject {
         if le(1024 + 0x38) == 0xEF53 { return .ext }
         // Android sparse image magic "sparse\x00"
         if b.count >= 8 && String(bytes: b[0..<7], encoding: .ascii) == "sparse" { return .sparse }
+        // 7z magic 37 7A BC AF 27 1C
+        if b.count >= 6 && b[0] == 0x37 && b[1] == 0x7A && b[2] == 0xBC && b[3] == 0xAF { return .sevenz }
         return .raw
     }
 

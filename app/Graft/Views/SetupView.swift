@@ -104,7 +104,7 @@ struct SetupView: View {
     private var downloadCard: some View {
         GraftCard(title: "第二步：安装安卓镜像（任意镜像）", systemImage: "arrow.down.circle") {
             VStack(spacing: 12) {
-                Text("填入任意安卓镜像直链即可断点续传下载（默认已填 ghproxy 加速的 LineageOS 24）。也可直接从「文件」App 导入任意 .img / .erofs / .tar.gz / sparse 镜像。点按钮后才开始下载。")
+                Text("填入任意安卓镜像直链即可断点续传下载（默认已填 LineageOS 23.2 · Android 16 GSI 直链）。也可直接从「文件」App 导入任意 .img / .erofs / .tar.gz / sparse 镜像。点按钮后才开始下载。7z 包需先解压出 .img 再导入。")
                     .font(.system(size: 12)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 TextField("安卓镜像直链（http(s)）", text: $urlText)
