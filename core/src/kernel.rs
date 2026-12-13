@@ -426,7 +426,15 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
     // physmem window (the iomem tail). The observed fault was at end+~252 KB.
     // A small 2 MB slack covers it; a huge 64 MB slack pushed the single
     // MAP_FIXED window across host mappings and made mmap fail outright.
-    span += 2 * 1024 * 1024;
+    //
+    // Only the large guest-RAM window may grow. The kernel also maps single
+    // 16 KiB init_mm PTE slots here (vmalloc areas, which include every task's
+    // VMAP stack). A MAP_FIXED span reaching 2 MB past such a slot silently
+    // replaces the live kernel mappings that follow it — that wiped a
+    // switched-out kthreadd stack and made the first resume jump to pc=0.
+    if len >= 16 * 1024 * 1024 {
+        span += 2 * 1024 * 1024;
+    }
 
     // macOS/iOS refuse a SINGLE MAP_FIXED|MAP_ANON mapping of ~2 GB (verified:
     // real=MAP_FAILED at both 0x10d400000 and 0xc01c00000), while the 22 MB
