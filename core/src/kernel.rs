@@ -1102,6 +1102,15 @@ pub fn boot_kernel(kernel_image: &[u8], rootfs_path: &str) -> KernelBootReport {
     report
 }
 
+/// 实时进度快照：供诊断 watchdog 在内核 `main()` 仍在运行（进 idle 不返回）
+/// 时读取当前 guest 步数、guest 进入次数与内核日志增量。只读，不改变运行状态。
+pub fn kernel_progress_snapshot() -> (u64, u64, Vec<u8>) {
+    let steps = KERNEL_STEPS.load(Ordering::SeqCst);
+    let entries = KERNEL_ENTRIES.load(Ordering::SeqCst);
+    let log = KERNEL_LOG.lock().map(|l| l.clone()).unwrap_or_default();
+    (steps, entries, log)
+}
+
 #[no_mangle]
 pub extern "C" fn graft_kernel_boot(kernel_path: *const c_char, rootfs_path: *const c_char) -> *mut c_char {
     let fail = |s: &str| CString::new(KernelBootReport { reason: s.into(), ..Default::default() }.to_json()).unwrap().into_raw();
