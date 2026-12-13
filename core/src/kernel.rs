@@ -800,50 +800,85 @@ fn rd_u64(b: &[u8], o: usize) -> u64 {
 #[derive(Clone, Copy)]
 struct Segment { start: u64, len: usize, prot: c_int }
 
-fn map_kernel(bytes: &[u8]) -> Result<(u64, Vec<Segment>), String> {
+/// Standard PIE loading. The kernel is ET_DYN linked at 0xc00000000 (48 GB).
+/// The OLD code used MAP_FIXED at that link address — fine on x86_64 Linux
+/// (128 TB user space) but on iPhone arm64 the userland never reaches 48 GB,
+/// so mmap() failed deterministically ("mmap failed at 0xc00000000").
+///
+/// Correct approach: map the whole linked VA span as ONE anonymous region at
+/// an address the OS chooses, then copy each PT_LOAD at its relative offset.
+/// The load bias (actual_base - link_base) is returned so the entry point and
+/// every absolute relocation can be slid. Relative segment layout is kept,
+/// which is required because cross-segment references use absolute linked VAs.
+fn map_kernel(bytes: &[u8]) -> Result<(u64, Vec<Segment>, u64), String> {
     if bytes.len() < 64 { return Err("ELF too short".into()) }
     if &bytes[..4] != b"\x7fELF" { return Err("not ELF".into()) }
     let phoff = rd_u64(bytes, 32) as usize;
     let phentsize = rd_u16(bytes, 54) as usize;
     let phnum = rd_u16(bytes, 56) as usize;
     let entry = rd_u64(bytes, 24);
-    // Use the HOST page size: Apple Silicon / A11 use 16 KB pages, x86 Linux
-    // uses 4 KB. MAP_FIXED requires a host-page-aligned address; hardcoding
-    // 4096 fails on Apple Silicon (e.g. 0xc001db000 is 4K- but not 16K-aligned).
-    // getpagesize() is the portable, unambiguous host page size on both
-    // Darwin (16 KB on Apple Silicon) and Linux (4 KB). sysconf constants
-    // differ across SDKs, so prefer the dedicated call.
+    // Host page size: A11/Apple Silicon = 16 KB, x86 Linux = 4 KB.
     let page = { let v = unsafe { getpagesize() }; if v > 0 { v as usize } else { 4096 } };
-    let mut segments = Vec::new();
+
+    // First pass: page-aligned bounds covering all PT_LOAD segments.
+    let mut lo = usize::MAX;
+    let mut hi = 0usize;
     for i in 0..phnum {
         let p = phoff + i * phentsize;
         if p + 56 > bytes.len() { return Err("phdr out of range".into()) }
-        let typ = rd_u32(bytes, p);
-        if typ != 1 { continue }
+        if rd_u32(bytes, p) != 1 { continue }
+        let vaddr = rd_u64(bytes, p + 16) as usize;
+        let memsz = rd_u64(bytes, p + 40) as usize;
+        let start = (vaddr / page) * page;
+        let end = ((vaddr + memsz + page - 1) / page) * page;
+        lo = lo.min(start);
+        hi = hi.max(end);
+    }
+    if lo == usize::MAX || hi <= lo { return Err("no PT_LOAD segments".into()) }
+    let total = hi - lo;
+
+    // Let the OS pick a legal user-space address; never MAP_FIXED at the link VA.
+    let base_ptr = unsafe {
+        mmap(std::ptr::null_mut(), total, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANON_APPLE, -1, 0)
+    };
+    if base_ptr as usize == usize::MAX {
+        return Err(format!("mmap(NULL, {} bytes) failed", total));
+    }
+    let bias = (base_ptr as usize).wrapping_sub(lo) as u64;
+
+    // Second pass: copy each segment to base + (linked_page - lo).
+    let mut segments = Vec::new();
+    for i in 0..phnum {
+        let p = phoff + i * phentsize;
+        if rd_u32(bytes, p) != 1 { continue }
         let flags = rd_u32(bytes, p + 4);
         let off = rd_u64(bytes, p + 8) as usize;
-        let vaddr = rd_u64(bytes, p + 16);
+        let vaddr = rd_u64(bytes, p + 16) as usize;
         let filesz = rd_u64(bytes, p + 32) as usize;
         let memsz = rd_u64(bytes, p + 40) as usize;
-        let start = (vaddr as usize / page) * page;
-        let end = ((vaddr as usize + memsz + page - 1) / page) * page;
-        let len = end - start;
-        let ptr = unsafe { mmap(start as *mut c_void, len, PROT_READ | PROT_WRITE,
-                                MAP_PRIVATE | MAP_ANON_APPLE | MAP_FIXED, -1, 0) };
-        if ptr as usize == usize::MAX { return Err(format!("mmap failed at {:#x}", start)) }
+        let seg_page = (vaddr / page) * page;
+        let end = ((vaddr + memsz + page - 1) / page) * page;
+        let len = end - seg_page;
+        let dest = (base_ptr as usize) + (seg_page - lo);
         unsafe {
-            std::ptr::write_bytes(ptr as *mut u8, 0, len);
-            if filesz > 0 {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr().add(off), (ptr as *mut u8).add((vaddr as usize) - start), filesz);
+            std::ptr::write_bytes(dest as *mut u8, 0, len); // zero BSS tail
+            if filesz > 0 && off + filesz <= bytes.len() {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr().add(off),
+                    (dest as *mut u8).add(vaddr - seg_page),
+                    filesz,
+                );
             }
         }
         let mut prot = 0;
         if flags & 4 != 0 { prot |= PROT_READ }
         if flags & 2 != 0 { prot |= PROT_WRITE }
         if flags & 1 != 0 { prot |= PROT_EXEC }
-        segments.push(Segment { start: start as u64, len, prot });
+        segments.push(Segment { start: dest as u64, len, prot });
     }
-    Ok((entry, segments))
+    let entry_runtime = (entry as usize).wrapping_add(bias as usize) as u64;
+    Ok((entry_runtime, segments, bias))
 }
 
 /// File offset of the lowest PT_LOAD's linked virtual address. For this PIE
@@ -866,7 +901,7 @@ fn link_base(bytes: &[u8]) -> u64 {
     if base == u64::MAX { 0 } else { base }
 }
 
-fn relocate(bytes: &[u8]) -> Result<(), String> {
+fn relocate(bytes: &[u8], bias: u64) -> Result<(), String> {
     let phoff = rd_u64(bytes, 32) as usize;
     let phentsize = rd_u16(bytes, 54) as usize;
     let phnum = rd_u16(bytes, 56) as usize;
@@ -919,24 +954,33 @@ fn relocate(bytes: &[u8]) -> Result<(), String> {
         CStr::from_ptr(p as *const c_char).to_string_lossy().into_owned()
     };
     // Apply one RELA table. `table_off` is a FILE offset; r_offset inside each
-    // entry is a LINKED VIRTUAL address written directly (image mapped at base).
+    // entry is a LINKED VIRTUAL address. The image is loaded at `bias`, so the
+    // real write address is r_offset + bias, and RELATIVE values (which hold
+    // linked VAs) must also be slid by bias.
     let apply = |table_off: usize, table_sz: usize| -> Result<(), String> {
         let mut r = 0;
         while r + 24 <= table_sz {
-            let target = rd_u64(bytes, table_off + r) as usize;
+            let r_offset = rd_u64(bytes, table_off + r) as usize;
+            let target = r_offset.wrapping_add(bias as usize);
             let info = rd_u64(bytes, table_off + r + 8);
             let addend = rd_u64(bytes, table_off + r + 16);
             let typ = (info & 0xffffffff) as u32;
             let sym = (info >> 32) as usize;
             let value: u64 = match typ {
-                1027 => addend, // R_AARCH64_RELATIVE: S + A, S = load bias = 0
+                // R_AARCH64_RELATIVE: S + A where S = load bias and A is a
+                // linked VA (function/data address inside the kernel image).
+                1027 => addend.wrapping_add(bias),
                 1024 | 1025 | 1026 => { // JUMP_SLOT / GLOB_DAT / ABS64
                     let s = symtab + sym * syment;
                     if s + 4 > bytes.len() { addend }
                     else {
                         let n = rd_u32(bytes, s) as usize;
                         if n == 0 { addend }
-                        else { resolve(&name_at(n)).unwrap_or(0).wrapping_add(addend) }
+                        else {
+                            // Imported symbols resolve to host bridge/libc
+                            // addresses (absolute) — do NOT slide those.
+                            resolve(&name_at(n)).unwrap_or(0).wrapping_add(addend)
+                        }
                     }
                 }
                 _ => addend,
@@ -1019,11 +1063,11 @@ pub fn boot_kernel(kernel_image: &[u8], rootfs_path: &str) -> KernelBootReport {
         let mut state = KERNEL_STATE.lock().unwrap();
         *state = Some(KernelState { vm: Vm::new() });
     }
-    let (entry, segments) = match map_kernel(kernel_image) {
+    let (entry, segments, bias) = match map_kernel(kernel_image) {
         Ok(v) => v,
         Err(e) => { report.reason = format!("内核 ELF 映射失败：{}", e); return report }
     };
-    if let Err(e) = relocate(kernel_image) {
+    if let Err(e) = relocate(kernel_image, bias) {
         report.reason = format!("内核重定位失败：{}", e);
         return report;
     }
@@ -1089,9 +1133,12 @@ mod tests {
         let bytes = std::fs::read(&path).expect("read vmlinux");
         assert_eq!(&bytes[..4], b"\x7fELF", "not an ELF");
 
-        let (entry, segments) = map_kernel(&bytes).expect("map kernel segments");
+        let (entry, segments, bias) = map_kernel(&bytes).expect("map kernel segments");
         assert_ne!(entry, 0, "null kernel entry");
         assert!(!segments.is_empty(), "no PT_LOAD segments");
+        // Entry must be inside one of the mapped segments (slid by bias).
+        assert!(segments.iter().any(|s| entry >= s.start && entry < s.start + s.len as u64),
+                "slid entry {:#x} not inside any segment", entry);
 
         // Count how many GLOB_DAT/JUMP_SLOT/ABS64 imports resolve to non-null.
         let phoff = rd_u64(&bytes, 32) as usize;
@@ -1107,7 +1154,7 @@ mod tests {
         }
         assert!(dyn_size > 0, "kernel has no dynamic section");
 
-        relocate(&bytes).expect("apply relocations");
+        relocate(&bytes, bias).expect("apply relocations");
         seal(&segments);
 
         // Count named-import (GLOB_DAT/JUMP_SLOT/ABS64) relocations resolved
@@ -1163,6 +1210,8 @@ mod tests {
                 let typ = (info & 0xffffffff) as u32;
                 if matches!(typ, 1024 | 1025 | 1026) {
                     imports += 1;
+                    let link_target = target;
+                    let target = link_target.wrapping_add(bias as usize);
                     let landed = unsafe { std::ptr::read_unaligned(target as *const u64) };
                     if landed == 0 {
                         unresolved += 1;
