@@ -429,7 +429,24 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
         mmap(aligned as *mut c_void, span, prot,
              MAP_PRIVATE | MAP_ANON_APPLE | MAP_FIXED, -1, 0)
     };
-    if real as usize == usize::MAX || real as usize != aligned { return -1 }
+    let mmap_ok = real as usize != usize::MAX && real as usize == aligned;
+    eprintln!("[vmmap] mmap real={:#x} want={:#x} span={:#x} page={} ok={}",
+              real as usize, aligned, span, page, mmap_ok);
+    if !mmap_ok { return -1 }
+
+    // One-shot proof: paging_init() writes empty_zero_page at end-1page and
+    // that exact access keeps faulting. Probe the tail page HERE, from Rust,
+    // so the log states unambiguously whether the host mapping covers it.
+    // This distinguishes "mmap silently failed" from "UML window check".
+    {
+        static TAIL_PROBE_N: AtomicI32 = AtomicI32::new(0);
+        if len > 16 * 1024 * 1024 && TAIL_PROBE_N.fetch_add(1, Ordering::SeqCst) == 0 {
+            let tail_page = (addr + len - 0x1000) & !0xfff;
+            let r = unsafe { std::ptr::read_volatile(tail_page as *const u8) };
+            unsafe { std::ptr::write_volatile(tail_page as *mut u8, r) };
+            eprintln!("[vmmap] tail page {:#x} probed writable OK", tail_page);
+        }
+    }
 
     // Fill from the backing mem_fd when it is small (boot data, stub pages).
     // Large guest-RAM maps are left zero-filled (macOS faults pages in lazily).
