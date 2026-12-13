@@ -420,19 +420,15 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
     let mut prot = PROT_READ | PROT_WRITE;
     if protection & PROT_EXEC != 0 { prot |= PROT_EXEC; }
 
-    // Standard UML backs guest RAM with a memfd and maps it MAP_SHARED so every
-    // page has file backing. A bare MAP_ANON over 2GB left holes / clashed with
-    // the PIE image, and paging_init()'s first write faulted ("Segfault with no
-    // mm" / SIGBUS). Prefer the real file-backed mapping when a valid fd is
-    // supplied; fall back to anonymous only when there is no backing store.
-    const MAP_SHARED: c_int = 0x1;
-    let (flags, map_fd, map_off) = if fd >= 0 {
-        let adj_off = (offset as usize) - (addr as usize - aligned);
-        (MAP_SHARED | MAP_FIXED, fd, adj_off as i64)
-    } else {
-        (MAP_PRIVATE | MAP_ANON_APPLE | MAP_FIXED, -1, 0i64)
+    // Guest RAM is mapped with MAP_ANONYMOUS, never MAP_SHARED: the backing
+    // "memfd" (darwin_uml_open of "uml:anonymous-physical-memory") is only
+    // ftruncate'd to physmem_size, while our span includes the iomem slack.
+    // A MAP_SHARED access past the file's EOF raises SIGBUS — exactly the
+    // "Kernel mode signal 10" seen at end-1page. Anonymous mapping has no EOF.
+    let real = unsafe {
+        mmap(aligned as *mut c_void, span, prot,
+             MAP_PRIVATE | MAP_ANON_APPLE | MAP_FIXED, -1, 0)
     };
-    let real = unsafe { mmap(aligned as *mut c_void, span, prot, flags, map_fd, map_off) };
     if real as usize == usize::MAX || real as usize != aligned { return -1 }
 
     // Fill from the backing mem_fd when it is small (boot data, stub pages).
