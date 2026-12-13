@@ -385,6 +385,18 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
     let len = length as u64;
     if len == 0 { return 0 }
 
+    // One-shot diagnostics: report the exact guest-RAM mapping requests so a
+    // native-Darwin CI run can confirm the mapped window covers the addresses
+    // paging_init() touches (SIGBUS here means an access fell outside it).
+    {
+        static VM_TRACE_N: AtomicI32 = AtomicI32::new(0);
+        let n = VM_TRACE_N.fetch_add(1, Ordering::SeqCst);
+        if n < 24 {
+            eprintln!("[vmmap] n={} addr={:#x} len={:#x} fd={} off={:#x} prot={:#x}",
+                      n, addr, len, fd, offset, protection);
+        }
+    }
+
     // The UML kernel runs NATIVELY on the host pthread, so its C code touches
     // guest-physical addresses as REAL host pointers (e.g. memset on
     // empty_zero_page in paging_init). We must therefore back `address` with a
