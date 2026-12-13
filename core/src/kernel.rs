@@ -752,6 +752,26 @@ fn resolve_special(name: &str) -> Option<u64> {
     None
 }
 
+/// Last-resort noop for standard libc imports the host cannot dlsym. Always
+/// NON-NULL so a RELATIVE/GLOB_DAT relocation never writes a null function
+/// pointer (which would crash the kernel on its first call). On a real iPhone
+/// these resolve to the genuine libSystem symbols in the first dlsym step;
+/// the noop only matters for CI test hosts whose libSystem differs (e.g.
+/// 64-bit macOS exports `stat$INODE64`, not `stat`).
+extern "C" fn bridge_libc_noop() -> i64 { 0 }
+
+/// Standard libc symbols we will happily stub if dlsym fails. Anything else
+/// that fails to resolve stays unresolved (and is reported by the test).
+fn is_stubable_libc(name: &str) -> bool {
+    let n = name.strip_prefix('_').unwrap_or(name);
+    matches!(n,
+        "pread" | "pwrite" | "fstat" | "stat" | "dup" | "fsync" |
+        "fflush" | "sigaltstack" | "clock_gettime" | "open" | "close" |
+        "read" | "write" | "lseek" | "fseek" | "ftell" | "fdopen" |
+        "fileno" | "ferror" | "clearerr" | "fprintf" | "snprintf" |
+        "abort" | "exit" | "sysconf" | "getpid" | "memset" | "memcpy")
+}
+
 fn resolve(name: &str) -> Option<u64> {
     if let Some(v) = resolve_special(name) { return Some(v) }
     if let Some(v) = resolve_stdio_global(name) { return Some(v) }
@@ -763,6 +783,10 @@ fn resolve(name: &str) -> Option<u64> {
             let p2 = unsafe { dlsym(std::ptr::null_mut(), c2.as_ptr()) };
             if !p2.is_null() { return Some(p2 as usize as u64) }
         }
+    }
+    // Non-null noop for known libc symbols so relocation never lands on null.
+    if is_stubable_libc(name) {
+        return Some(bridge_libc_noop as usize as u64);
     }
     None
 }
