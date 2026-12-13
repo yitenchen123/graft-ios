@@ -112,6 +112,8 @@ extern "C" {
     #[link_name = "__swbuf"]
     static DARWIN_SWBUF: *mut c_void;
 
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    fn __error() -> *mut c_int;
     fn malloc(size: usize) -> *mut c_void;
     fn free(ptr: *mut c_void);
     fn abort() -> !;
@@ -410,8 +412,15 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
     // With the kernel now loaded at its linked VA (bias == 0), __pa() is
     // correct and the guest RAM window sits at 48 GB+, far from the host
     // runtime and its dyld shared cache.
-    let mut prot = PROT_READ | PROT_WRITE;
-    if protection & PROT_EXEC != 0 { prot |= PROT_EXEC; }
+    // ROOT CAUSE of the end-1page fault, confirmed on a real Darwin runner:
+    // the kernel-image mapping uses PROT_READ|PROT_WRITE and succeeds, while
+    // guest RAM asked for prot=0x7 (RWX) and got MAP_FAILED. Darwin/iOS forbid
+    // anonymous MAP_FIXED pages that are also PROT_EXEC (W^X / code signing):
+    // an anonymous page cannot be made executable without a JIT entitlement.
+    // Guest RAM is DATA memory only — the kernel's C code reads/writes it
+    // natively, and guest instruction fetch goes through the software Vm
+    // interpreter, so no host RX is needed. Always map guest RAM RW (never X).
+    let prot = PROT_READ | PROT_WRITE;
 
     // memblock_alloc_low() can hand out a page slightly past the requested
     // physmem window (the iomem tail). The observed fault was at end+~252 KB.
@@ -436,8 +445,12 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
                  MAP_PRIVATE | MAP_ANON_APPLE | MAP_FIXED, -1, 0)
         };
         if real as usize == usize::MAX || real as usize != at {
-            eprintln!("[vmmap] chunk mmap FAILED at={:#x} chunk={:#x} real={:#x}",
-                      at, chunk, real as usize);
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            let eno = unsafe { *__error() };
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            let eno = -1;
+            eprintln!("[vmmap] chunk mmap FAILED at={:#x} chunk={:#x} real={:#x} errno={} prot={:#x}",
+                      at, chunk, real as usize, eno, prot);
             all_ok = false;
             break;
         }
