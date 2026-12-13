@@ -1,3 +1,6 @@
 jit backend = Native, selfcheck = Some(42)
 native guest: retval=43 dispatcher_calls=1 syscall_seen=0x123
 PASS: native guest executed, svc intercepted in userspace, resumed
+ok=true image_executed=true image_output="hello\n" program=/system/bin/hello svc_sites=2 guest_write="GRAFT\n"
+reason=执行链已打通：从镜像取出真实 ELF「/system/bin/hello」→ 映射到 guest VA → patch 2 个 svc → 跳到真实 entry 原生执行 → guest write() 被用户态内核真实应答「hello」→ exit 干净返回。/system/bin/hello 已重定位链接，2 个 svc 点可 patch。完整 zygote/桌面仍需多进程地址空间与 binder/GPU 编排。
+PASS: native_boot_probe executed a real image ELF via userspace kernel

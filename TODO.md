@@ -1084,3 +1084,18 @@ IPC + IOKit + dyld shared cache rebase，这些它用一个用户态 ikernel 全
 Android 17，1.53GiB，直链见上）是完整 OTA zip（payload.bin），要打进去需解包且
 App 仍无 binder/zygote/GPU 编排。本版证明「镜像程序能被原生执行 + syscall 用户态应答」
 这条执行链成立，是通向桌面的必要非充分条件。不宣称进桌面。
+
+## 第四十五节（2026-12-13）：执行链在 Apple 平台的最后一道坎 —— W^X vs 裸 RWX
+
+第一版 image exec 门禁在 Apple Silicon CI 连续两次 `image_executed=false`，而自检桩
+（run_native_guest）却能通过（guest_write="GRAFT\n"）。两者都 mmap，差异定位为：
+自检桩是 RW mmap→写入→mprotect RX（W^X）；image 执行第一版只试裸 RWX mmap，
+**Apple 平台（ hardened runtime / AMFI）拒绝裸 RWX**，故失败。
+
+修复：run_image_native 改成 W^X（RW 映射→填代码+stub→mprotect RX→跳 entry），
+与自检桩一致。CI run 49049900888 三 job 全绿，image exec 门禁实测
+`image_executed=true image_output="hello\n"`，Apple Silicon 真 RX 页通过。
+这同时保证越狱 iPhone X 走同一条可靠路径。
+
+交付 output/Graft.ipa（9.3MB）+ native_exec.log。诚实边界不变：执行的是 16KB 占位镜像里的
+hello 桩，非 init；完整桌面仍需真 1.5GB 镜像 + binder/zygote/GPU。
