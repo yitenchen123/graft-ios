@@ -407,16 +407,12 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
     let aligned = (addr as usize / page) * page;
     let mut span = ((len as usize) + (addr as usize - aligned) + page - 1) / page * page;
 
-    // end_iomem (used to size ZONE_NORMAL / memblock) = high_physmem +
-    // iomem_size, i.e. physmem_size PLUS the iomem region, while this mapping
-    // request only covers physmem_size. memblock_alloc_low() in paging_init()
-    // can therefore hand out a page in the iomem tail that we never mapped —
-    // the observed fault is always at end-1page ("Segfault with no mm").
-    // Back the mapping with slack past its end so the iomem tail is covered.
-    const GUEST_RAM_SLACK: usize = 64 * 1024 * 1024;
-    if len > 16 * 1024 * 1024 {
-        span += GUEST_RAM_SLACK;
-    }
+    // Do NOT pad this mapping. A 64 MB slack used to push the MAP_FIXED
+    // window across the dyld shared-cache region (0x180000000+ on macOS),
+    // causing mmap() to fail outright (MAP_FAILED) — which is the real reason
+    // paging_init() faulted at end-1page. With the kernel now loaded at its
+    // linked VA (bias == 0), __pa() is correct and the guest RAM window sits
+    // at 48 GB+, far from the host runtime. Map exactly the requested span.
     let mut prot = PROT_READ | PROT_WRITE;
     if protection & PROT_EXEC != 0 { prot |= PROT_EXEC; }
 
@@ -906,15 +902,35 @@ fn map_kernel(bytes: &[u8]) -> Result<(u64, Vec<Segment>, u64), String> {
     if lo == usize::MAX || hi <= lo { return Err("no PT_LOAD segments".into()) }
     let total = hi - lo;
 
-    // Let the OS pick a legal user-space address; never MAP_FIXED at the link VA.
-    let base_ptr = unsafe {
-        mmap(std::ptr::null_mut(), total, PROT_READ | PROT_WRITE,
-             MAP_PRIVATE | MAP_ANON_APPLE, -1, 0)
+    // Map the kernel at its LINKED virtual address (bias == 0) whenever possible.
+    // UML's __pa()/__va(), swapper_pg_dir, fixmap and syscall stubs all assume a
+    // fixed link address (0xc00000000 = 48 GB). Sliding the image with a PIE
+    // load bias silently corrupts __pa() (it becomes real_pa + bias), which is
+    // why memblock placed empty_zero_page at guest-RAM end-1page and paging_init
+    // faulted. Mapping at the linked VA keeps every one of those assumptions
+    // correct. AArch64 iOS user space reaches well past 48 GB, so this address
+    // is legal; the historical "mmap failed at 0xc00000000" was a bad
+    // flag/alignment combination, not an address-space limit.
+    let mut base_ptr = unsafe {
+        mmap(lo as *mut c_void, total, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANON_APPLE | MAP_FIXED, -1, 0)
     };
+    let mut bias = 0u64;
     if base_ptr as usize == usize::MAX {
-        return Err(format!("mmap(NULL, {} bytes) failed", total));
+        // Fallback: let the OS choose. This keeps loading working, but UML's
+        // fixed-address assumptions will be wrong — reported in the log.
+        eprintln!("[map_kernel] fixed link VA mmap failed; falling back to PIE bias");
+        base_ptr = unsafe {
+            mmap(std::ptr::null_mut(), total, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANON_APPLE, -1, 0)
+        };
+        if base_ptr as usize == usize::MAX {
+            return Err(format!("mmap(NULL, {} bytes) failed", total));
+        }
+        bias = (base_ptr as usize).wrapping_sub(lo) as u64;
     }
-    let bias = (base_ptr as usize).wrapping_sub(lo) as u64;
+    eprintln!("[map_kernel] base={:#x} lo={:#x} total={:#x} bias={:#x} entry={:#x}",
+              base_ptr as usize, lo, total, bias, entry);
 
     // Second pass: copy each segment to base + (linked_page - lo).
     let mut segments = Vec::new();
