@@ -408,10 +408,20 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
     let span = ((len as usize) + (addr as usize - aligned) + page - 1) / page * page;
     let mut prot = PROT_READ | PROT_WRITE;
     if protection & PROT_EXEC != 0 { prot |= PROT_EXEC; }
-    let real = unsafe {
-        mmap(aligned as *mut c_void, span, prot,
-             MAP_PRIVATE | MAP_ANON_APPLE | MAP_FIXED, -1, 0)
+
+    // Standard UML backs guest RAM with a memfd and maps it MAP_SHARED so every
+    // page has file backing. A bare MAP_ANON over 2GB left holes / clashed with
+    // the PIE image, and paging_init()'s first write faulted ("Segfault with no
+    // mm" / SIGBUS). Prefer the real file-backed mapping when a valid fd is
+    // supplied; fall back to anonymous only when there is no backing store.
+    const MAP_SHARED: c_int = 0x1;
+    let (flags, map_fd, map_off) = if fd >= 0 {
+        let adj_off = (offset as usize) - (addr as usize - aligned);
+        (MAP_SHARED | MAP_FIXED, fd, adj_off as i64)
+    } else {
+        (MAP_PRIVATE | MAP_ANON_APPLE | MAP_FIXED, -1, 0i64)
     };
+    let real = unsafe { mmap(aligned as *mut c_void, span, prot, flags, map_fd, map_off) };
     if real as usize == usize::MAX || real as usize != aligned { return -1 }
 
     // Fill from the backing mem_fd when it is small (boot data, stub pages).
