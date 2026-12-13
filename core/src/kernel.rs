@@ -1111,9 +1111,31 @@ fn relocate(bytes: &[u8], bias: u64) -> Result<(), String> {
 }
 
 fn seal(segments: &[Segment]) {
+    // Adjacent PT_LOAD segments frequently SHARE a page after page-alignment
+    // (e.g. a RW .bss ending at 0x...87f4 and the next R-only segment starting
+    // at 0x...87f4 both round into the page [0x...8000, 0x...c000)). Applying
+    // mprotect() segment-by-segment lets a later read-only segment strip the
+    // write permission off a page that still holds live .bss data — the kernel
+    // then faults (SIGBUS) writing its own globals in maple_tree_init().
+    // Correct ELF loading takes the UNION of all segments' permissions on
+    // every shared page, so build a page->prot union map and apply it once.
+    let page = { let v = unsafe { getpagesize() }; if v > 0 { v as usize } else { 4096 } };
+    use std::collections::BTreeMap;
+    let mut perms: BTreeMap<usize, c_int> = BTreeMap::new();
     for s in segments {
-        if s.prot != 0 {
-            unsafe { mprotect(s.start as *mut c_void, s.len, s.prot) };
+        if s.prot == 0 { continue }
+        let ps = (s.start as usize / page) * page;
+        let pe = ((s.start as usize + s.len + page - 1) / page) * page;
+        let mut p = ps;
+        while p < pe {
+            let e = perms.entry(p).or_insert(0);
+            *e |= s.prot;
+            p += page;
+        }
+    }
+    for (addr, prot) in perms {
+        if prot != 0 {
+            unsafe { mprotect(addr as *mut c_void, page, prot) };
         }
     }
 }
