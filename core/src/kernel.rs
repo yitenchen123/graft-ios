@@ -119,6 +119,7 @@ extern "C" {
     fn sched_yield() -> c_int;
     fn getentropy(buf: *mut c_void, len: usize) -> c_int;
     fn sysconf(name: c_int) -> i64;
+    fn getpagesize() -> c_int;
     fn uname(buf: *mut c_void) -> c_int;
     fn getcwd(buf: *mut c_char, size: usize) -> *mut c_char;
     fn chdir(path: *const c_char) -> c_int;
@@ -785,8 +786,10 @@ fn map_kernel(bytes: &[u8]) -> Result<(u64, Vec<Segment>), String> {
     // Use the HOST page size: Apple Silicon / A11 use 16 KB pages, x86 Linux
     // uses 4 KB. MAP_FIXED requires a host-page-aligned address; hardcoding
     // 4096 fails on Apple Silicon (e.g. 0xc001db000 is 4K- but not 16K-aligned).
-    let sc_pagesize = if cfg!(target_os = "macos") || cfg!(target_os = "ios") { 86 } else { 30 };
-    let page = { let v = unsafe { sysconf(sc_pagesize) }; if v > 0 { v as usize } else { 4096 } };
+    // getpagesize() is the portable, unambiguous host page size on both
+    // Darwin (16 KB on Apple Silicon) and Linux (4 KB). sysconf constants
+    // differ across SDKs, so prefer the dedicated call.
+    let page = { let v = unsafe { getpagesize() }; if v > 0 { v as usize } else { 4096 } };
     let mut segments = Vec::new();
     for i in 0..phnum {
         let p = phoff + i * phentsize;

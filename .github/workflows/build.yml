@@ -25,9 +25,9 @@ on:
         default: ""
         type: string
       bundle_kernel:
-        description: "将自研 Android UML/Darwin vmlinux（约 222MB）打进 IPA。关闭时 App 从 Documents 读取内核"
+        description: "将自研 Android UML/Darwin vmlinux（约 222MB）内置进 IPA（默认开）。关闭时 App 从 Documents 读取内核"
         required: false
-        default: false
+        default: true
         type: boolean
 
   push:

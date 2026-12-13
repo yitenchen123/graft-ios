@@ -33,11 +33,72 @@ final class ImageDownloader: NSObject, ObservableObject {
         return docs.appendingPathComponent("system.erofs")
     }
 
-    /// Default LineageOS 24 (Android 17) image URL. Users paste a direct
-    /// `system.erofs` link from a LineageOS build; empty means "use the image
-    /// bundled in the IPA". A LineageOS rootfs is ~1 GB (AOT builds smaller),
-    /// far smaller than the ~10.8 GB iOS firmware iDroid downloads.
-    static let defaultURL = ""
+    /// Default accelerated LineageOS 24 (Android 17) image URL (ghproxy CDN).
+    /// Downloading only starts when the user taps the download button. Any
+    /// Android image URL works here — EROFS bare image, .img, or tar.gz.
+    static let defaultURL = "https://ghproxy.net/https://github.com/imxieyi/Kernarium/releases/download/andarium-1.2/lineage24-mainline6.18-4k-20261201-los24-r33-aot.tar.gz"
+
+    /// Recognised guest image container formats. We accept ANY Android image
+    /// (the user knows what they downloaded) and only record the detected kind
+    /// for display; we never reject a file just because its magic is unknown.
+    enum ImageKind: String {
+        case erofs = "EROFS 镜像"
+        case gzip = "gzip/tar.gz 压缩包"
+        case ext = "ext 系列镜像"
+        case sparse = "Android sparse 镜像"
+        case raw = "裸镜像"
+    }
+
+    /// Best-effort format sniff from the first bytes. Never throws.
+    static func detectKind(at url: URL) -> ImageKind {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return .raw }
+        defer { try? handle.close() }
+        let head = (try? handle.read(upToCount: 4096)) ?? Data()
+        let b = [UInt8](head)
+        func be(_ i: Int) -> UInt32 {
+            guard i + 4 <= b.count else { return 0 }
+            return UInt32(b[i]) << 24 | UInt32(b[i+1]) << 16 | UInt32(b[i+2]) << 8 | UInt32(b[i+3])
+        }
+        func le(_ i: Int) -> UInt32 {
+            guard i + 4 <= b.count else { return 0 }
+            return UInt32(b[i]) | UInt32(b[i+1]) << 8 | UInt32(b[i+2]) << 16 | UInt32(b[i+3]) << 24
+        }
+        // EROFS superblock magic at offset 1024
+        if le(1024) == 0xE0F5_E1E2 { return .erofs }
+        // gzip
+        if b.count >= 2 && b[0] == 0x1F && b[1] == 0x8B { return .gzip }
+        // ext2/3/4 superblock magic at offset 1024+0x38
+        if le(1024 + 0x38) == 0xEF53 { return .ext }
+        // Android sparse image magic "sparse\x00"
+        if b.count >= 8 && String(bytes: b[0..<7], encoding: .ascii) == "sparse" { return .sparse }
+        return .raw
+    }
+
+    /// Import an arbitrary local image file chosen by the user (Files app).
+    /// Copies it to the standard Documents destination so GuestBoot can find it.
+    func importLocal(_ pickedURL: URL) {
+        let needsScope = pickedURL.startAccessingSecurityScopedResource()
+        defer { if needsScope { pickedURL.stopAccessingSecurityScopedResource() } }
+        phase = .verifying
+        detail = "导入 \(pickedURL.lastPathComponent) …"
+        let fm = FileManager.default
+        let dest = Self.destination()
+        do {
+            if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
+            try fm.copyItem(at: pickedURL, to: dest)
+            let kind = Self.detectKind(at: dest)
+            let size = (try? fm.attributesOfItem(atPath: dest.path)[.size] as? Int64) ?? 0
+            if size == 0 {
+                try? fm.removeItem(at: dest)
+                fail("镜像文件为空")
+                return
+            }
+            phase = .done
+            detail = "已导入 \(kind.rawValue) · \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))"
+        } catch {
+            fail("导入失败：\(error.localizedDescription)")
+        }
+    }
 
     private var task: URLSessionDownloadTask?
     private var session: URLSession!
@@ -100,11 +161,12 @@ final class ImageDownloader: NSObject, ObservableObject {
         detail = msg
     }
 
-    /// Move a completed temp file into Documents and validate the EROFS magic
-    /// before it can ever be selected by the boot pipeline.
+    /// Move a completed download into Documents. Accept ANY Android image the
+    /// user chose — EROFS bare, .img, tar.gz, sparse — and only report what was
+    /// detected. Never reject on an unknown magic; the user knows their image.
     private func install(_ tempURL: URL) {
         phase = .verifying
-        detail = "校验 EROFS 超级块 …"
+        detail = "校验镜像 …"
         let fm = FileManager.default
         let dest = Self.destination()
         do {
@@ -112,24 +174,15 @@ final class ImageDownloader: NSObject, ObservableObject {
                 try fm.removeItem(at: dest)
             }
             try fm.moveItem(at: tempURL, to: dest)
-            // Magic check: EROFS superblock magic 0xE0F5E1E2 at offset 1024.
-            let handle = try FileHandle(forReadingFrom: dest)
-            defer { try? handle.close() }
-            try handle.seek(toOffset: 1024)
-            guard let head = try handle.read(upToCount: 4), head.count == 4 else {
-                try? fm.removeItem(at: dest)
-                fail("镜像无 EROFS 超级块")
-                return
-            }
-            let magic = head.withUnsafeBytes { $0.load(as: UInt32.self).littleEndian }
-            guard magic == 0xE0F5_E1E2 else {
-                try? fm.removeItem(at: dest)
-                fail(String(format: "EROFS 魔数不符：0x%08X", magic))
-                return
-            }
+            let kind = Self.detectKind(at: dest)
             let size = (try? fm.attributesOfItem(atPath: dest.path)[.size] as? Int64) ?? 0
+            guard size > 0 else {
+                try? fm.removeItem(at: dest)
+                fail("镜像文件为空")
+                return
+            }
             phase = .done
-            detail = "已安装 \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) 到 Documents"
+            detail = "已安装 \(kind.rawValue) · \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) 到 Documents"
         } catch {
             fail("安装失败：\(error.localizedDescription)")
         }

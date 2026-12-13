@@ -1,15 +1,18 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// iDroid-style setup guide: check the device first, then install the guest
 /// image. iDroid's `SetupActivity` walks the user through prerequisites and its
 /// `FirmwareDownload` fetches the IPSW members before booting iOS. Graft mirrors
 /// that flow for Android 17: verify the native-execution conditions on this
-/// device, then download a real EROFS guest image into Documents.
+/// device, then install ANY Android guest image into Documents — by accelerated
+/// download or by importing a local file.
 struct SetupView: View {
     @EnvironmentObject var engine: RuntimeEngine
     @StateObject private var downloader = ImageDownloader()
     @State private var urlText = ImageDownloader.defaultURL
     @State private var showURL = false
+    @State private var showFileImporter = false
 
     var body: some View {
         NavigationStack {
@@ -30,7 +33,25 @@ struct SetupView: View {
             .navigationTitle("安装系统")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear { engine.prepare() }
+            .fileImporter(
+                isPresented: $showFileImporter,
+                allowedContentTypes: Self.imageTypes,
+                allowsMultipleSelection: false
+            ) { result in
+                if case .success(let urls) = result, let picked = urls.first {
+                    downloader.importLocal(picked)
+                }
+            }
         }
+    }
+
+    /// Any file can be an Android image; data covers .img/.erofs/.tar.gz/sparse.
+    private static var imageTypes: [UTType] {
+        var types: [UTType] = [.data, .archive]
+        for ext in ["img", "erofs", "bin", "gz", "tar", "raw"] {
+            if let t = UTType(filenameExtension: ext) { types.append(t) }
+        }
+        return types
     }
 
     // MARK: - Intro
@@ -81,12 +102,12 @@ struct SetupView: View {
     // MARK: - Download
 
     private var downloadCard: some View {
-        GraftCard(title: "第二步：下载 LineageOS 24（Android 17）镜像", systemImage: "arrow.down.circle") {
+        GraftCard(title: "第二步：安装安卓镜像（任意镜像）", systemImage: "arrow.down.circle") {
             VStack(spacing: 12) {
-                Text("LineageOS 镜像约 1 GB（AOT 版更小），远小于 iOS 固件。填入 system.erofs 直链即可断点续传下载。")
+                Text("填入任意安卓镜像直链即可断点续传下载（默认已填 ghproxy 加速的 LineageOS 24）。也可直接从「文件」App 导入任意 .img / .erofs / .tar.gz / sparse 镜像。点按钮后才开始下载。")
                     .font(.system(size: 12)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                TextField("LineageOS system.erofs 直链（留空用 IPA 内置镜像）", text: $urlText)
+                TextField("安卓镜像直链（http(s)）", text: $urlText)
                     .font(GraftTheme.Type_.monoSmall)
                     .textFieldStyle(.roundedBorder)
                     .autocapitalization(.none)
@@ -131,8 +152,15 @@ struct SetupView: View {
                     }
                 }
 
-                Text("下载完成后回到「启动」页，点击「启动 Android」。"
-                     + "镜像会被校验 EROFS 超级块后放入 Documents，启动器优先使用它。")
+                GraftPrimaryButton(
+                    title: "从文件导入镜像",
+                    systemImage: "folder.badge.plus",
+                    kind: .ok
+                ) {
+                    showFileImporter = true
+                }
+
+                Text("下载或导入完成后回到「启动」页点「启动 Android」。镜像放入 Documents，启动器优先使用它。任何安卓镜像都可导入，仅识别格式、不因魔数拒绝。")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
