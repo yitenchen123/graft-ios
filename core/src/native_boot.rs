@@ -524,6 +524,11 @@ pub fn native_boot_probe(image_path: &str) -> NativeBootReport {
 mod tests {
     use super::*;
 
+    // These tests share process-global dispatch state (DISPATCH_CALLS,
+    // GUEST_OUTPUT). Rust runs tests in parallel, so serialize the ones that
+    // reset/assert that state to avoid cross-test interference.
+    static GUEST_STATE_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn report_json_has_all_fields() {
         let mut r = NativeBootReport::default();
@@ -543,6 +548,7 @@ mod tests {
 
     #[test]
     fn dispatcher_answers_write_with_real_bytes() {
+        let _guard = GUEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::abi::syscalls::SYS_WRITE;
 
         reset_guest_state();
@@ -561,6 +567,7 @@ mod tests {
 
     #[test]
     fn dispatcher_null_frame_is_safe() {
+        let _guard = GUEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_guest_state();
         // Direct test call with no guest frame must not dereference null.
         let ret = userspace_dispatch(0x123, std::ptr::null());
