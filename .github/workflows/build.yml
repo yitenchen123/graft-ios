@@ -24,6 +24,11 @@ on:
         required: false
         default: ""
         type: string
+      guest_image_url:
+        description: "macOS 内核启动测试用的真实 EROFS 系统镜像（xz 直链）；留空则用内置的 LineageOS 24 GSI"
+        required: false
+        default: ""
+        type: string
       bundle_kernel:
         description: "将自研 Android UML/Darwin vmlinux（约 222MB）内置进 IPA（默认开）。关闭时 App 从 Documents 读取内核"
         required: false
@@ -89,9 +94,14 @@ jobs:
     runs-on: xcode-27
     needs: core
     # The real kernel main() probe intentionally never returns (UML scheduler
-    # loop), and it ignores SIGTERM/SIGALRM. Bound the whole job so a stuck
-    # probe cannot monopolize the shared macOS runner and starve the IPA job.
-    timeout-minutes: 8
+    # loop). The probe is now bounded by a SIGKILL watchdog, but keep a hard
+    # job cap so a wedged runner can never monopolize the shared pool.
+    timeout-minutes: 20
+    env:
+      # Real Android 17 userland for the boot test: LineageOS 24 GSI (EROFS,
+      # arm64). The archive decompresses to a raw EROFS image whose root has
+      # /init, /system, /vendor — exactly what the kernel mounts as rootfs.
+      GUEST_IMAGE_URL: ${{ inputs.guest_image_url || 'https://github.com/eyzner/LineageOS-GSI/releases/download/lineage-24.0-20261210/lineage-24.0-20261210-UNOFFICIAL-EROFS-arm64_buNE.img.xz' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -128,12 +138,28 @@ jobs:
           grep -q '^PASS: native_boot_probe executed a real image ELF' image_exec.log
           cat image_exec.log >> native_exec.log
 
+      # Fetch the REAL Android userland the kernel will mount as rootfs. The
+      # GSI is distributed as a 1.4 GB xz; it expands to a raw EROFS image
+      # (~2.2 GB) whose root already carries /init, /system and /vendor.
+      - name: Fetch real LineageOS 24 (Android 17) EROFS image
+        working-directory: core
+        run: |
+          set -euo pipefail
+          echo "guest image: $GUEST_IMAGE_URL"
+          curl -fL --retry 3 --connect-timeout 30 "$GUEST_IMAGE_URL" -o /tmp/system.img.xz
+          xz -dk -c /tmp/system.img.xz > /tmp/system.img
+          ls -lh /tmp/system.img
+          MAGIC=$(od -An -tx4 -j 1024 -N4 /tmp/system.img | tr -d ' \n')
+          echo "guest image magic=0x$MAGIC (expect e0f5e1e2)"
+          test "$MAGIC" = "e0f5e1e2"
+          echo "GUEST_IMAGE=/tmp/system.img" >> "$GITHUB_ENV"
+
       # THE REAL THING: actually execute the self-built Android UML/Darwin
-      # kernel's main() on this AArch64 host and report how far it gets. This
-      # is the first honest end-to-end boot attempt. We do NOT gate on success:
-      # the report (guest_entries / steps / exit / boot_completed) is the truth
-      # of where the kernel currently stands.
-      - name: Execute real kernel main() on Apple Silicon
+      # kernel's main() on this AArch64 host, with the real Android 17 EROFS
+      # image attached as ubd0. This is the honest end-to-end boot attempt.
+      # We do NOT gate on success: the report (guest_entries / steps / exit /
+      # boot_completed) is the truth of where the kernel currently stands.
+      - name: Execute real kernel main() with real Android 17 rootfs
         working-directory: core
         env:
           KERNEL_URL: https://github.com/yitenchen123/graft-linux-kernel/releases/download/vmlinux-6.18-android-uml-darwin/vmlinux.xz
@@ -143,27 +169,33 @@ jobs:
           xz -dk -c /tmp/vmlinux.xz > /tmp/vmlinux
           file /tmp/vmlinux | grep -q 'aarch64'
           cargo build --release --target aarch64-apple-darwin --example kernel_boot_probe
-          # Bound the run: the kernel may loop in early boot or fault. Either
-          # way we capture whatever it printed — that IS the honest result.
+          # The kernel's UML host layer installs/ignores host signals and its
+          # main() never returns, so SIGALRM/SIGTERM are not reliable bounds.
+          # Run it in the background and SIGKILL it — that always terminates.
           set +e
-          # macOS has no GNU `timeout`; use perl's alarm (available by default)
-          # so the probe is actually TERMINATED after 90s instead of failing to
-          # launch (which previously produced a misleading exit 127).
-          GRAFT_VMLINUX=/tmp/vmlinux perl -e 'alarm shift @ARGV; exec @ARGV' 90 \
+          GRAFT_VMLINUX=/tmp/vmlinux GRAFT_ROOTFS="$GUEST_IMAGE" \
             ./target/aarch64-apple-darwin/release/examples/kernel_boot_probe /tmp/vmlinux \
-            2>&1 | tee kernel_boot.log
-          RC=${PIPESTATUS[0]}
+            > kernel_boot.log 2>&1 &
+          PID=$!
+          ( sleep 180; echo "watchdog: probe exceeded 180s, SIGKILL $PID"; kill -9 "$PID" 2>/dev/null ) &
+          WD=$!
+          wait "$PID"
+          RC=$?
+          kill "$WD" 2>/dev/null
           set -e
-          echo "kernel probe exit code: $RC (142 = SIGALRM after 90s)"
+          echo "kernel probe exit code: $RC (137 = SIGKILL after watchdog)"
           echo "=== real kernel boot facts ==="
-          grep -E '^(ok=|PASS:|PARTIAL:|FAIL:|=== KERNEL|kernel probe)' kernel_boot.log || true
+          grep -E '\[wd\]|ok=|PASS:|PARTIAL:|FAIL:|=== KERNEL|Kernel panic|panic|segfault|Segfault|Linux version|Mount|EROFS|ubd|init' kernel_boot.log || true
           echo "PROBE_RC=$RC"
+          tail -200 kernel_boot.log
 
       - name: Upload native-exec proof
         uses: actions/upload-artifact@v4
         with:
           name: graft-native-exec-proof
-          path: core/native_exec.log
+          path: |
+            core/native_exec.log
+            core/kernel_boot.log
 
   ipa:
     name: Build IPA (${{ inputs.channel || 'trollstore' }})
