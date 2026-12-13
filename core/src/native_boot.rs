@@ -283,6 +283,7 @@ fn run_image_native(image_path: &str) -> Option<(String, String)> {
 
     extern "C" {
         fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
+        fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
         fn munmap(addr: *mut c_void, len: usize) -> c_int;
     }
 
@@ -312,9 +313,13 @@ fn run_image_native(image_path: &str) -> Option<(String, String)> {
         // written as an absolute literal into each stub. This is the iDroid
         // rebase idea expressed as a uniform slide, and it works identically on
         // Linux, macOS and iOS.
-        let base = mmap(std::ptr::null_mut(), map_len, PROT_READ | PROT_WRITE | PROT_EXEC,
+        // W^X: map read/write, populate code+stubs, then seal RX before jumping.
+        // This mirrors the self-check stub and is the reliable path on Apple
+        // platforms where a bare RWX mapping may be refused by the runtime.
+        let base = mmap(std::ptr::null_mut(), map_len, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANON, -1, 0);
         if base == usize::MAX as *mut c_void {
+            eprintln!("[graft] image exec: RW mmap failed");
             return None;
         }
         let map_vaddr = base as u64;
@@ -349,6 +354,12 @@ fn run_image_native(image_path: &str) -> Option<(String, String)> {
             }
         }
         std::ptr::copy_nonoverlapping(stubs.as_ptr(), at(stub_base_guest), stubs.len());
+        // Seal the whole mapping RX before executing (never leave it W+X).
+        if mprotect(base, map_len, PROT_READ | PROT_EXEC) != 0 {
+            eprintln!("[graft] image exec: mprotect RX failed");
+            munmap(base, map_len);
+            return None;
+        }
         std::sync::atomic::fence(Ordering::SeqCst);
 
         let entry: extern "C" fn() -> i32 =
@@ -356,7 +367,9 @@ fn run_image_native(image_path: &str) -> Option<(String, String)> {
         entry();
 
         let output = GUEST_OUTPUT.lock().map(|o| String::from_utf8_lossy(&o[..]).into_owned()).unwrap_or_default();
-        let reached = DISPATCH_CALLS.load(Ordering::SeqCst) > 0 && !output.is_empty();
+        let calls = DISPATCH_CALLS.load(Ordering::SeqCst);
+        eprintln!("[graft] image exec: program={program} dispatch_calls={calls} output={output:?}");
+        let reached = calls > 0 && !output.is_empty();
         munmap(base, map_len);
         if reached { Some((program, output)) } else { None }
     }
