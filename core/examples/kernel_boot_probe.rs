@@ -14,6 +14,58 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+// When the guest stops taking timer interrupts the kernel cannot report where
+// it is, so sample the host CPU instead: walk this task's Mach threads and
+// read the arm64 register state of whichever one is executing kernel code.
+#[cfg(target_arch = "aarch64")]
+mod mach_sample {
+    #[repr(C)]
+    pub struct ArmThreadState64 {
+        pub x: [u64; 29],
+        pub fp: u64,
+        pub lr: u64,
+        pub sp: u64,
+        pub pc: u64,
+        pub cpsr: u32,
+        pub flags: u32,
+    }
+
+    extern "C" {
+        static mach_task_self_: u32;
+        fn task_threads(task: u32, list: *mut *mut u32, count: *mut u32) -> i32;
+        fn thread_get_state(thread: u32, flavor: i32, state: *mut u32, count: *mut u32) -> i32;
+        fn vm_deallocate(task: u32, address: usize, size: usize) -> i32;
+    }
+
+    const ARM_THREAD_STATE64: i32 = 6;
+    const ARM_THREAD_STATE64_COUNT: u32 = 68;
+
+    /// Print the pc/sp/lr of every thread currently executing the kernel image.
+    pub fn sample(lo: u64, hi: u64) {
+        let mut list: *mut u32 = std::ptr::null_mut();
+        let mut count = 0u32;
+        let mut found = 0;
+        unsafe {
+            if task_threads(mach_task_self_, &mut list, &mut count) != 0 { return }
+            for index in 0..count as usize {
+                let thread = *list.add(index);
+                let mut state: ArmThreadState64 = std::mem::zeroed();
+                let mut size = ARM_THREAD_STATE64_COUNT;
+                let kr = thread_get_state(thread, ARM_THREAD_STATE64,
+                                          &mut state as *mut ArmThreadState64 as *mut u32,
+                                          &mut size);
+                if kr == 0 && state.pc >= lo && state.pc < hi {
+                    found += 1;
+                    eprintln!("[wd] kernel-thread pc={:#x} sp={:#x} lr={:#x} fp={:#x}",
+                              state.pc, state.sp, state.lr, state.fp);
+                }
+            }
+            vm_deallocate(mach_task_self_, list as usize, count as usize * 4);
+        }
+        if found == 0 { eprintln!("[wd] kernel-thread: none of {} threads is in the image", count) }
+    }
+}
+
 // Read a symbol's link-time address straight out of the kernel's static
 // symbol table. The image is mapped at its link address in this process, so
 // that address is also a live host pointer into the running kernel.
@@ -73,9 +125,40 @@ fn ring_text(buf: &[u8]) -> Vec<String> {
     out
 }
 
+// Field offsets from this build's DWARF. current->thread.regs.gp[] is the
+// arm64 register file saved by the last trap: gp[30]=lr, gp[31]=sp, gp[32]=pc.
+#[cfg(target_arch = "aarch64")]
+const TASK_STATE_OFF: u64 = 0x10;
+#[cfg(target_arch = "aarch64")]
+const TASK_PID_OFF: u64 = 0x470;
+#[cfg(target_arch = "aarch64")]
+const TASK_COMM_OFF: u64 = 0x620;
+#[cfg(target_arch = "aarch64")]
+const TASK_REGS_OFF: u64 = 0xa20;
+#[cfg(target_arch = "aarch64")]
+const REGS_IS_USER_OFF: u64 = 0x138;
+
+#[cfg(target_arch = "aarch64")]
+fn dump_current_task(cpu_tasks: u64) {
+    let task = unsafe { std::ptr::read_volatile(cpu_tasks as *const u64) };
+    if task == 0 { return }
+    let read64 = |at: u64| unsafe { std::ptr::read_volatile(at as *const u64) };
+    let read32 = |at: u64| unsafe { std::ptr::read_volatile(at as *const u32) };
+    let comm = unsafe {
+        let bytes = std::slice::from_raw_parts((task + TASK_COMM_OFF) as *const u8, 16);
+        let end = bytes.iter().position(|&c| c == 0).unwrap_or(bytes.len());
+        String::from_utf8_lossy(&bytes[..end]).to_string()
+    };
+    eprintln!("[wd] current={}({}) state={} user={} pc={:#x} sp={:#x} lr={:#x}",
+        read32(task + TASK_PID_OFF) as i32, comm,
+        read32(task + TASK_STATE_OFF), read32(task + TASK_REGS_OFF + REGS_IS_USER_OFF),
+        read64(task + TASK_REGS_OFF + 0x100),
+        read64(task + TASK_REGS_OFF + 0xf8),
+        read64(task + TASK_REGS_OFF + 0xf0));
+}
+
 fn main() {
     let is_arm64 = cfg!(target_arch = "aarch64");
-
     // Locate the kernel: explicit arg > GRAFT_VMLINUX env > known CI paths.
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(a) = std::env::args().nth(1) { candidates.push(PathBuf::from(a)); }
@@ -113,9 +196,12 @@ fn main() {
     // kernel printk buffer + guest progress so CI captures REAL boot output.
     // GRaft watchdog interval (seconds) is tunable; 0 disables it.
     #[cfg(target_arch = "aarch64")]
-    let (log_buf, jiffies) = (kernel_symbol(&bytes, "__log_buf"), kernel_symbol(&bytes, "jiffies"));
+    let (log_buf, jiffies, cpu_tasks) = (kernel_symbol(&bytes, "__log_buf"),
+                                         kernel_symbol(&bytes, "jiffies"),
+                                         kernel_symbol(&bytes, "cpu_tasks"));
     #[cfg(target_arch = "aarch64")]
-    eprintln!("[probe] symbols: __log_buf={:x?} jiffies={:x?}", log_buf, jiffies);
+    eprintln!("[probe] symbols: __log_buf={:x?} jiffies={:x?} cpu_tasks={:x?}",
+              log_buf, jiffies, cpu_tasks);
     let wd_secs: u64 = std::env::var("GRAFT_WD_SECS")
         .ok().and_then(|s| s.parse().ok()).unwrap_or(5);
     let done = Arc::new(AtomicBool::new(false));
@@ -144,6 +230,8 @@ fn main() {
                         let value = unsafe { std::ptr::read_volatile(at as *const u64) };
                         eprintln!("[wd] jiffies={}", value);
                     }
+                    if let Some(at) = cpu_tasks { dump_current_task(at) }
+                    mach_sample::sample(0xc0000_0000, 0xc0200_0000);
                     if let Some(at) = log_buf {
                         let raw = unsafe { std::slice::from_raw_parts(at as *const u8, 0x20000) };
                         let lines = ring_text(raw);
