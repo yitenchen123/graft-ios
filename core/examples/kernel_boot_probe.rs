@@ -172,6 +172,18 @@ fn dump_current_task(cpu_tasks: u64) {
 
 fn main() {
     let is_arm64 = cfg!(target_arch = "aarch64");
+    // The guest clock only advances when SIGALRM is taken on the thread that
+    // owns the virtual CPU. A delivery to any other host thread is recorded
+    // and left for that CPU's next checkpoint, which a kernel-side spin never
+    // reaches. Keep the probe's own threads (and the ones it spawns) out of
+    // the way; the carrier installs its own mask.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        extern "C" { fn pthread_sigmask(how: i32, set: *const u32, old: *mut u32) -> i32; }
+        let mask: u32 = 1 << (14 - 1); // Darwin sigset_t is a u32; SIGALRM is 14
+        pthread_sigmask(1 /* SIG_BLOCK */, &mask, std::ptr::null_mut());
+    }
+
     // Locate the kernel: explicit arg > GRAFT_VMLINUX env > known CI paths.
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(a) = std::env::args().nth(1) { candidates.push(PathBuf::from(a)); }
