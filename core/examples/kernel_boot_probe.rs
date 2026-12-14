@@ -14,6 +14,65 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+// Read a symbol's link-time address straight out of the kernel's static
+// symbol table. The image is mapped at its link address in this process, so
+// that address is also a live host pointer into the running kernel.
+#[cfg(target_arch = "aarch64")]
+fn kernel_symbol(bytes: &[u8], want: &str) -> Option<u64> {
+    let u16_at = |o: usize| -> Option<u16> { Some(u16::from_le_bytes(bytes.get(o..o + 2)?.try_into().ok()?)) };
+    let u32_at = |o: usize| -> Option<u32> { Some(u32::from_le_bytes(bytes.get(o..o + 4)?.try_into().ok()?)) };
+    let u64_at = |o: usize| -> Option<u64> { Some(u64::from_le_bytes(bytes.get(o..o + 8)?.try_into().ok()?)) };
+
+    if bytes.get(..4)? != b"\x7fELF".as_slice() || bytes.get(4)? != &2 { return None; }
+    let shoff = u64_at(0x28)? as usize;
+    let shentsize = u16_at(0x3a)? as usize;
+    let shnum = u16_at(0x3c)? as usize;
+    for index in 0..shnum {
+        let sh = shoff + index * shentsize;
+        if u32_at(sh + 4)? != 2 { continue }              // SHT_SYMTAB
+        let offset = u64_at(sh + 0x18)? as usize;
+        let size = u64_at(sh + 0x20)? as usize;
+        let str_sh = shoff + u32_at(sh + 0x28)? as usize * shentsize;
+        let str_off = u64_at(str_sh + 0x18)? as usize;
+        let str_size = u64_at(str_sh + 0x20)? as usize;
+        let strs = bytes.get(str_off..str_off.checked_add(str_size)?)?;
+        let entsize = match u64_at(sh + 0x38)? as usize { 0 => 24, v => v };
+        let mut entry = 0usize;
+        while entry + 24 <= size {
+            let sym = offset + entry;
+            let name_off = u32_at(sym)? as usize;
+            if let Some(tail) = strs.get(name_off..) {
+                let end = tail.iter().position(|&c| c == 0).unwrap_or(tail.len());
+                if &tail[..end] == want.as_bytes() { return u64_at(sym + 8) }
+            }
+            entry += entsize;
+        }
+    }
+    None
+}
+
+// The kernel's printk ring holds every message, including those the host
+// console hook never saw. Records are NUL-separated printable runs.
+#[cfg(target_arch = "aarch64")]
+fn ring_text(buf: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for &c in buf {
+        match c {
+            b'\n' | 0 => {
+                let line = cur.trim_end();
+                if line.trim().len() >= 8 { out.push(line.to_string()) }
+                cur.clear();
+            }
+            0x20..=0x7e => cur.push(c as char),
+            _ => cur.clear(),
+        }
+    }
+    let line = cur.trim_end();
+    if line.trim().len() >= 8 { out.push(line.to_string()) }
+    out
+}
+
 fn main() {
     let is_arm64 = cfg!(target_arch = "aarch64");
 
@@ -53,6 +112,10 @@ fn main() {
     // boot_kernel blocks in pthread_join forever. Periodically dump the live
     // kernel printk buffer + guest progress so CI captures REAL boot output.
     // GRaft watchdog interval (seconds) is tunable; 0 disables it.
+    #[cfg(target_arch = "aarch64")]
+    let (log_buf, jiffies) = (kernel_symbol(&bytes, "__log_buf"), kernel_symbol(&bytes, "jiffies"));
+    #[cfg(target_arch = "aarch64")]
+    eprintln!("[probe] symbols: __log_buf={:x?} jiffies={:x?}", log_buf, jiffies);
     let wd_secs: u64 = std::env::var("GRAFT_WD_SECS")
         .ok().and_then(|s| s.parse().ok()).unwrap_or(5);
     let done = Arc::new(AtomicBool::new(false));
@@ -72,6 +135,23 @@ fn main() {
                           tick, steps, entries, log.len());
                 if !text.is_empty() {
                     eprintln!("[wd] --- kernel printk since last tick ---\n{}", text);
+                }
+                // The host console hook only sees writes that reached it; the
+                // kernel's own printk ring is the ground truth while booting.
+                #[cfg(target_arch = "aarch64")]
+                {
+                    if let Some(at) = jiffies {
+                        let value = unsafe { std::ptr::read_volatile(at as *const u64) };
+                        eprintln!("[wd] jiffies={}", value);
+                    }
+                    if let Some(at) = log_buf {
+                        let raw = unsafe { std::slice::from_raw_parts(at as *const u8, 0x20000) };
+                        let lines = ring_text(raw);
+                        eprintln!("[wd] --- kernel ring tail ({} lines) ---", lines.len());
+                        for line in lines.iter().rev().take(20).rev() {
+                            eprintln!("{}", line);
+                        }
+                    }
                 }
             }
         });
