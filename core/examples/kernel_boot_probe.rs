@@ -58,6 +58,19 @@ mod mach_sample {
                     found += 1;
                     eprintln!("[wd] kernel-thread pc={:#x} sp={:#x} lr={:#x} fp={:#x}",
                               state.pc, state.sp, state.lr, state.fp);
+                    // The kernel stack above sp still holds the caller chain:
+                    // print the words that look like image return addresses.
+                    let mut at = state.sp & !7;
+                    let end = (state.sp + 0x300) & !7;
+                    let mut words = String::new();
+                    while at < end {
+                        let word = std::ptr::read_volatile(at as *const u64);
+                        if word >= lo && word < hi {
+                            words.push_str(&format!(" +{:#x}={:#x}", at - state.sp, word));
+                        }
+                        at += 8;
+                    }
+                    if !words.is_empty() { eprintln!("[wd]   stack:{}\n", words) }
                 }
             }
             vm_deallocate(mach_task_self_, list as usize, count as usize * 4);
