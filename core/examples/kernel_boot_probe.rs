@@ -58,6 +58,10 @@ mod mach_sample {
                     found += 1;
                     eprintln!("[wd] kernel-thread pc={:#x} sp={:#x} lr={:#x} fp={:#x}",
                               state.pc, state.sp, state.lr, state.fp);
+                } else if kr == 0 && found == 0 {
+                    // No thread inside the image: this is where the boot thread
+                    // actually is (a host wait, not kernel code).
+                    eprintln!("[wd] thread[{}] pc={:#x} sp={:#x}", index, state.pc, state.sp);
                 }
             }
             vm_deallocate(mach_task_self_, list as usize, count as usize * 4);
