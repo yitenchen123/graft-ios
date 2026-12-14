@@ -170,6 +170,23 @@ fn dump_current_task(cpu_tasks: u64) {
         read64(task + TASK_REGS_OFF + 0xf0));
 }
 
+// struct clocksource.name is at +0x38; curr_clocksource says which time base
+// the guest's timekeeping is actually using.
+#[cfg(target_arch = "aarch64")]
+fn clocksource_name(sym: u64) -> String {
+    let cs = unsafe { std::ptr::read_volatile(sym as *const u64) };
+    if cs == 0 { return String::from("<none>") }
+    let name = unsafe { std::ptr::read_volatile((cs + 0x38) as *const u64) };
+    if name == 0 { return String::from("<unreadable>") }
+    let mut bytes = Vec::new();
+    for index in 0..32u64 {
+        let c = unsafe { std::ptr::read_volatile((name + index) as *const u8) };
+        if c == 0 { break }
+        bytes.push(c);
+    }
+    String::from_utf8_lossy(&bytes).to_string()
+}
+
 fn main() {
     let is_arm64 = cfg!(target_arch = "aarch64");
     // The guest clock only advances when SIGALRM is taken on the thread that
@@ -225,6 +242,8 @@ fn main() {
                                          kernel_symbol(&bytes, "jiffies"),
                                          kernel_symbol(&bytes, "cpu_tasks"));
     #[cfg(target_arch = "aarch64")]
+    let clocksource = kernel_symbol(&bytes, "curr_clocksource");
+    #[cfg(target_arch = "aarch64")]
     eprintln!("[probe] symbols: __log_buf={:x?} jiffies={:x?} cpu_tasks={:x?}",
               log_buf, jiffies, cpu_tasks);
     let wd_secs: u64 = std::env::var("GRAFT_WD_SECS")
@@ -256,6 +275,9 @@ fn main() {
                         eprintln!("[wd] jiffies={}", value);
                     }
                     if let Some(at) = cpu_tasks { dump_current_task(at) }
+                    if let Some(at) = clocksource {
+                        eprintln!("[wd] clocksource={}", clocksource_name(at));
+                    }
                     mach_sample::sample(0xc0000_0000, 0xc0200_0000);
                     if let Some(at) = log_buf {
                         let raw = unsafe { std::slice::from_raw_parts(at as *const u8, 0x20000) };
