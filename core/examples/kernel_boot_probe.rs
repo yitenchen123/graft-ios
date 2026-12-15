@@ -208,6 +208,18 @@ fn dump_ubd(sym: u64) {
     eprintln!("[wd] ubd0 file='{}' fd={} size={}", path, fd, size);
 }
 
+// Call the kernel's own host-layer os_file_size() on the guest image path, so
+// a zero ubd size can be pinned on that helper instead of the block layer.
+#[cfg(target_arch = "aarch64")]
+fn probe_os_file_size(sym: u64, path: &str) {
+    let Ok(path) = std::ffi::CString::new(path) else { return };
+    let mut size: u64 = 0;
+    let f: extern "C" fn(*const std::os::raw::c_char, *mut u64) -> i32 =
+        unsafe { std::mem::transmute(sym as *const ()) };
+    let rc = f(path.as_ptr(), &mut size);
+    eprintln!("[wd] os_file_size -> rc={} size={}", rc, size);
+}
+
 fn main() {
     let is_arm64 = cfg!(target_arch = "aarch64");
     // The guest clock only advances when SIGALRM is taken on the thread that
@@ -267,6 +279,8 @@ fn main() {
     #[cfg(target_arch = "aarch64")]
     let ubd_devs = kernel_symbol(&bytes, "ubd_devs");
     #[cfg(target_arch = "aarch64")]
+    let os_file_size = kernel_symbol(&bytes, "os_file_size");
+    #[cfg(target_arch = "aarch64")]
     eprintln!("[probe] symbols: __log_buf={:x?} jiffies={:x?} cpu_tasks={:x?}",
               log_buf, jiffies, cpu_tasks);
     let wd_secs: u64 = std::env::var("GRAFT_WD_SECS")
@@ -306,6 +320,9 @@ fn main() {
                         eprintln!("[wd] clocksource={}", clocksource_name(at));
                     }
                     if let Some(at) = ubd_devs { dump_ubd(at) }
+                    if let (Some(fs), Ok(root)) = (os_file_size, std::env::var("GRAFT_ROOTFS")) {
+                        probe_os_file_size(fs, &root);
+                    }
                     mach_sample::sample(0xc0000_0000, 0xc0200_0000);
                     if let Some(at) = log_buf {
                         let raw = unsafe { std::slice::from_raw_parts(at as *const u8, 0x20000) };
