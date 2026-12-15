@@ -1159,8 +1159,10 @@ extern "C" fn kernel_thread(_arg: *mut c_void) -> *mut c_void {
         // jitterentropy's boot calibration needs real nanosecond timing deltas
         // and never returns while the guest timer is stalled, which stops the
         // boot mid-initcall. Skip that one initcall; the CRNG still mixes
-        // interrupts and the boot seed.
-        "initcall_blacklist=jent_mod_init\0",
+        // interrupts and the boot seed. nbd_init dies in its own error path
+        // (disk_release -> blk_mq_exit_queue -> call_srcu faults with no mm)
+        // and Android never uses NBD, so skip it too.
+        "initcall_blacklist=jent_mod_init,nbd_init\0",
     ];
     let root = KERNEL_ROOT.lock().ok().and_then(|r| r.clone());
     let mut cstrings: Vec<CString> = Vec::new();
