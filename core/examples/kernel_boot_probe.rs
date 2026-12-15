@@ -187,6 +187,27 @@ fn clocksource_name(sym: u64) -> String {
     String::from_utf8_lossy(&bytes).to_string()
 }
 
+// struct ubd: file@0x0, fd@0x10, size@0x18. A zero size or a negative fd means
+// the block device never really attached the host image, which would explain
+// erofs failing to find its superblock without any I/O error.
+#[cfg(target_arch = "aarch64")]
+fn dump_ubd(sym: u64) {
+    // ubd_devs is an array of structs, so its address is ubd_devs[0].
+    let base = sym;
+    let file = unsafe { std::ptr::read_volatile((base + 0x0) as *const u64) };
+    let fd = unsafe { std::ptr::read_volatile((base + 0x10) as *const i32) };
+    let size = unsafe { std::ptr::read_volatile((base + 0x18) as *const u64) };
+    let mut path = String::new();
+    if file != 0 {
+        for index in 0..64u64 {
+            let c = unsafe { std::ptr::read_volatile((file + index) as *const u8) };
+            if c == 0 { break }
+            path.push(c as char);
+        }
+    }
+    eprintln!("[wd] ubd0 file='{}' fd={} size={}", path, fd, size);
+}
+
 fn main() {
     let is_arm64 = cfg!(target_arch = "aarch64");
     // The guest clock only advances when SIGALRM is taken on the thread that
@@ -244,6 +265,8 @@ fn main() {
     #[cfg(target_arch = "aarch64")]
     let clocksource = kernel_symbol(&bytes, "curr_clocksource");
     #[cfg(target_arch = "aarch64")]
+    let ubd_devs = kernel_symbol(&bytes, "ubd_devs");
+    #[cfg(target_arch = "aarch64")]
     eprintln!("[probe] symbols: __log_buf={:x?} jiffies={:x?} cpu_tasks={:x?}",
               log_buf, jiffies, cpu_tasks);
     let wd_secs: u64 = std::env::var("GRAFT_WD_SECS")
@@ -282,6 +305,7 @@ fn main() {
                     if let Some(at) = clocksource {
                         eprintln!("[wd] clocksource={}", clocksource_name(at));
                     }
+                    if let Some(at) = ubd_devs { dump_ubd(at) }
                     mach_sample::sample(0xc0000_0000, 0xc0200_0000);
                     if let Some(at) = log_buf {
                         let raw = unsafe { std::slice::from_raw_parts(at as *const u8, 0x20000) };
