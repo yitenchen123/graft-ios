@@ -1156,6 +1156,11 @@ extern "C" fn kernel_thread(_arg: *mut c_void) -> *mut c_void {
     let args = [
         "vmlinux\0", "mem=2G\0", "ncpus=1\0", "rootfstype=erofs\0", "ro\0",
         "init=/init\0", "console=stderr\0", "stderr=1\0", "loglevel=8\0", "debug\0",
+        // jitterentropy's boot calibration needs real nanosecond timing deltas
+        // and never returns while the guest timer is stalled, which stops the
+        // boot mid-initcall. Skip that one initcall; the CRNG still mixes
+        // interrupts and the boot seed.
+        "initcall_blacklist=jent_mod_init\0",
     ];
     let root = KERNEL_ROOT.lock().ok().and_then(|r| r.clone());
     let mut cstrings: Vec<CString> = Vec::new();
