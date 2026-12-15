@@ -254,6 +254,10 @@ fn main() {
         std::thread::spawn(move || {
             let mut last = 0usize;
             let mut tick = 0u64;
+            // The ring wraps, so the physical tail is not always the newest
+            // records. Collect every message that names a mount/root problem
+            // once, in the order they are discovered.
+            let mut seen: Vec<String> = Vec::new();
             while !done_w.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_secs(wd_secs));
                 tick += 1;
@@ -282,6 +286,15 @@ fn main() {
                     if let Some(at) = log_buf {
                         let raw = unsafe { std::slice::from_raw_parts(at as *const u8, 0x20000) };
                         let lines = ring_text(raw);
+                        const KEYS: &[&str] = &["erofs", "ubd", "vfs", "mount", "failed",
+                                                "error", "panic", "filesystem", "unknown-block"];
+                        for line in &lines {
+                            let low = line.to_ascii_lowercase();
+                            if KEYS.iter().any(|k| low.contains(k)) && !seen.contains(line) {
+                                eprintln!("[wd] ring| {}", line);
+                                seen.push(line.clone());
+                            }
+                        }
                         eprintln!("[wd] --- kernel ring tail ({} lines) ---", lines.len());
                         for line in lines.iter().rev().take(20).rev() {
                             eprintln!("{}", line);
