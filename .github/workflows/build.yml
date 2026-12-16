@@ -75,6 +75,48 @@ jobs:
           # grep captured stderr text — eprintln ordering differs across runners.
           GRAFT_VMLINUX=/tmp/vmlinux cargo test --lib kernel::tests::real_vmlinux_maps_and_relocates -- --nocapture
 
+      # The native-exec job keeps losing the macOS runner queue, so the real
+      # boot also runs here, in the job that reliably gets a machine. Kernel
+      # problems must not fail the product build.
+      - name: Boot the real kernel with the real Android 17 rootfs
+        working-directory: core
+        continue-on-error: true
+        env:
+          GUEST_IMAGE_URL: https://gh-proxy.com/https://github.com/eyzner/LineageOS-GSI/releases/download/lineage-24.0-20261210/lineage-24.0-20261210-UNOFFICIAL-EROFS-arm64_buNE.img.xz
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 --connect-timeout 30 "$GUEST_IMAGE_URL" -o /tmp/system.img.xz
+          xz -dk -c /tmp/system.img.xz > /tmp/system.img
+          ls -lh /tmp/system.img
+          MAGIC=$(od -An -tx4 -j 1024 -N4 /tmp/system.img | tr -d ' \n')
+          echo "guest image magic=0x$MAGIC (expect e0f5e1e2)"
+          test "$MAGIC" = "e0f5e1e2"
+          cargo build --release --target aarch64-apple-darwin --example kernel_boot_probe
+          set +e
+          GRAFT_WD_SECS=5 GRAFT_VMLINUX=/tmp/vmlinux GRAFT_ROOTFS=/tmp/system.img \
+            ./target/aarch64-apple-darwin/release/examples/kernel_boot_probe /tmp/vmlinux \
+            > kernel_boot.log 2>&1 &
+          PID=$!
+          ( sleep 300; echo "watchdog: SIGKILL $PID"; kill -9 "$PID" 2>/dev/null ) &
+          WD=$!
+          wait "$PID"
+          RC=$?
+          kill "$WD" 2>/dev/null
+          set -e
+          echo "kernel probe rc=$RC (137 = SIGKILL after the 300s watchdog)"
+          echo "=== boot facts ==="
+          grep -E '\[wd\] (os_file_size|ubd0|clocksource|jiffies)|erofs|EROFS|VFS|Run /|init:|guest_entries|Kernel panic|panic|Segfault' \
+            kernel_boot.log | tail -80 || true
+          echo "=== ring tail ==="
+          tail -30 kernel_boot.log || true
+
+      - name: Upload kernel boot log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-boot-log
+          path: core/kernel_boot.log
+
       - name: Build aotc host tool
         working-directory: tools/aotc
         run: cargo build --release
