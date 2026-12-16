@@ -91,8 +91,10 @@ jobs:
 
   native-exec:
     name: Native execution path (Apple Silicon, real RX page)
-    runs-on: xcode-27
-    needs: core
+    # Standard hosted macOS image: the xcode-27 pool leaves this job queued
+    # until GitHub cancels it, and the boot probe does not need the app build
+    # (it compiles the core crate itself), so it does not wait for `core`.
+    runs-on: macos-15
     # The real kernel main() probe intentionally never returns (UML scheduler
     # loop). The probe is now bounded by a SIGKILL watchdog, but keep a hard
     # job cap so a wedged runner can never monopolize the shared pool.
