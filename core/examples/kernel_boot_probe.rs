@@ -220,6 +220,33 @@ fn probe_os_file_size(sym: u64, path: &str) {
     eprintln!("[wd] os_file_size -> rc={} size={}", rc, size);
 }
 
+// EROFS superblock magic (EROFS_SUPER_MAGIC_V1) sits 1024 bytes into block 0.
+// If the ubd read really landed in guest RAM, that page is somewhere in the
+// guest-RAM window; if it is nowhere, the host read wrote into the wrong place.
+#[cfg(target_arch = "aarch64")]
+fn scan_guest_ram_for_erofs(base: u64, len: u64) {
+    const MAGIC: u32 = 0xe0f5_e1e2;
+    let mut page = base;
+    let end = base + len;
+    let mut hits = 0;
+    while page + 2048 < end {
+        let at = (page + 1024) as *const u32;
+        let word = unsafe { std::ptr::read_volatile(at) };
+        if word == MAGIC {
+            hits += 1;
+            let mut hex = String::new();
+            for index in 0..16u64 {
+                let c = unsafe { std::ptr::read_volatile((at as u64 + index) as *const u8) };
+                hex.push_str(&format!("{:02x}", c));
+            }
+            eprintln!("[wd] erofs superblock found at page={:#x} head={}", page, hex);
+            if hits >= 3 { break }
+        }
+        page += 4096;
+    }
+    eprintln!("[wd] erofs scan: {} page(s) carry the magic", hits);
+}
+
 fn main() {
     let is_arm64 = cfg!(target_arch = "aarch64");
     // The guest clock only advances when SIGALRM is taken on the thread that
@@ -304,6 +331,11 @@ fn main() {
                 let text = String::from_utf8_lossy(new_bytes);
                 eprintln!("[wd] tick={} steps={} entries={} log_total={}",
                           tick, steps, entries, log.len());
+                // One pass over guest RAM: is the image's superblock there?
+                #[cfg(target_arch = "aarch64")]
+                if tick == 2 {
+                    scan_guest_ram_for_erofs(0xc01c0_0000, 0x7e60_0000);
+                }
                 if !text.is_empty() {
                     eprintln!("[wd] --- kernel printk since last tick ---\n{}", text);
                 }
