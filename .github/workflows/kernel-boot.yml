@@ -16,7 +16,7 @@ env:
 jobs:
   boot:
     name: Boot the real kernel on Apple Silicon
-    runs-on: xcode-27
+    runs-on: macos-15
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
