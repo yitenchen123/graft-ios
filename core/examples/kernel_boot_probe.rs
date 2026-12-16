@@ -247,6 +247,26 @@ fn scan_guest_ram_for_erofs(base: u64, len: u64) {
     eprintln!("[wd] erofs scan: {} page(s) carry the magic", hits);
 }
 
+// Replay the read ubd would issue, into a plain guest-RAM page: if the magic
+// shows up here, pread into guest memory works and ubd's own buffer is the
+// problem; if not, the host read path itself is at fault.
+#[cfg(target_arch = "aarch64")]
+fn replay_ubd_read(sym: u64) {
+    let buf: u64 = 0xc100_0000;
+    let f: extern "C" fn(i32, *mut u8, usize, u64) -> isize =
+        unsafe { std::mem::transmute(sym as *const ()) };
+    unsafe {
+        for index in 0..4096u64 {
+            std::ptr::write_volatile((buf + index) as *mut u8, 0x5a);
+        }
+    }
+    let n = f(8, buf as *mut u8, 4096, 0);
+    let magic = unsafe { std::ptr::read_volatile((buf + 1024) as *const u32) };
+    eprintln!("[wd] replay pread n={} magic@1024={:#x} first={:#x}",
+              n, magic,
+              unsafe { std::ptr::read_volatile(buf as *const u32) });
+}
+
 fn main() {
     let is_arm64 = cfg!(target_arch = "aarch64");
     // The guest clock only advances when SIGALRM is taken on the thread that
@@ -308,6 +328,8 @@ fn main() {
     #[cfg(target_arch = "aarch64")]
     let os_file_size = kernel_symbol(&bytes, "os_file_size");
     #[cfg(target_arch = "aarch64")]
+    let os_pread_file = kernel_symbol(&bytes, "os_pread_file");
+    #[cfg(target_arch = "aarch64")]
     eprintln!("[probe] symbols: __log_buf={:x?} jiffies={:x?} cpu_tasks={:x?}",
               log_buf, jiffies, cpu_tasks);
     let wd_secs: u64 = std::env::var("GRAFT_WD_SECS")
@@ -334,6 +356,10 @@ fn main() {
                 // One pass over guest RAM: is the image's superblock there?
                 #[cfg(target_arch = "aarch64")]
                 if tick == 2 {
+                    scan_guest_ram_for_erofs(0xc01c0_0000, 0x7e60_0000);
+                }
+                if tick == 3 {
+                    if let Some(at) = os_pread_file { replay_ubd_read(at) }
                     scan_guest_ram_for_erofs(0xc01c0_0000, 0x7e60_0000);
                 }
                 if !text.is_empty() {
