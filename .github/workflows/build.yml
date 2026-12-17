@@ -44,7 +44,9 @@ env:
 jobs:
   core:
     name: Rust core (unit tests + iOS staticlib)
-    runs-on: xcode-27
+    # macos-15/xcode-27 are not scheduled in 2026-12 (jobs sit queued until
+    # GitHub cancels them); macos-26 is the image that actually runs.
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
@@ -133,10 +135,10 @@ jobs:
 
   native-exec:
     name: Native execution path (Apple Silicon, real RX page)
-    # Standard hosted macOS image: the xcode-27 pool leaves this job queued
+    # Standard hosted macOS image: macos-15/xcode-27 leave this job queued
     # until GitHub cancels it, and the boot probe does not need the app build
     # (it compiles the core crate itself), so it does not wait for `core`.
-    runs-on: macos-15
+    runs-on: macos-26
     # The real kernel main() probe intentionally never returns (UML scheduler
     # loop). The probe is now bounded by a SIGKILL watchdog, but keep a hard
     # job cap so a wedged runner can never monopolize the shared pool.
@@ -246,7 +248,7 @@ jobs:
 
   ipa:
     name: Build IPA (${{ inputs.channel || 'trollstore' }})
-    runs-on: xcode-27
+    runs-on: macos-26
     needs: core
     steps:
       - uses: actions/checkout@v4
