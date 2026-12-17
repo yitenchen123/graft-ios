@@ -667,7 +667,7 @@ fn store_regs_placeholder(regs: &mut GuestRegisters) {
 extern "C" fn darwin_libc_noop() -> c_int { 0 }
 fn resolve_darwin_libc(name: &str) -> Option<u64> {
     let c = CString::new(name).ok()?;
-    let p = unsafe { dlsym(std::ptr::null_mut(), c.as_ptr()) };
+    let p = unsafe { dlsym(DLSYM_DEFAULT, c.as_ptr()) };
     if !p.is_null() {
         return Some(p as usize as u64);
     }
@@ -699,6 +699,16 @@ fn resolve_stdio_global(name: &str) -> Option<u64> {
         };
     }
 }
+
+// Darwin's dyld does not take a null handle as "default scope" the way glibc
+// does: RTLD_DEFAULT is (void *)-2. A null handle made every non-special
+// libc import fall through to bridge_libc_noop, which returns 0 without
+// filling anything — pread read the rootfs as zeros, stat reported size 0,
+// and clock_gettime left the kernel clock frozen.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const DLSYM_DEFAULT: *mut c_void = -2isize as *mut c_void;
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+const DLSYM_DEFAULT: *mut c_void = std::ptr::null_mut();
 
 fn resolve_special(name: &str) -> Option<u64> {
     if matches!(name, "kqueue" | "kevent" | "pthread_get_stackaddr_np" | "pthread_get_stacksize_np") {
@@ -879,11 +889,11 @@ fn resolve(name: &str) -> Option<u64> {
     if let Some(v) = resolve_special(name) { return Some(v) }
     if let Some(v) = resolve_stdio_global(name) { return Some(v) }
     let c = CString::new(name).ok()?;
-    let p = unsafe { dlsym(std::ptr::null_mut(), c.as_ptr()) };
+    let p = unsafe { dlsym(DLSYM_DEFAULT, c.as_ptr()) };
     if !p.is_null() { return Some(p as usize as u64) }
     if let Some(rest) = name.strip_prefix('_') {
         if let Ok(c2) = CString::new(rest) {
-            let p2 = unsafe { dlsym(std::ptr::null_mut(), c2.as_ptr()) };
+            let p2 = unsafe { dlsym(DLSYM_DEFAULT, c2.as_ptr()) };
             if !p2.is_null() { return Some(p2 as usize as u64) }
         }
     }
