@@ -247,24 +247,32 @@ fn scan_guest_ram_for_erofs(base: u64, len: u64) {
     eprintln!("[wd] erofs scan: {} page(s) carry the magic", hits);
 }
 
-// Replay the read ubd would issue, into a plain guest-RAM page: if the magic
-// shows up here, pread into guest memory works and ubd's own buffer is the
-// problem; if not, the host read path itself is at fault.
+// Replay the read ubd would issue, into a host buffer the probe owns: if the
+// magic shows up here, the host pread path works and ubd's own buffer is the
+// problem; if not, the read path itself returns nothing.
 #[cfg(target_arch = "aarch64")]
 fn replay_ubd_read(sym: u64) {
-    let buf: u64 = 0xc100_0000;
+    extern "C" {
+        fn pread(fd: i32, buf: *mut u8, n: usize, off: i64) -> isize;
+        fn __error() -> *mut i32;
+        fn dlsym(handle: *mut std::ffi::c_void, sym: *const i8) -> *mut std::ffi::c_void;
+    }
+    let mut buf = vec![0x5au8; 4096];
+    let resolved = unsafe { dlsym(std::ptr::null_mut(), b"pread\0".as_ptr() as *const i8) };
+    eprintln!("[wd] dlsym(\"pread\")={:#x}", resolved as usize);
+    let n_libc = unsafe { pread(8, buf.as_mut_ptr(), buf.len(), 0) };
+    let err_libc = unsafe { *__error() };
+    let magic_libc = u32::from_le_bytes([buf[1024], buf[1025], buf[1026], buf[1027]]);
+    eprintln!("[wd] libc pread fd=8 n={} errno={} magic@1024={:#x}", n_libc, err_libc, magic_libc);
+
+    buf.fill(0x5a);
     let f: extern "C" fn(i32, *mut u8, usize, u64) -> isize =
         unsafe { std::mem::transmute(sym as *const ()) };
-    unsafe {
-        for index in 0..4096u64 {
-            std::ptr::write_volatile((buf + index) as *mut u8, 0x5a);
-        }
-    }
-    let n = f(8, buf as *mut u8, 4096, 0);
-    let magic = unsafe { std::ptr::read_volatile((buf + 1024) as *const u32) };
-    eprintln!("[wd] replay pread n={} magic@1024={:#x} first={:#x}",
+    let n = f(8, buf.as_mut_ptr(), buf.len(), 0);
+    let magic = u32::from_le_bytes([buf[1024], buf[1025], buf[1026], buf[1027]]);
+    eprintln!("[wd] os_pread_file fd=8 n={} magic@1024={:#x} first={:#x}",
               n, magic,
-              unsafe { std::ptr::read_volatile(buf as *const u32) });
+              u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]));
 }
 
 fn main() {
@@ -385,6 +393,11 @@ fn main() {
                     if let Some(at) = log_buf {
                         let raw = unsafe { std::slice::from_raw_parts(at as *const u8, 0x20000) };
                         let lines = ring_text(raw);
+                        if tick == 2 {
+                            for line in &lines {
+                                eprintln!("[ring-all] {}", line);
+                            }
+                        }
                         const KEYS: &[&str] = &["erofs", "ubd", "vfs", "mount", "failed",
                                                 "error", "panic", "filesystem", "unknown-block"];
                         for line in &lines {

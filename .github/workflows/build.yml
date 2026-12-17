@@ -93,6 +93,7 @@ jobs:
           MAGIC=$(od -An -tx4 -j 1024 -N4 /tmp/system.img | tr -d ' \n')
           echo "guest image magic=0x$MAGIC (expect e0f5e1e2)"
           test "$MAGIC" = "e0f5e1e2"
+          strings /tmp/vmlinux | grep -m1 'Darwin ubd read' || echo "no ubd-log string in vmlinux"
           cargo build --release --target aarch64-apple-darwin --example kernel_boot_probe
           set +e
           GRAFT_WD_SECS=5 GRAFT_VMLINUX=/tmp/vmlinux GRAFT_ROOTFS=/tmp/system.img \
