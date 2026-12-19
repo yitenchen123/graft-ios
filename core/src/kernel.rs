@@ -579,6 +579,14 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
     if fd >= 0 && len <= 16 * 1024 * 1024 {
         let mut buf = vec![0u8; len as usize];
         let got = unsafe { pread(fd, buf.as_mut_ptr() as *mut c_void, buf.len(), offset as i64) };
+        if _guest_code != 0 {
+            static G: AtomicI32 = AtomicI32::new(0);
+            if G.fetch_add(1, Ordering::SeqCst) < 12 {
+                let head = &buf[..buf.len().min(8)];
+                eprintln!("[diag] vm_map CODE fd={} off={:#x} len={:#x} got={} head={:02x?}",
+                          fd, offset, len, got, head);
+            }
+        }
         if got > 0 {
             unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), address as *mut u8, got as usize) }
         }
@@ -702,9 +710,11 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
     {
         static N: AtomicI32 = AtomicI32::new(0);
         if N.fetch_add(1, Ordering::SeqCst) < 12 {
-            eprintln!("[diag] enter_guest pc={:#x} sp={:#x} is_user={} prot_at_pc={:?}",
-                      state.vm.cpu.pc, state.vm.cpu.sp, regs.is_user,
-                      state.vm.mem.prot_at(state.vm.cpu.pc));
+            let pc = state.vm.cpu.pc;
+            let fetched = match state.vm.mem.fetch_u32(pc) { Ok(v) => v as i64, Err(_) => -1 };
+            eprintln!("[diag] enter_guest pc={:#x} sp={:#x} is_user={} prot_at_pc={:?} insn={:#x}",
+                      pc, state.vm.cpu.sp, regs.is_user,
+                      state.vm.mem.prot_at(pc), fetched);
         }
     }
     for _ in 0..QUANTUM {
@@ -740,7 +750,13 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
         }
         match state.vm.step() {
             Ok(()) => { KERNEL_STEPS.fetch_add(1, Ordering::Relaxed); },
-            Err(crate::interp::InterpError::InvalidInstruction(_)) => {
+            Err(crate::interp::InterpError::InvalidInstruction(word)) => {
+                {
+                    static N: AtomicI32 = AtomicI32::new(0);
+                    if N.fetch_add(1, Ordering::SeqCst) < 12 {
+                        eprintln!("[diag] ILLEGAL pc={:#x} insn={:#010x} is_user={}", pc, word, regs.is_user);
+                    }
+                }
                 store_regs(&mut state.vm, regs, tls, fp_registers);
                 return EVENT_ILLEGAL;
             }
