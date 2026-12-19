@@ -259,16 +259,13 @@ final class ImageImportController: ObservableObject {
     /// Set to true by any "import image" button to open the system file picker.
     @Published var showImporter = false
 
-    /// Any Android image is accepted. `public.data` covers .img/.erofs/.bin/
-    /// .raw and unknown magic; `public.archive` covers tar.gz; the explicit
-    /// extensions are belt-and-braces so the Files picker shows all of them.
-    static let imageTypes: [UTType] = {
-        var types: [UTType] = [.data, .archive]
-        for ext in ["img", "erofs", "bin", "gz", "tar", "raw", "7z"] {
-            if let t = UTType(filenameExtension: ext) { types.append(t) }
-        }
-        return types
-    }()
+    /// Accept ANY file. `public.item` is the root of every file type, so the
+    /// picker never greys out a file. Do NOT add custom/dynamic UTTypes here
+    /// (e.g. `erofs`, `raw`, `bin`): a dynamic type in the allow-list makes
+    /// UIDocumentPicker's filter misbehave and grey out otherwise-valid files
+    /// — the "改后缀也点不动" symptom. Format is sniffed from magic bytes after
+    /// import instead, so the picker needs no type knowledge at all.
+    static let imageTypes: [UTType] = [.item]
 
     /// Called by the root `.fileImporter` completion handler.
     func handle(_ result: Result<[URL], Error>) {
