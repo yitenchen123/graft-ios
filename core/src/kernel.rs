@@ -872,6 +872,25 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                         eprintln!("[diag] SCAN-TRACE n={} pc={:#x} addr={:#x} insn={:#010x} x0={:#x} x1={:#x} x2={:#x} x8={:#x} x16={:#x} lr={:#x} sp={:#x}",
                                   n, pc, addr, insn,
                                   x[0], x[1], x[2], x[8], x[16], x[30], state.vm.cpu.sp);
+                        // One-shot code dump around the faulting pc and its
+                        // return address so the next CI log can be disassembled
+                        // offline to identify the exact libc routine and its
+                        // loop-termination condition. Code pages are mapped
+                        // (fetch_u32 already succeeded at pc), so read_u32 is
+                        // safe here; failures are simply skipped.
+                        if n == 1 {
+                            for (label, ctr) in [("PC", pc), ("LR", x[30])] {
+                                let mut words = [0u32; 8];
+                                let start = ctr.wrapping_sub(16);
+                                for (i, w) in words.iter_mut().enumerate() {
+                                    if let Ok(v) = state.vm.mem.read_u32(start + (i as u64) * 4) {
+                                        *w = v;
+                                    }
+                                }
+                                eprintln!("[diag] SCAN-CODE {} at={:#x} words={:08x?}",
+                                          label, start, words);
+                            }
+                        }
                     }
                 }
                 let ev = fault_event(regs, addr, is_store, false);
