@@ -599,15 +599,19 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
         let mut buf = vec![0u8; len as usize];
         let mut got = unsafe { pread(fd, buf.as_mut_ptr() as *mut c_void, buf.len(), offset as i64) };
 
-        // ROOT CAUSE of the /init SIGILL (insn=0x0): guest RAM is MAP_ANON, so
-        // demand-paged ELF code lives in the host page at __va(phys) =
+        // ROOT CAUSE of the /init SIGILL (insn=0x0) and the later PLT/GOT
+        // jump-to-zero: guest RAM is MAP_ANON, so demand-paged ELF pages
+        // (code AND data/GOT) live in the host page at __va(phys) =
         // UML_PHYSMEM_BASE + phys, NOT in the anonymous backing fd. pread()
-        // on that fd returns 0, leaving the shadow code page all zeros. When
-        // this is a guest code mapping and the fd yielded nothing, read the
-        // bytes straight from the host mirror of that physical page.
-        if got <= 0 && _guest_code != 0 {
+        // on that fd returns 0, leaving the shadow page all zeros. When the
+        // fd yielded nothing, read the bytes straight from the host mirror
+        // of that physical page. Apply to all guest user-space mappings
+        // (addr >= 0x7000_0000_0000); only adopt bytes that are non-zero so
+        // a genuinely zero backing page never clobbers content already
+        // written by sync_from_buffer (e.g. the initial stack).
+        if got <= 0 && addr >= 0x7000_0000_0000 {
             let base = UML_PHYSMEM_BASE.load(Ordering::Relaxed);
-            if base != 0 {
+            if base != 0 && offset < 0x8_0000_0000_0000 {
                 let host = (base + offset) as *const u8;
                 let page = { let v = unsafe { getpagesize() }; if v > 0 { v as usize } else { 4096 } };
                 let mut residency = 0u8;
@@ -616,17 +620,21 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
                 // multi-page span can fail if any tail page is not resident.
                 if unsafe { mincore(host as *mut c_void, page, &mut residency) } == 0
                     && residency & 1 != 0 {
-                    unsafe { std::ptr::copy_nonoverlapping(host, buf.as_mut_ptr(), buf.len()) }
-                    got = buf.len() as isize;
+                    let mut mirror = vec![0u8; buf.len()];
+                    unsafe { std::ptr::copy_nonoverlapping(host, mirror.as_mut_ptr(), mirror.len()) }
+                    if mirror.iter().any(|&b| b != 0) {
+                        buf.copy_from_slice(&mirror);
+                        got = buf.len() as isize;
+                    }
                 }
             }
         }
-        if _guest_code != 0 {
+        {
             static G: AtomicI32 = AtomicI32::new(0);
-            if G.fetch_add(1, Ordering::SeqCst) < 12 {
+            if G.fetch_add(1, Ordering::SeqCst) < 20 && addr >= 0x7000_0000_0000 {
                 let head = &buf[..buf.len().min(8)];
-                eprintln!("[diag] vm_map CODE fd={} off={:#x} len={:#x} got={} head={:02x?} base={:#x}",
-                          fd, offset, len, got, head, UML_PHYSMEM_BASE.load(Ordering::Relaxed));
+                eprintln!("[diag] vm_map USER-FILL addr={:#x} fd={} off={:#x} len={:#x} got={} code={} head={:02x?} base={:#x}",
+                          addr, fd, offset, len, got, _guest_code, head, UML_PHYSMEM_BASE.load(Ordering::Relaxed));
             }
         }
         if got > 0 {
