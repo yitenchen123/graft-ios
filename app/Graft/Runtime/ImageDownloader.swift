@@ -1,4 +1,5 @@
 import Foundation
+import UniformTypeIdentifiers
 
 /// Downloads a real Android 17 (LineageOS 24) EROFS guest image, mirroring
 /// iDroid's `FirmwareDownload`: resumable byte ranges, progress, speed, CRC-ish
@@ -77,32 +78,6 @@ final class ImageDownloader: NSObject, ObservableObject {
         return .raw
     }
 
-    /// Import an arbitrary local image file chosen by the user (Files app).
-    /// Copies it to the standard Documents destination so GuestBoot can find it.
-    func importLocal(_ pickedURL: URL) {
-        let needsScope = pickedURL.startAccessingSecurityScopedResource()
-        defer { if needsScope { pickedURL.stopAccessingSecurityScopedResource() } }
-        phase = .verifying
-        detail = "导入 \(pickedURL.lastPathComponent) …"
-        let fm = FileManager.default
-        let dest = Self.destination()
-        do {
-            if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
-            try fm.copyItem(at: pickedURL, to: dest)
-            let kind = Self.detectKind(at: dest)
-            let size = (try? fm.attributesOfItem(atPath: dest.path)[.size] as? Int64) ?? 0
-            if size == 0 {
-                try? fm.removeItem(at: dest)
-                fail("镜像文件为空")
-                return
-            }
-            phase = .done
-            detail = "已导入 \(kind.rawValue) · \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))"
-        } catch {
-            fail("导入失败：\(error.localizedDescription)")
-        }
-    }
-
     private var task: URLSessionDownloadTask?
     private var session: URLSession!
     private var resumeData: Data?
@@ -162,6 +137,46 @@ final class ImageDownloader: NSObject, ObservableObject {
         phase = .failed
         errorMessage = msg
         detail = msg
+    }
+
+    /// Surface an error raised by the root-level import coordinator (e.g. the
+    /// user cancelled or the system picker failed).
+    func reportError(_ msg: String) {
+        fail(msg)
+    }
+
+    /// Import the file the user picked in the system file picker. Verifies the
+    /// file is readable and non-empty, then copies it to Documents under the
+    /// security scope so GuestBoot can find and boot it.
+    func importLocal(_ pickedURL: URL) {
+        let scoped = pickedURL.startAccessingSecurityScopedResource()
+        defer { if scoped { pickedURL.stopAccessingSecurityScopedResource() } }
+        errorMessage = nil
+        phase = .verifying
+        detail = "正在导入 \(pickedURL.lastPathComponent) …"
+        let fm = FileManager.default
+        let dest = Self.destination()
+        do {
+            guard fm.fileExists(atPath: pickedURL.path) else {
+                fail("找不到所选文件，请重试")
+                return
+            }
+            if fm.fileExists(atPath: dest.path) {
+                try fm.removeItem(at: dest)
+            }
+            try fm.copyItem(at: pickedURL, to: dest)
+            let size = (try? fm.attributesOfItem(atPath: dest.path)[.size] as? Int64) ?? 0
+            guard size > 0 else {
+                try? fm.removeItem(at: dest)
+                fail("镜像文件为空")
+                return
+            }
+            let kind = Self.detectKind(at: dest)
+            phase = .done
+            detail = "已导入 \(kind.rawValue) · \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))"
+        } catch {
+            fail("导入失败：\(error.localizedDescription)")
+        }
     }
 
     /// Move a completed download into Documents. Accept ANY Android image the
@@ -226,5 +241,43 @@ extension ImageDownloader: URLSessionDownloadDelegate {
             return // pause()/cancel() already set the phase
         }
         fail("下载失败：\(error.localizedDescription)")
+    }
+}
+
+/// Shared import coordinator, injected as an `@EnvironmentObject` from the
+/// App root. The system file picker (`.fileImporter` / UIDocumentPicker) is
+/// presented from here — at the WindowGroup root, outside any TabView or
+/// NavigationStack. Presenting a document picker from deep inside a tab/nav
+/// hierarchy is the classic reason the "从文件导入镜像" button silently does
+/// nothing on iOS ("点不动"): the presenting view is not in the window
+/// hierarchy, so UIKit drops the presentation. Anchoring the picker here makes
+/// it work from the setup tab, the onboarding wizard, or anywhere else.
+final class ImageImportController: ObservableObject {
+    /// The shared downloader/import state, so progress and status are visible
+    /// from whichever screen the user started the import.
+    @Published var downloader = ImageDownloader()
+    /// Set to true by any "import image" button to open the system file picker.
+    @Published var showImporter = false
+
+    /// Any Android image is accepted. `public.data` covers .img/.erofs/.bin/
+    /// .raw and unknown magic; `public.archive` covers tar.gz; the explicit
+    /// extensions are belt-and-braces so the Files picker shows all of them.
+    static let imageTypes: [UTType] = {
+        var types: [UTType] = [.data, .archive]
+        for ext in ["img", "erofs", "bin", "gz", "tar", "raw", "7z"] {
+            if let t = UTType(filenameExtension: ext) { types.append(t) }
+        }
+        return types
+    }()
+
+    /// Called by the root `.fileImporter` completion handler.
+    func handle(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            guard let picked = urls.first else { return }
+            downloader.importLocal(picked)
+        case .failure(let error):
+            downloader.reportError("导入失败：\(error.localizedDescription)")
+        }
     }
 }

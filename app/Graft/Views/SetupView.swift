@@ -9,10 +9,10 @@ import UniformTypeIdentifiers
 /// download or by importing a local file.
 struct SetupView: View {
     @EnvironmentObject var engine: RuntimeEngine
-    @StateObject private var downloader = ImageDownloader()
+    @EnvironmentObject var importer: ImageImportController
+    /// Shared with the root file picker so import progress/status shows up here.
+    private var downloader: ImageDownloader { importer.downloader }
     @State private var urlText = ImageDownloader.defaultURL
-    @State private var showURL = false
-    @State private var showFileImporter = false
 
     var body: some View {
         NavigationStack {
@@ -33,25 +33,7 @@ struct SetupView: View {
             .navigationTitle("安装系统")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear { engine.prepare() }
-            .fileImporter(
-                isPresented: $showFileImporter,
-                allowedContentTypes: Self.imageTypes,
-                allowsMultipleSelection: false
-            ) { result in
-                if case .success(let urls) = result, let picked = urls.first {
-                    downloader.importLocal(picked)
-                }
-            }
         }
-    }
-
-    /// Any file can be an Android image; data covers .img/.erofs/.tar.gz/sparse.
-    private static var imageTypes: [UTType] {
-        var types: [UTType] = [.data, .archive]
-        for ext in ["img", "erofs", "bin", "gz", "tar", "raw"] {
-            if let t = UTType(filenameExtension: ext) { types.append(t) }
-        }
-        return types
     }
 
     // MARK: - Intro
@@ -157,7 +139,10 @@ struct SetupView: View {
                     systemImage: "folder.badge.plus",
                     kind: .ok
                 ) {
-                    showFileImporter = true
+                    // Ask the App-root picker to open. Anchoring it at the
+                    // WindowGroup root avoids the "tap does nothing" bug caused
+                    // by presenting a document picker inside a tab/nav stack.
+                    importer.showImporter = true
                 }
 
                 Text("下载或导入完成后回到「启动」页点「启动 Android」。镜像放入 Documents，启动器优先使用它。任何安卓镜像都可导入，仅识别格式、不因魔数拒绝。")

@@ -16,7 +16,9 @@ import SwiftUI
 /// what is measured and what is still under development.
 struct WelcomeView: View {
     @EnvironmentObject var engine: RuntimeEngine
-    @StateObject private var downloader = ImageDownloader()
+    @EnvironmentObject var importer: ImageImportController
+    /// Shared with the App-root file picker.
+    private var downloader: ImageDownloader { importer.downloader }
 
     /// Marks onboarding complete and lets the host drop into the main UI.
     let onFinish: () -> Void
@@ -188,11 +190,21 @@ struct WelcomeView: View {
                 }
             }
 
+            GraftPrimaryButton(
+                title: "从文件导入镜像",
+                systemImage: "folder.badge.plus",
+                kind: .ok
+            ) {
+                // The picker is anchored at the App root and opened via the
+                // shared controller, so it works from this onboarding step too.
+                importer.showImporter = true
+            }
+
             if let err = downloader.errorMessage {
                 Text(err).font(.system(size: 12)).foregroundStyle(GraftTheme.danger)
             }
 
-            Text("下载完成后放在「启动」页使用；不填直链则使用 IPA 内置镜像。下载期间可以离开 App。")
+            Text("下载或导入完成后放在「启动」页使用；不填直链则使用 IPA 内置镜像。下载期间可以离开 App。")
                 .font(.system(size: 12)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -272,6 +284,7 @@ struct WelcomeView_Previews: PreviewProvider {
     static var previews: some View {
         WelcomeView(onFinish: {})
             .environmentObject(RuntimeEngine())
+            .environmentObject(ImageImportController())
             .preferredColorScheme(.dark)
     }
 }

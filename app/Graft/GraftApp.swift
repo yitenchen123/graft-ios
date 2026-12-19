@@ -7,6 +7,10 @@ struct GraftApp: App {
     @StateObject private var lab = ExecutionLab()
     @StateObject private var root = RootManager()
     @StateObject private var boot: BootCoordinator
+    /// Shared image import/download state. Presenting the system file picker
+    /// from the App root (WindowGroup) avoids the "点不动" bug where a picker
+    /// anchored inside a TabView/NavigationStack is silently dropped by UIKit.
+    @StateObject private var importer = ImageImportController()
     /// iDroid-style 5-step first-launch onboarding. False until the user
     /// completes the wizard and taps "开始使用".
     @AppStorage("graft.onboarded") private var onboarded = false
@@ -43,7 +47,18 @@ struct GraftApp: App {
             .environmentObject(lab)
             .environmentObject(probe)
             .environmentObject(root)
+            .environmentObject(importer)
             .preferredColorScheme(.dark)
+            // Anchor the file picker at the WindowGroup root so it is always
+            // presented from a view in the window hierarchy — works from any
+            // tab and from the onboarding wizard.
+            .fileImporter(
+                isPresented: $importer.showImporter,
+                allowedContentTypes: ImageImportController.imageTypes,
+                allowsMultipleSelection: false
+            ) { result in
+                importer.handle(result)
+            }
         }
     }
 }
