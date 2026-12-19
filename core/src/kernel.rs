@@ -396,10 +396,17 @@ pub extern "C" fn darwin_uml_vm_retry_fault(addr: c_ulong, exec: c_int, write: c
     // tells userspace() to retry the faulting instruction.
     let page_base = (addr as u64 / GUEST_PAGE) * GUEST_PAGE;
     let mut residency = 0u8;
+    let mc = unsafe { mincore(page_base as *mut c_void, GUEST_PAGE as usize, &mut residency) };
+    {
+        static N: AtomicI32 = AtomicI32::new(0);
+        if N.fetch_add(1, Ordering::SeqCst) < 12 {
+            eprintln!("[diag] retry_fault addr={:#x} exec={} write={} mincore={} residency={:#x}",
+                      addr, exec, write, mc, residency);
+        }
+    }
     // Only trust pages the host confirms are resident; reading a genuinely
     // unmapped host address would crash the carrier with SIGSEGV.
-    if unsafe { mincore(page_base as *mut c_void, GUEST_PAGE as usize, &mut residency) } != 0
-        || (residency & 1) == 0 {
+    if mc != 0 || (residency & 1) == 0 {
         return 0;
     }
     let mut host_page = vec![0u8; GUEST_PAGE as usize];
@@ -428,6 +435,13 @@ pub extern "C" fn darwin_uml_vm_retry_fault(addr: c_ulong, exec: c_int, write: c
 #[no_mangle]
 pub extern "C" fn darwin_uml_vm_sync_from_buffer(addr: c_ulong, buffer: *const c_void, len: c_ulong) -> c_int {
     if buffer.is_null() || len == 0 { return 0 }
+    {
+        static N: AtomicI32 = AtomicI32::new(0);
+        if N.fetch_add(1, Ordering::SeqCst) < 12 {
+            let first4 = unsafe { std::slice::from_raw_parts(buffer as *const u8, 4.min(len as usize)) };
+            eprintln!("[diag] sync_from_buffer addr={:#x} len={:#x} first={:02x?}", addr, len, first4);
+        }
+    }
     let bytes = unsafe { std::slice::from_raw_parts(buffer as *const u8, len as usize) };
     if let Ok(mut st) = KERNEL_STATE.lock() {
         if let Some(state) = st.as_mut() {
@@ -446,6 +460,17 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
     let addr = address as u64;
     let len = length as u64;
     if len == 0 { return 0 }
+
+    // Guest user-space mappings live at high VAs (0x7fff...). Trace those
+    // specifically: exec'd ELF segments must be mirrored into vm.mem or the
+    // interpreter faults on the first fetch.
+    if addr >= 0x7000_0000_0000 {
+        static U: AtomicI32 = AtomicI32::new(0);
+        if U.fetch_add(1, Ordering::SeqCst) < 16 {
+            eprintln!("[diag] vm_map USER addr={:#x} len={:#x} fd={} off={:#x} prot={:#x} guest_code={} guest_writable={}",
+                      addr, len, fd, offset, protection, _guest_code, _guest_writable);
+        }
+    }
 
     // One-shot diagnostics: report the exact guest-RAM mapping requests so a
     // native-Darwin CI run can confirm the mapped window covers the addresses
@@ -663,6 +688,14 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
     let mut st = match KERNEL_STATE.lock() { Ok(s) => s, Err(_) => return EVENT_FATAL };
     let state = match st.as_mut() { Some(s) => s, None => return EVENT_FATAL };
     load_regs(&mut state.vm, regs, tls, fp_registers);
+    {
+        static N: AtomicI32 = AtomicI32::new(0);
+        if N.fetch_add(1, Ordering::SeqCst) < 12 {
+            eprintln!("[diag] enter_guest pc={:#x} sp={:#x} is_user={} prot_at_pc={:?}",
+                      state.vm.cpu.pc, state.vm.cpu.sp, regs.is_user,
+                      state.vm.mem.prot_at(state.vm.cpu.pc));
+        }
+    }
     for _ in 0..QUANTUM {
         if KERNEL_STOP.load(Ordering::Relaxed) {
             store_regs(&mut state.vm, regs, tls, fp_registers);
@@ -673,6 +706,13 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
             Ok(v) => v,
             Err(e) => {
                 let addr = match e { crate::mem::MemError::Unmapped(a) | crate::mem::MemError::PermissionDenied(a) | crate::mem::MemError::BadAlignment(a) => a, _ => pc };
+                {
+                    static N: AtomicI32 = AtomicI32::new(0);
+                    if N.fetch_add(1, Ordering::SeqCst) < 12 {
+                        eprintln!("[diag] FETCH-FAULT pc={:#x} addr={:#x} err={:?} is_user={} prot={:?}",
+                                  pc, addr, e, regs.is_user, state.vm.mem.prot_at(addr));
+                    }
+                }
                 let ev = fault_event(regs, addr, false, true);
                 store_regs(&mut state.vm, regs, tls, fp_registers);
                 return ev;
