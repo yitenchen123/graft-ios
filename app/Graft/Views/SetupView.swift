@@ -13,6 +13,9 @@ struct SetupView: View {
     /// Shared with the root file picker so import progress/status shows up here.
     private var downloader: ImageDownloader { importer.downloader }
     @State private var urlText = ImageDownloader.defaultURL
+    /// In-app filesystem browser — bypasses the system UIDocumentPicker, which
+    /// can present but not deliver a selection on TrollStore installs.
+    @State private var showLocalBrowser = false
 
     var body: some View {
         NavigationStack {
@@ -33,6 +36,10 @@ struct SetupView: View {
             .navigationTitle("安装系统")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear { engine.prepare() }
+            .sheet(isPresented: $showLocalBrowser) {
+                LocalFileBrowserView()
+                    .environmentObject(importer)
+            }
         }
     }
 
@@ -135,17 +142,28 @@ struct SetupView: View {
                 }
 
                 GraftPrimaryButton(
-                    title: "从文件导入镜像",
+                    title: "从本机文件导入（推荐）",
                     systemImage: "folder.badge.plus",
                     kind: .ok
                 ) {
-                    // Ask the App-root picker to open. Anchoring it at the
-                    // WindowGroup root avoids the "tap does nothing" bug caused
-                    // by presenting a document picker inside a tab/nav stack.
-                    importer.showImporter = true
+                    // Use the in-app filesystem browser: on TrollStore the
+                    // system picker can present but never deliver a tap.
+                    showLocalBrowser = true
                 }
 
-                Text("下载或导入完成后回到「启动」页点「启动 Android」。镜像放入 Documents，启动器优先使用它。任何安卓镜像都可导入，仅识别格式、不因魔数拒绝。")
+                Button {
+                    // Fallback: the system document picker (works on some
+                    // setups). Anchored at the App root.
+                    importer.showImporter = true
+                } label: {
+                    Text("或：用系统文件选择器导入")
+                        .font(.system(size: 12))
+                        .foregroundStyle(GraftTheme.info)
+                        .underline()
+                }
+                .buttonStyle(.plain)
+
+                Text("下载或导入完成后回到「启动」页点「启动 Android」。镜像放入 Documents，启动器优先使用它。任何安卓镜像都可导入，仅识别格式、不因魔数拒绝。若系统文件选择器点不动，请用上面的“从本机文件导入”。")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
