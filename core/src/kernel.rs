@@ -478,7 +478,7 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
     // interpreter faults on the first fetch.
     if addr >= 0x7000_0000_0000 {
         static U: AtomicI32 = AtomicI32::new(0);
-        if U.fetch_add(1, Ordering::SeqCst) < 16 {
+        if U.fetch_add(1, Ordering::SeqCst) < 80 {
             eprintln!("[diag] vm_map USER addr={:#x} len={:#x} fd={} off={:#x} prot={:#x} guest_code={} guest_writable={}",
                       addr, len, fd, offset, protection, _guest_code, _guest_writable);
         }
@@ -631,7 +631,7 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
         }
         {
             static G: AtomicI32 = AtomicI32::new(0);
-            if G.fetch_add(1, Ordering::SeqCst) < 20 && addr >= 0x7000_0000_0000 {
+            if addr >= 0x7000_0000_0000 && G.fetch_add(1, Ordering::SeqCst) < 60 {
                 let head = &buf[..buf.len().min(8)];
                 eprintln!("[diag] vm_map USER-FILL addr={:#x} fd={} off={:#x} len={:#x} got={} code={} head={:02x?} base={:#x}",
                           addr, fd, offset, len, got, _guest_code, head, UML_PHYSMEM_BASE.load(Ordering::Relaxed));
@@ -739,7 +739,34 @@ fn fault_event(regs: &mut GuestRegisters, addr: u64, write: bool, exec: bool) ->
     // of immediately delivering SIGSEGV to the guest task.
     regs.fault.trap_number = UML_ARM64_FAULT_PAGE;
     regs.syscall = -1;
+    {
+        static N: AtomicI32 = AtomicI32::new(0);
+        if N.fetch_add(1, Ordering::SeqCst) < 64 {
+            eprintln!("[diag] fault_event addr={:#x} write={} exec={} code={} trap={}",
+                      addr, write, exec, regs.fault.error_code, regs.fault.trap_number);
+        }
+    }
     EVENT_FAULT
+}
+
+/// True when the decoded instruction performs a memory store. The interpreter
+/// reports data faults without a write flag; without this the kernel demand-
+/// pages the page read-only, the store re-faults forever and init finally gets
+/// SIGSEGV (do_signal -> exit_group(11) -> "Attempted to kill init").
+fn insn_is_store(insn: u32) -> bool {
+    match decode(insn) {
+        Ok(Insn::LoadStorePair { load: false, .. })
+        | Ok(Insn::LoadStoreReg { store: true, .. })
+        | Ok(Insn::LoadStoreUnscaled { store: true, .. })
+        | Ok(Insn::LoadStore { store: true, .. })
+        | Ok(Insn::SimdLdSt { store: true, .. })
+        | Ok(Insn::SimdLdStReg { store: true, .. })
+        | Ok(Insn::SimdLdStPair { store: true, .. })
+        | Ok(Insn::SimdLdN { store: true, .. })
+        | Ok(Insn::Exclusive { load: false, .. })
+        | Ok(Insn::AcquireRelease { load: false, .. }) => true,
+        _ => false,
+    }
 }
 
 #[no_mangle]
@@ -779,7 +806,7 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                 let addr = match e { crate::mem::MemError::Unmapped(a) | crate::mem::MemError::PermissionDenied(a) | crate::mem::MemError::BadAlignment(a) => a, _ => pc };
                 {
                     static N: AtomicI32 = AtomicI32::new(0);
-                    if N.fetch_add(1, Ordering::SeqCst) < 12 {
+                    if N.fetch_add(1, Ordering::SeqCst) < 40 {
                         eprintln!("[diag] FETCH-FAULT pc={:#x} addr={:#x} err={:?} is_user={} prot={:?}",
                                   pc, addr, e, regs.is_user, state.vm.mem.prot_at(addr));
                     }
@@ -818,7 +845,18 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
             Err(crate::interp::InterpError::Unmapped(addr))
             | Err(crate::interp::InterpError::PermissionDenied(addr))
             | Err(crate::interp::InterpError::BadAlignment(addr)) => {
-                let ev = fault_event(regs, addr, false, false);
+                // Carry the real access direction: store faults were reported
+                // as read faults, so Linux demand-paged read-only and the store
+                // re-faulted until init was killed with SIGSEGV.
+                let is_store = insn_is_store(insn);
+                {
+                    static N: AtomicI32 = AtomicI32::new(0);
+                    if N.fetch_add(1, Ordering::SeqCst) < 40 {
+                        eprintln!("[diag] DATA-FAULT pc={:#x} addr={:#x} insn={:#010x} store={} is_user={} prot={:?}",
+                                  pc, addr, insn, is_store, regs.is_user, state.vm.mem.prot_at(addr));
+                    }
+                }
+                let ev = fault_event(regs, addr, is_store, false);
                 store_regs(&mut state.vm, regs, tls, fp_registers);
                 return ev;
             }
@@ -1651,5 +1689,23 @@ mod tests {
         // A code page is made executable later (mprotect/exec replay).
         mem.protect(addr, GUEST_PAGE, Prot::RX).unwrap();
         assert_eq!(mem.fetch_u32(addr).unwrap(), u32::from_le_bytes([0, 1, 2, 3]));
+    }
+
+    /// Data faults must carry the real access direction. Classic /init and
+    /// Bionic prologues: STP x29,x30,[sp,#-16]! is a store; LDP x29,x30,[sp],#16
+    /// is a load; STR x0,[x1] store; LDR x0,[x1] load. Misreporting a store as
+    /// a read made Linux demand-page read-only and killed init with SIGSEGV.
+    #[test]
+    fn data_fault_store_direction_is_decoded() {
+        // stp x29, x30, [sp, #-16]!  (0xa9bd7bfd from the real /init trace)
+        assert!(insn_is_store(0xa9bd7bfd));
+        // str x0, [x1]  = 0xf8000020
+        assert!(insn_is_store(0xf8000020));
+        // ldp x29, x30, [sp], #16 = 0xa8c17bfd
+        assert!(!insn_is_store(0xa8c17bfd));
+        // ldr x0, [x1]  = 0xf8400020
+        assert!(!insn_is_store(0xf8400020));
+        // adrp x16 (0xd0000050 from the trace) is not a memory store
+        assert!(!insn_is_store(0xd0000050));
     }
 }
