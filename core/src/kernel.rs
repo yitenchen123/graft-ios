@@ -8,7 +8,7 @@
 #![allow(non_snake_case)]
 
 use crate::interp::{decode, Insn, Vm};
-use crate::mem::Prot;
+use crate::mem::{Prot, GUEST_PAGE};
 use std::ffi::{c_char, c_int, c_ulong, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -122,6 +122,7 @@ extern "C" {
     fn getentropy(buf: *mut c_void, len: usize) -> c_int;
     fn sysconf(name: c_int) -> i64;
     fn getpagesize() -> c_int;
+    fn mincore(addr: *mut c_void, len: usize, vec: *mut u8) -> c_int;
     fn uname(buf: *mut c_void) -> c_int;
     fn getcwd(buf: *mut c_char, size: usize) -> *mut c_char;
     fn chdir(path: *const c_char) -> c_int;
@@ -363,8 +364,66 @@ pub extern "C" fn darwin_uml_vm_invalidate_code_frames(_fd: c_int, _off: u64, _l
 pub extern "C" fn darwin_uml_vm_sync_from_backing(_addr: c_ulong) -> c_int { 0 }
 #[no_mangle]
 pub extern "C" fn darwin_uml_vm_discard_if_stale(_addr: c_ulong, _fd: c_int, _off: u64) -> c_int { 0 }
+/// Ensure every guest page covered by `[addr, addr+len)` is materialised in
+/// the software interpreter page table before a copy_in. The UML kernel's
+/// copy_to_user() writes guest ELF/code bytes into the *host* mapping and then
+/// mirrors them here; without a materialised page the mirror silently failed
+/// (write -> Unmapped), so exec'd userspace code never appeared in `vm.mem` and
+/// the interpreter faulted on its first fetch. Pages are materialised RWX
+/// (the shadow MMU is a simulator, not a security boundary): exec'd ELF pages
+/// need EXEC for fetch and the Linux PTEs remain the authoritative permission
+/// source. Widening here avoids one extra fault round-trip per code page.
+fn ensure_pages_for_write(mem: &mut crate::mem::Memory, addr: u64, len: u64) {
+    if len == 0 { return }
+    let start = (addr / GUEST_PAGE) * GUEST_PAGE;
+    let end = ((addr + len + GUEST_PAGE - 1) / GUEST_PAGE) * GUEST_PAGE;
+    let mut p = start;
+    while p < end {
+        if mem.prot_at(p).is_none() {
+            let _ = mem.map_zeroed(p, GUEST_PAGE, Prot::RWX);
+        }
+        p += GUEST_PAGE;
+    }
+}
+
 #[no_mangle]
-pub extern "C" fn darwin_uml_vm_retry_fault(_addr: c_ulong, _exec: c_int, _write: c_int) -> c_int { 0 }
+pub extern "C" fn darwin_uml_vm_retry_fault(addr: c_ulong, exec: c_int, write: c_int) -> c_int {
+    // The kernel calls this only after Linux PTEs already grant the access:
+    // the page is genuinely valid, it is merely missing from the interpreter's
+    // shadow page table. guest VA == host VA, and the host page is backed by a
+    // real anonymous mapping the kernel wrote through. Mirror one host page
+    // into `vm.mem` so the interpreter can re-fetch/re-access it. Returning 1
+    // tells userspace() to retry the faulting instruction.
+    let page_base = (addr as u64 / GUEST_PAGE) * GUEST_PAGE;
+    let mut residency = 0u8;
+    // Only trust pages the host confirms are resident; reading a genuinely
+    // unmapped host address would crash the carrier with SIGSEGV.
+    if unsafe { mincore(page_base as *mut c_void, GUEST_PAGE as usize, &mut residency) } != 0
+        || (residency & 1) == 0 {
+        return 0;
+    }
+    let mut host_page = vec![0u8; GUEST_PAGE as usize];
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            page_base as *const u8,
+            host_page.as_mut_ptr(),
+            GUEST_PAGE as usize,
+        );
+    }
+    if let Ok(mut st) = KERNEL_STATE.lock() {
+        if let Some(state) = st.as_mut() {
+            let _ = state.vm.mem.unmap(page_base, GUEST_PAGE);
+            // An execute fault needs EXEC on the shadow page; a data fault
+            // needs WRITE for a store. Grant RWX to avoid a second fault —
+            // the Linux PTEs remain the authoritative permission source.
+            let prot = if exec != 0 || write != 0 { Prot::RWX } else { Prot::RW };
+            if state.vm.mem.map_with_prot(page_base, host_page, prot).is_ok() {
+                return 1;
+            }
+        }
+    }
+    0
+}
 
 #[no_mangle]
 pub extern "C" fn darwin_uml_vm_sync_from_buffer(addr: c_ulong, buffer: *const c_void, len: c_ulong) -> c_int {
@@ -372,6 +431,7 @@ pub extern "C" fn darwin_uml_vm_sync_from_buffer(addr: c_ulong, buffer: *const c
     let bytes = unsafe { std::slice::from_raw_parts(buffer as *const u8, len as usize) };
     if let Ok(mut st) = KERNEL_STATE.lock() {
         if let Some(state) = st.as_mut() {
+            ensure_pages_for_write(&mut state.vm.mem, addr, len);
             let _ = state.vm.mem.write(addr, bytes);
             return 0;
         }
@@ -1452,5 +1512,27 @@ mod tests {
         let bytes = std::fs::read(path).expect("read vmlinux");
         assert_eq!(rd_u16(&bytes, 18), 183, "EM_AARCH64");
         assert_eq!(rd_u64(&bytes, 24), 0xc001fa034, "linked entry point");
+    }
+
+    /// Regression for the /init SIGSEGV: an exec'd ELF code page is written
+    /// through copy_to_user() into an address that had no materialised shadow
+    /// page. Before the fix the mirror write returned Unmapped and the
+    /// interpreter faulted on its first fetch. The page must be materialised
+    /// on demand and be executable after an mprotect-style widening.
+    #[test]
+    fn sync_buffer_materialises_exec_code_page() {
+        use crate::mem::{Memory, Prot};
+        let mut mem = Memory::new();
+        let addr = 0x0000_7fff_abf8_3000u64; // representative guest user VA
+        let code: Vec<u8> = (0..GUEST_PAGE as usize).map(|i| (i & 0xff) as u8).collect();
+        // Before: nothing mapped, a plain write fails.
+        assert!(mem.write(addr, &code[..4]).is_err());
+        // The bridge path: ensure pages, then write the whole ELF page.
+        ensure_pages_for_write(&mut mem, addr, code.len() as u64);
+        mem.write(addr, &code).expect("write after ensure_pages_for_write");
+        assert_eq!(mem.read(addr, code.len()).unwrap(), code);
+        // A code page is made executable later (mprotect/exec replay).
+        mem.protect(addr, GUEST_PAGE, Prot::RX).unwrap();
+        assert_eq!(mem.fetch_u32(addr).unwrap(), u32::from_le_bytes([0, 1, 2, 3]));
     }
 }
