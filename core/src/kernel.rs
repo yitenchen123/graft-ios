@@ -90,6 +90,11 @@ static KERNEL_STOP: AtomicBool = AtomicBool::new(false);
 static KERNEL_START_MS: AtomicU64 = AtomicU64::new(0);
 static KERNEL_ENTRY: AtomicU64 = AtomicU64::new(0);
 static KERNEL_STEPS: AtomicU64 = AtomicU64::new(0);
+/// Guest-physical base (`uml_physmem`): __va(phys) == UML_PHYSMEM_BASE + phys.
+/// Captured from the big physmem-window mmap where address == __va(offset),
+/// so base == address - offset. Used to read demand-paged guest code pages
+/// from their real host location when the backing fd has no data (MAP_ANON).
+static UML_PHYSMEM_BASE: AtomicU64 = AtomicU64::new(0);
 static KERNEL_ENTRIES: AtomicU64 = AtomicU64::new(0);
 static KERNEL_ROOT: Mutex<Option<String>> = Mutex::new(None);
 
@@ -526,6 +531,20 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
     // switched-out kthreadd stack and made the first resume jump to pc=0.
     if len >= 16 * 1024 * 1024 {
         span += 2 * 1024 * 1024;
+        // setup_physmem maps the physical-memory window with
+        // os_map_memory(reserve_end, physmem_fd, reserve, map_size, ...), i.e.
+        // darwin_uml_vm_map(address=reserve_end, offset=reserve). Because
+        // __va(reserve) = uml_physmem + reserve == reserve_end, we recover
+        // uml_physmem = address - offset. This is the ONLY reliable way to
+        // translate a guest physical page number into its host address here.
+        if fd >= 0 && offset <= addr {
+            let base = addr - offset;
+            if UML_PHYSMEM_BASE.load(Ordering::Relaxed) == 0 {
+                UML_PHYSMEM_BASE.store(base, Ordering::Relaxed);
+                eprintln!("[diag] UML_PHYSMEM_BASE={:#x} (addr={:#x} off={:#x})",
+                          base, addr, offset);
+            }
+        }
     }
 
     // macOS/iOS refuse a SINGLE MAP_FIXED|MAP_ANON mapping of ~2 GB (verified:
@@ -578,13 +597,36 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
     // Large guest-RAM maps are left zero-filled (macOS faults pages in lazily).
     if fd >= 0 && len <= 16 * 1024 * 1024 {
         let mut buf = vec![0u8; len as usize];
-        let got = unsafe { pread(fd, buf.as_mut_ptr() as *mut c_void, buf.len(), offset as i64) };
+        let mut got = unsafe { pread(fd, buf.as_mut_ptr() as *mut c_void, buf.len(), offset as i64) };
+
+        // ROOT CAUSE of the /init SIGILL (insn=0x0): guest RAM is MAP_ANON, so
+        // demand-paged ELF code lives in the host page at __va(phys) =
+        // UML_PHYSMEM_BASE + phys, NOT in the anonymous backing fd. pread()
+        // on that fd returns 0, leaving the shadow code page all zeros. When
+        // this is a guest code mapping and the fd yielded nothing, read the
+        // bytes straight from the host mirror of that physical page.
+        if got <= 0 && _guest_code != 0 {
+            let base = UML_PHYSMEM_BASE.load(Ordering::Relaxed);
+            if base != 0 {
+                let host = (base + offset) as *const u8;
+                let page = { let v = unsafe { getpagesize() }; if v > 0 { v as usize } else { 4096 } };
+                let mut residency = 0u8;
+                // Probe just the first host page: the whole physical page is
+                // present once Linux has demand-paged it in, and probing a
+                // multi-page span can fail if any tail page is not resident.
+                if unsafe { mincore(host as *mut c_void, page, &mut residency) } == 0
+                    && residency & 1 != 0 {
+                    unsafe { std::ptr::copy_nonoverlapping(host, buf.as_mut_ptr(), buf.len()) }
+                    got = buf.len() as isize;
+                }
+            }
+        }
         if _guest_code != 0 {
             static G: AtomicI32 = AtomicI32::new(0);
             if G.fetch_add(1, Ordering::SeqCst) < 12 {
                 let head = &buf[..buf.len().min(8)];
-                eprintln!("[diag] vm_map CODE fd={} off={:#x} len={:#x} got={} head={:02x?}",
-                          fd, offset, len, got, head);
+                eprintln!("[diag] vm_map CODE fd={} off={:#x} len={:#x} got={} head={:02x?} base={:#x}",
+                          fd, offset, len, got, head, UML_PHYSMEM_BASE.load(Ordering::Relaxed));
             }
         }
         if got > 0 {
