@@ -84,15 +84,16 @@ jobs:
         working-directory: core
         continue-on-error: true
         env:
-          GUEST_IMAGE_URL: https://gh-proxy.com/https://github.com/eyzner/LineageOS-GSI/releases/download/lineage-24.0-20261210/lineage-24.0-20261210-UNOFFICIAL-EROFS-arm64_buNE.img.xz
+          GUEST_IMAGE_URL: ${{ inputs.guest_image_url || 'https://gh-proxy.com/https://github.com/eyzner/LineageOS-GSI/releases/download/lineage-24.0-20261210/lineage-24.0-20261210-UNOFFICIAL-EROFS-arm64_buNE.img.xz' }}
         run: |
           set -euo pipefail
           curl -fL --retry 3 --connect-timeout 30 "$GUEST_IMAGE_URL" -o /tmp/system.img.xz
           xz -dk -c /tmp/system.img.xz > /tmp/system.img
           ls -lh /tmp/system.img
           MAGIC=$(od -An -tx4 -j 1024 -N4 /tmp/system.img | tr -d ' \n')
-          echo "guest image magic=0x$MAGIC (expect e0f5e1e2)"
-          test "$MAGIC" = "e0f5e1e2"
+          EXT_MAGIC=$(od -An -tx2 -j 1080 -N2 /tmp/system.img | tr -d ' \n')
+          echo "guest image magic=0x$MAGIC extmagic=0x$EXT_MAGIC (expect e0f5e1e2 or ef53)"
+          test "$MAGIC" = "e0f5e1e2" -o "$EXT_MAGIC" = "ef53"
           strings /tmp/vmlinux | grep -m1 'Darwin ubd read' || echo "no ubd-log string in vmlinux"
           cargo build --release --target aarch64-apple-darwin --example kernel_boot_probe
           set +e
