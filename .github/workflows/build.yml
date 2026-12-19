@@ -198,8 +198,9 @@ jobs:
           xz -dk -c /tmp/system.img.xz > /tmp/system.img
           ls -lh /tmp/system.img
           MAGIC=$(od -An -tx4 -j 1024 -N4 /tmp/system.img | tr -d ' \n')
-          echo "guest image magic=0x$MAGIC (expect e0f5e1e2)"
-          test "$MAGIC" = "e0f5e1e2"
+          EXT_MAGIC=$(od -An -tx2 -j 1080 -N2 /tmp/system.img | tr -d ' \n')
+          echo "guest image magic=0x$MAGIC extmagic=0x$EXT_MAGIC (expect e0f5e1e2 or ef53)"
+          test "$MAGIC" = "e0f5e1e2" -o "$EXT_MAGIC" = "ef53"
           echo "GUEST_IMAGE=/tmp/system.img" >> "$GITHUB_ENV"
 
       # THE REAL THING: actually execute the self-built Android UML/Darwin
