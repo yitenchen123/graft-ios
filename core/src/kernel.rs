@@ -1158,13 +1158,38 @@ fn seal(segments: &[Segment]) {
     }
 }
 
+/// Read the image superblock magic to pick the right rootfstype. EROFS stores
+/// its 32-bit magic (0xE0F5E1E2, little endian) at byte offset 1024; EXT2/3/4
+/// store 0xEF53 at offset 1080 (1024 + 0x38). Unknown/unreadable defaults to
+/// erofs, which is the project's standard GSI format.
+fn detect_root_fstype(path: &str) -> &'static str {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return "erofs",
+    };
+    let mut head = [0u8; 1082];
+    if f.read_exact(&mut head).is_err() {
+        return "erofs";
+    }
+    let erofs_magic = u32::from_le_bytes([head[1024], head[1025], head[1026], head[1027]]);
+    if erofs_magic == 0xE0F5E1E2 {
+        return "erofs";
+    }
+    let ext_magic = u16::from_le_bytes([head[1080], head[1081]]);
+    if ext_magic == 0xEF53 {
+        return "ext4";
+    }
+    "erofs"
+}
+
 extern "C" fn kernel_thread(_arg: *mut c_void) -> *mut c_void {
     type MainFn = extern "C" fn(c_int, *mut *mut c_char, *mut *mut c_char) -> c_int;
     let entry = KERNEL_ENTRY.load(Ordering::SeqCst);
     if entry == 0 { return std::ptr::null_mut() }
     let f: MainFn = unsafe { std::mem::transmute(entry as *const ()) };
     let args = [
-        "vmlinux\0", "mem=2G\0", "ncpus=1\0", "rootfstype=erofs\0", "ro\0",
+        "vmlinux\0", "mem=2G\0", "ncpus=1\0", "ro\0",
         "init=/init\0", "console=stderr\0", "stderr=1\0", "loglevel=8\0", "debug\0",
         // jitterentropy's boot calibration needs real nanosecond timing deltas
         // and never returns while the guest timer is stalled, which stops the
@@ -1186,6 +1211,12 @@ extern "C" fn kernel_thread(_arg: *mut c_void) -> *mut c_void {
         if std::path::Path::new(&root).is_file() {
             if let Ok(r) = CString::new(format!("ubd0={}", root)) { cstrings.push(r) }
             cstrings.push(CString::new("root=/dev/ubda").unwrap());
+            // Detect the filesystem from the image's superblock so an imported
+            // GSI mounts regardless of whether it is EROFS or EXT4. EROFS magic
+            // (0xE0F5E1E2) sits at byte 1024; EXT2/3/4 magic (0xEF53) at 1080.
+            // Default to erofs when the header cannot be read (e.g. a URL).
+            let fstype = detect_root_fstype(&root);
+            if let Ok(r) = CString::new(format!("rootfstype={}", fstype)) { cstrings.push(r) }
         } else if let Ok(r) = CString::new(format!("root={}", root)) {
             cstrings.push(r);
         }
