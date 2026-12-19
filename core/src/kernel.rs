@@ -856,6 +856,24 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                                   pc, addr, insn, is_store, regs.is_user, state.vm.mem.prot_at(addr));
                     }
                 }
+                // Scan-loop root-cause trace: when the SAME pc faults repeatedly
+                // (e.g. `ldr d6,[x8,#8]!` walking a string table past its VMA end),
+                // dump the pointer/length/return registers once per distinct
+                // address. This is diagnostic-only — it never changes fault
+                // handling — and lets the next CI log pin down which libc
+                // routine / syscall length argument drove the scan out of bounds.
+                {
+                    static LAST_PC: AtomicU64 = AtomicU64::new(0);
+                    static HITS: AtomicI32 = AtomicI32::new(0);
+                    let same = LAST_PC.swap(pc, Ordering::SeqCst) == pc;
+                    let n = if same { HITS.fetch_add(1, Ordering::SeqCst) + 1 } else { HITS.store(0, Ordering::SeqCst); 1 };
+                    if n <= 16 {
+                        let x = &state.vm.cpu.x;
+                        eprintln!("[diag] SCAN-TRACE n={} pc={:#x} addr={:#x} insn={:#010x} x0={:#x} x1={:#x} x2={:#x} x8={:#x} x16={:#x} lr={:#x} sp={:#x}",
+                                  n, pc, addr, insn,
+                                  x[0], x[1], x[2], x[8], x[16], x[30], state.vm.cpu.sp);
+                    }
+                }
                 let ev = fault_event(regs, addr, is_store, false);
                 store_regs(&mut state.vm, regs, tls, fp_registers);
                 return ev;
