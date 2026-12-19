@@ -36,6 +36,13 @@ const EVENT_FATAL: i32 = -1;
 
 const FAULT_WRITE: i32 = 2;
 const FAULT_EXECUTE: i32 = 16;
+// UML_ARM64_FAULT_PAGE (arch/arm64/um/shared/sysdep/faultinfo.h). UML's segv()
+// only demand-pages a fault when SEGV_IS_FIXABLE(fi) is true, i.e.
+// fi.trap_no == 14. The interpreter's fault_event must set trap_number to
+// this value, otherwise every guest page fault (including exec'd ELF code
+// pages) is treated as unfixable and init is killed with SIGSEGV before Linux
+// ever gets to demand-page the file-backed page in.
+const UML_ARM64_FAULT_PAGE: i32 = 14;
 
 const QUANTUM: usize = 200_000;
 const BOOT_TIMEOUT_MS: u64 = 240_000;
@@ -669,6 +676,10 @@ fn store_regs(vm: &Vm, regs: &mut GuestRegisters, tls: *mut c_ulong, fp: *mut c_
 fn fault_event(regs: &mut GuestRegisters, addr: u64, write: bool, exec: bool) -> i32 {
     regs.fault.address = addr;
     regs.fault.error_code = if write { FAULT_WRITE } else if exec { FAULT_EXECUTE } else { 0 };
+    // Mark this as a fixable page fault so UML's segv() calls
+    // handle_page_fault_access() to demand-page the ELF code/data in instead
+    // of immediately delivering SIGSEGV to the guest task.
+    regs.fault.trap_number = UML_ARM64_FAULT_PAGE;
     regs.syscall = -1;
     EVENT_FAULT
 }
