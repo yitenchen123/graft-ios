@@ -830,8 +830,25 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
             Err(crate::interp::InterpError::InvalidInstruction(word)) => {
                 {
                     static N: AtomicI32 = AtomicI32::new(0);
-                    if N.fetch_add(1, Ordering::SeqCst) < 12 {
+                    let n = N.fetch_add(1, Ordering::SeqCst);
+                    if n < 12 {
                         eprintln!("[diag] ILLEGAL pc={:#x} insn={:#010x} is_user={}", pc, word, regs.is_user);
+                        // Dump the surrounding code words so an offline capstone
+                        // pass can identify the whole loop and implement every
+                        // missing SIMD instruction in one shot instead of one
+                        // probe per instruction.
+                        if n == 0 {
+                            let mut words = Vec::with_capacity(8);
+                            for i in -4i64..4i64 {
+                                let at = pc.wrapping_add((i * 4) as u64);
+                                match state.vm.mem.read_u32(at) {
+                                    Ok(w) => words.push(w),
+                                    Err(_) => words.push(0),
+                                }
+                            }
+                            let hex: Vec<String> = words.iter().map(|w| format!("{:08x}", w)).collect();
+                            eprintln!("[diag] ILLEGAL-CODE at={:#x} words=[{}]", pc.wrapping_sub(16), hex.join(", "));
+                        }
                     }
                 }
                 store_regs(&mut state.vm, regs, tls, fp_registers);

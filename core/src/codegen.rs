@@ -220,7 +220,7 @@ pub fn native_kind_in(word: u32, mode: AddressMode) -> NativeKind {
         | Ok(Insn::SimdTbl { .. })
         | Ok(Insn::SimdCmpZero { .. })
         | Ok(Insn::SimdAddpVec { .. })
-        | Ok(Insn::SimdLdN { .. })
+        | Ok(Insn::SimdLdN { .. }) | Ok(Insn::SimdLd1R { .. })
         | Ok(Insn::SimdLdStReg { .. })
         | Ok(Insn::SimdShiftImm { .. })
         | Ok(Insn::SimdRev { .. })

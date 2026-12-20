@@ -1752,6 +1752,34 @@ impl Vm {
                     }
                 }
             }
+            Insn::SimdLd1R { q, size, post, rm, rn, rt } => {
+                // LD1R: read one element (esize bytes) at base and replicate it
+                // into every lane of Vt. Post-index advances by the element
+                // size (immediate form, Rm==31) or by Xm (register form).
+                let esize = 8u32 << size;
+                let eb = (esize / 8) as usize;
+                let base = if rn == 31 { self.cpu.sp } else { self.cpu.x[rn as usize] };
+                let raw = self.mem.read(base, eb)?;
+                let mut element = 0u64;
+                for (j, &b) in raw.iter().enumerate() {
+                    element |= (b as u64) << (j * 8);
+                }
+                let lanes = (if q { 128 } else { 64 }) / esize;
+                let mut reg = 0u128;
+                for i in 0..lanes {
+                    reg |= (element as u128) << (i * esize);
+                }
+                self.cpu.q[rt as usize] = reg;
+                if post {
+                    let step = if rm == 31 { eb as u64 } else { self.cpu.x[rm as usize] };
+                    let next = base.wrapping_add(step);
+                    if rn == 31 {
+                        self.cpu.sp = next;
+                    } else {
+                        self.cpu.x[rn as usize] = next;
+                    }
+                }
+            }
             Insn::SimdWidenAdd { signed, q, size, rn, rm, rd } => {
                 let a = self.cpu.q[rn as usize];
                 let b = self.cpu.q[rm as usize];
@@ -3855,6 +3883,8 @@ pub enum Insn {
     SimdAddpVec { q: bool, size: u32, rn: u32, rm: u32, rd: u32 },
     /// LD1/LD2/LD3/LD4 (single structure, no post-index): de-interleave.
     SimdLdN { n: u32, q: bool, size: u32, store: bool, post: bool, rm: u32, rn: u32, rt: u32 },
+    /// LD1R: load one element and replicate it to every lane of a vector.
+    SimdLd1R { q: bool, size: u32, post: bool, rm: u32, rn: u32, rt: u32 },
     /// ADDP Dd, Vn.2D (scalar pairwise add).
     SimdAddpScalar { rn: u32, rd: u32 },
     /// Variable shift: `lslv`/`lsrv`/`asrv`/`rorv` (data-processing 2-source).
@@ -5026,6 +5056,18 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
                 rt: insn & 0x1f,
             });
         }
+    }
+    // LD1R: load one element, replicate to all lanes. e.g.
+    // ld1r {v3.4s}, [x9], #4 = 0x4ddfc923. top bits 0x0d/0x4d, opcode[15:12]=0xc.
+    if insn & 0x3f000000 == 0x0d000000 && (insn >> 12) & 0xf == 0xc {
+        return Ok(Insn::SimdLd1R {
+            q: (insn >> 30) & 1 == 1,
+            size: (insn >> 10) & 0x3,
+            post: (insn >> 23) & 1 == 1,
+            rm: (insn >> 16) & 0x1f,
+            rn: (insn >> 5) & 0x1f,
+            rt: insn & 0x1f,
+        });
     }
     // CMEQ Vd.T, Vn.T, #0.
     if insn & 0x3f3ffc00 == 0x0e209800 {
@@ -6949,5 +6991,37 @@ mod tests {
         // sminv b2,v3.8b -> min signed = -128, sign-extended to 0xffff...80
         vm.exec_one(decode(0x0e31a862).unwrap(), 0).unwrap();
         assert_eq!(vm.cpu.q[2] as u64, (-128i64) as u64);
+    }
+
+    /// LD1R (load one element + replicate) is another instruction in the same
+    /// Bionic SIMD loop: 0x4ddfc923 = ld1r {v3.4s}, [x9], #4 used to be ILLEGAL.
+    #[test]
+    fn ld1r_decodes_replicates_and_post_indexes() {
+        assert!(matches!(
+            decode(0x4ddfc923),
+            Ok(Insn::SimdLd1R { q: true, size: 2, post: true, rn: 9, rt: 3, .. })
+        ));
+        // Must not be swallowed by the LDn/STn group.
+        assert!(!matches!(decode(0x4ddfc923), Ok(Insn::SimdLdN { .. })));
+
+        let mut vm = Vm::new();
+        vm.mem.map_zeroed(0x1000, 0x100, Prot::RW).unwrap();
+        // little-endian word 0x11223344 at [0x1000]
+        vm.mem.write(0x1000, &0x11223344u32.to_le_bytes()).unwrap();
+        vm.cpu.x[9] = 0x1000;
+        // ld1r {v3.4s}, [x9], #4 -> v3 = four 32-bit lanes all 0x11223344
+        vm.exec_one(decode(0x4ddfc923).unwrap(), 0).unwrap();
+        assert_eq!(
+            vm.cpu.q[3],
+            0x11223344_11223344_11223344_11223344u128
+        );
+        assert_eq!(vm.cpu.x[9], 0x1004, "post-index must advance by element size");
+
+        // byte form: ld1r {v3.16b}, [x9] = 0x4d40c123 (no post-index)
+        vm.mem.write(0x1004, &[0x5au8]).unwrap();
+        vm.cpu.x[9] = 0x1004;
+        vm.exec_one(decode(0x4d40c123).unwrap(), 0).unwrap();
+        assert_eq!(vm.cpu.q[3], 0x5a5a5a5a5a5a5a5a_5a5a5a5a5a5a5a5au128);
+        assert_eq!(vm.cpu.x[9], 0x1004, "no post-index form leaves base unchanged");
     }
 }
