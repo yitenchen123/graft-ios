@@ -806,9 +806,29 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                 let addr = match e { crate::mem::MemError::Unmapped(a) | crate::mem::MemError::PermissionDenied(a) | crate::mem::MemError::BadAlignment(a) => a, _ => pc };
                 {
                     static N: AtomicI32 = AtomicI32::new(0);
-                    if N.fetch_add(1, Ordering::SeqCst) < 40 {
+                    let n = N.fetch_add(1, Ordering::SeqCst);
+                    if n < 40 {
                         eprintln!("[diag] FETCH-FAULT pc={:#x} addr={:#x} err={:?} is_user={} prot={:?}",
                                   pc, addr, e, regs.is_user, state.vm.mem.prot_at(addr));
+                        // Jump-to-zero (PLT/GOT indirect call target == 0):
+                        // dump lr and the volatile registers so the offending
+                        // `blr xN` / GOT slot can be located offline.
+                        if pc == 0 && regs.is_user != 0 {
+                            let c = &state.vm.cpu;
+                            let lr = c.x[30]; // AArch64 LR == X30
+                            eprintln!("[diag] JMP0 lr={:#x} sp={:#x} x8={:#x} x16={:#x} x17={:#x} x0={:#x} x1={:#x}",
+                                      lr, c.sp, c.x[8], c.x[16], c.x[17], c.x[0], c.x[1]);
+                            let base = lr.wrapping_sub(16);
+                            let mut words = Vec::with_capacity(8);
+                            for i in 0..8i64 {
+                                match state.vm.mem.read_u32(base.wrapping_add((i * 4) as u64)) {
+                                    Ok(w) => words.push(w),
+                                    Err(_) => words.push(0),
+                                }
+                            }
+                            let hex: Vec<String> = words.iter().map(|w| format!("{:08x}", w)).collect();
+                            eprintln!("[diag] JMP0-CODE at={:#x} words=[{}]", base, hex.join(", "));
+                        }
                     }
                 }
                 let ev = fault_event(regs, addr, false, true);
