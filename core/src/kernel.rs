@@ -828,6 +828,15 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                             }
                             let hex: Vec<String> = words.iter().map(|w| format!("{:08x}", w)).collect();
                             eprintln!("[diag] JMP0-CODE at={:#x} words=[{}]", base, hex.join(", "));
+                            // GOT slot value in both the host backing (what a
+                            // kernel mprotect re-map would refill from) and the
+                            // interpreter shadow page (what the linker wrote).
+                            // x16 is the GOT slot address; x17 == [x16] == 0.
+                            let got = c.x[16];
+                            let shadow = state.vm.mem.read_u64(got).unwrap_or(0);
+                            let host = unsafe { std::ptr::read_volatile(got as *const u64) };
+                            eprintln!("[diag] JMP0-GOT slot={:#x} shadow={:#x} host={:#x} prot={:?}",
+                                      got, shadow, host, state.vm.mem.prot_at(got));
                         }
                     }
                 }
