@@ -4031,6 +4031,8 @@ fn simd_three(op: u32, size: u32, q: bool, a: u128, b: u128, d: u128) -> u128 {
             17 => if x > y { x } else { y },
             18 => if sign_extend(x, esize) < sign_extend(y, esize) { x } else { y },
             19 => if sign_extend(x, esize) > sign_extend(y, esize) { x } else { y },
+            // 20 = MLA: Vd = Vd + Vn*Vm (d is the destination's old value).
+            20 => x.wrapping_mul(y).wrapping_add(c) & m,
             _ => x.wrapping_mul(y) & m,
         };
         out |= (z as u128) << (i * esize);
@@ -5085,6 +5087,7 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
         0x2e208400 => 1,
         0x2e208c00 => 6,
         0x0e209c00 => 9,
+        0x0e209400 => 20, // MLA (multiply-add): Vd = Vd + Vn*Vm, e.g. 0x4ea39482
         0x0e203c00 => 10, // CMGE
         0x0e203400 => 11, // CMGT
         0x2e203400 => 7,  // CMHI
@@ -7023,5 +7026,27 @@ mod tests {
         vm.exec_one(decode(0x4d40c123).unwrap(), 0).unwrap();
         assert_eq!(vm.cpu.q[3], 0x5a5a5a5a5a5a5a5a_5a5a5a5a5a5a5a5au128);
         assert_eq!(vm.cpu.x[9], 0x1004, "no post-index form leaves base unchanged");
+    }
+
+    /// MLA (vector multiply-add, no widening) appears in the same Bionic SIMD
+    /// hash loop: 0x4ea39482 = mla v2.4s, v4.4s, v3.4s (Vd = Vd + Vn*Vm).
+    /// It shares the three-same encoding with MUL but opcode[15:12]=0x9.
+    #[test]
+    fn simd_mla_decodes_and_accumulates() {
+        match decode(0x4ea39482) {
+            Ok(Insn::SimdThree { op: 20, size: 2, q: true, rn: 4, rm: 3, rd: 2 }) => {}
+            other => panic!("mla mis-decoded: {:?}", other),
+        }
+        let mut vm = Vm::new();
+        // v4 = [2,3,4,5] (32-bit lanes), v3 = [10,10,10,10], v2 = [100,0,0,0]
+        vm.cpu.q[4] = 0x0000_0005_0000_0004_0000_0003_0000_0002u128;
+        vm.cpu.q[3] = 0x0000_000a_0000_000a_0000_000a_0000_000au128;
+        vm.cpu.q[2] = 0x0000_0000_0000_0000_0000_0000_0000_0064u128;
+        vm.exec_one(decode(0x4ea39482).unwrap(), 0).unwrap();
+        // 100+2*10=120, 0+3*10=30, 0+4*10=40, 0+5*10=50
+        assert_eq!(
+            vm.cpu.q[2],
+            0x0000_0032_0000_0028_0000_001e_0000_0078u128
+        );
     }
 }
