@@ -1775,9 +1775,10 @@ impl Vm {
                 }
                 self.cpu.q[rd as usize] = out;
             }
-            Insn::SimdMulAddLong { unsigned, high, size, rn, rm, rd } => {
-                // Vd.<2*esize> += Vn.<esize> * Vm.<esize> (widening multiply-add).
-                // With high=1 (UMLAL2/SMLAL2) the source lanes come from bits[127:64].
+            Insn::SimdMulAddLong { unsigned, high, accumulate, size, rn, rm, rd } => {
+                // Vd.<2*esize> = Vn.<esize> * Vm.<esize> (UMULL/SMULL), or
+                // Vd += Vn*Vm for UMLAL/SMLAL. With high=1 (..2 forms) the
+                // source lanes come from bits[127:64] of the vectors.
                 let a = self.cpu.q[rn as usize];
                 let b = self.cpu.q[rm as usize];
                 let acc = self.cpu.q[rd as usize];
@@ -1785,7 +1786,7 @@ impl Vm {
                 let dst_esize = src_esize * 2;
                 let src_lanes = 64 / src_esize; // lanes per 64-bit half
                 let src_off = if high { 64 } else { 0 };
-                let mut out = acc; // start from the existing accumulator lanes
+                let mut out = if accumulate { acc } else { 0 };
                 for i in 0..src_lanes {
                     let x = q_lane(a, src_esize, i + src_off / src_esize);
                     let y = q_lane(b, src_esize, i + src_off / src_esize);
@@ -1795,7 +1796,7 @@ impl Vm {
                         let sh = 64 - src_esize;
                         ((((x << sh) as i64) >> sh) as i128, (((y << sh) as i64) >> sh) as i128)
                     };
-                    let addend = q_lane(acc, dst_esize, i);
+                    let addend = if accumulate { q_lane(acc, dst_esize, i) } else { 0 };
                     let prod = ((sx * sy + addend as i128) & lane_mask(dst_esize) as i128) as u128;
                     let lane_bits = (lane_mask(dst_esize) as u128) << (i * dst_esize);
                     out &= !lane_bits;
@@ -3821,7 +3822,7 @@ pub enum Insn {
     SimdWidenAdd { signed: bool, q: bool, size: u32, rn: u32, rm: u32, rd: u32 },
     /// UMLAL/UMLAL2/SMLAL/SMLAL2: widening multiply-add long.
     /// Vd.<2*esize> += Vn.<esize> * Vm.<esize>, lanes widened to 2*esize.
-    SimdMulAddLong { unsigned: bool, high: bool, size: u32, rn: u32, rm: u32, rd: u32 },
+    SimdMulAddLong { unsigned: bool, high: bool, accumulate: bool, size: u32, rn: u32, rm: u32, rd: u32 },
     /// XTN/XTN2: narrow each lane by half.
     SimdXtn { q: bool, size: u32, rn: u32, rd: u32 },
     /// SHRN/SHRN2: shift each lane right, then narrow by half.
@@ -4580,10 +4581,12 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
     // floating-point convert, silently corrupting the accumulator and leaving
     // the loop's termination condition unsatisfied (scan ran off the VMA).
     let mull_key = insn & 0x9f20fc00;
-    if mull_key == 0x0e208000 {
+    if mull_key == 0x0e208000 || mull_key == 0x0e20c000 {
         return Ok(Insn::SimdMulAddLong {
             unsigned: (insn >> 29) & 1 == 1,
             high: (insn >> 30) & 1 == 1,
+            // 0x0e208000 = UMLAL/SMLAL (accumulate); 0x0e20c000 = UMULL/SMULL.
+            accumulate: mull_key == 0x0e208000,
             size: (insn >> 22) & 0x3,
             rn: (insn >> 5) & 0x1f,
             rm: (insn >> 16) & 0x1f,
@@ -6850,7 +6853,7 @@ mod tests {
         // umlal v0.4s, v7.4h, v5.4h
         assert!(matches!(
             decode(0x2e6580e0),
-            Ok(Insn::SimdMulAddLong { unsigned: true, high: false, size: 1, rn: 7, rm: 5, rd: 0 })
+            Ok(Insn::SimdMulAddLong { unsigned: true, high: false, accumulate: true, size: 1, rn: 7, rm: 5, rd: 0 })
         ));
         // smlal / umlal2 / smlal2
         assert!(matches!(
@@ -6882,6 +6885,23 @@ mod tests {
         assert_eq!(
             vm.cpu.q[0],
             0x0000_0024_0000_001c_0000_0014_0000_000cu128
+        );
+
+        // UMULL (no accumulate): umull v2.4s, v1.4h, v5.4h = 0x2e65c022,
+        // the exact SIGILL insn that followed the UMLAL fix.
+        assert!(matches!(
+            decode(0x2e65c022),
+            Ok(Insn::SimdMulAddLong { unsigned: true, high: false, accumulate: false, size: 1, rn: 1, rm: 5, rd: 2 })
+        ));
+        let mut vm = Vm::new();
+        vm.cpu.q[1] = 0x0009_0007_0005_0003u128;
+        vm.cpu.q[5] = 0x0002_0002_0002_0002u128;
+        vm.cpu.q[2] = 0xdead_beef_dead_beef_dead_beef_dead_beefu128; // must be overwritten
+        vm.exec_one(decode(0x2e65c022).unwrap(), 0).unwrap();
+        // 3*2=6, 5*2=10, 7*2=14, 9*2=18, no accumulation of the old Vd.
+        assert_eq!(
+            vm.cpu.q[2],
+            0x0000_0012_0000_000e_0000_000a_0000_0006u128
         );
     }
 
