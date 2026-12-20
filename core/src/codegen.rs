@@ -227,6 +227,7 @@ pub fn native_kind_in(word: u32, mode: AddressMode) -> NativeKind {
         | Ok(Insn::SimdExt { .. })
         | Ok(Insn::SimdPerm { .. })
         | Ok(Insn::SimdWidenAdd { .. })
+        | Ok(Insn::SimdMulAddLong { .. })
         | Ok(Insn::SimdAddpScalar { .. })
         | Ok(Insn::FpBin { .. })
         | Ok(Insn::FpUnary { .. })

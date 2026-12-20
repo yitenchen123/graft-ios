@@ -1736,6 +1736,34 @@ impl Vm {
                 }
                 self.cpu.q[rd as usize] = out;
             }
+            Insn::SimdMulAddLong { unsigned, high, size, rn, rm, rd } => {
+                // Vd.<2*esize> += Vn.<esize> * Vm.<esize> (widening multiply-add).
+                // With high=1 (UMLAL2/SMLAL2) the source lanes come from bits[127:64].
+                let a = self.cpu.q[rn as usize];
+                let b = self.cpu.q[rm as usize];
+                let acc = self.cpu.q[rd as usize];
+                let src_esize = 8u32 << size;
+                let dst_esize = src_esize * 2;
+                let src_lanes = 64 / src_esize; // lanes per 64-bit half
+                let src_off = if high { 64 } else { 0 };
+                let mut out = acc; // start from the existing accumulator lanes
+                for i in 0..src_lanes {
+                    let x = q_lane(a, src_esize, i + src_off / src_esize);
+                    let y = q_lane(b, src_esize, i + src_off / src_esize);
+                    let (sx, sy) = if unsigned {
+                        (x as i128, y as i128)
+                    } else {
+                        let sh = 64 - src_esize;
+                        ((((x << sh) as i64) >> sh) as i128, (((y << sh) as i64) >> sh) as i128)
+                    };
+                    let addend = q_lane(acc, dst_esize, i);
+                    let prod = ((sx * sy + addend as i128) & lane_mask(dst_esize) as i128) as u128;
+                    let lane_bits = (lane_mask(dst_esize) as u128) << (i * dst_esize);
+                    out &= !lane_bits;
+                    out |= prod << (i * dst_esize);
+                }
+                self.cpu.q[rd as usize] = out;
+            }
             Insn::SimdAddpScalar { rn, rd } => {
                 let v = self.cpu.q[rn as usize];
                 let sum = q_lane(v, 64, 0).wrapping_add(q_lane(v, 64, 1));
@@ -3752,6 +3780,9 @@ pub enum Insn {
     SimdPerm { op: u32, size: u32, q: bool, rn: u32, rm: u32, rd: u32 },
     /// UADDL/UADDL2/SADDL: widening pairwise add.
     SimdWidenAdd { signed: bool, q: bool, size: u32, rn: u32, rm: u32, rd: u32 },
+    /// UMLAL/UMLAL2/SMLAL/SMLAL2: widening multiply-add long.
+    /// Vd.<2*esize> += Vn.<esize> * Vm.<esize>, lanes widened to 2*esize.
+    SimdMulAddLong { unsigned: bool, high: bool, size: u32, rn: u32, rm: u32, rd: u32 },
     /// XTN/XTN2: narrow each lane by half.
     SimdXtn { q: bool, size: u32, rn: u32, rd: u32 },
     /// SHRN/SHRN2: shift each lane right, then narrow by half.
@@ -4497,6 +4528,27 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             });
         }
     }
+    // UMLAL / UMLAL2 / SMLAL / SMLAL2: widening multiply-add long.
+    // Encoding (size=1 for .H lanes -> .S accumulator):
+    //   UMLAL  Vd.4S, Vn.4H, Vm.4H   0x2e6580e0  (0 Q 1 0 1110 01 1 Rm 1001 Rn Rd)
+    //   SMLAL  Vd.4S, Vn.4H, Vm.4H   0x0e6580e0  (opcode field 1000)
+    //   UMLAL2 Vd.4S, Vn.8H, Vm.8H   0x6e6580e0  (Q=1)
+    //   SMLAL2                       0x4e6580e0
+    // This is a REAL instruction in Bionic's SIMD hash/scan loops. It used to
+    // fall through to the loose FpCvtRound mask below and be mis-executed as a
+    // floating-point convert, silently corrupting the accumulator and leaving
+    // the loop's termination condition unsatisfied (scan ran off the VMA).
+    let mull_key = insn & 0x9f20fc00;
+    if mull_key == 0x0e208000 {
+        return Ok(Insn::SimdMulAddLong {
+            unsigned: (insn >> 29) & 1 == 1,
+            high: (insn >> 30) & 1 == 1,
+            size: (insn >> 22) & 0x3,
+            rn: (insn >> 5) & 0x1f,
+            rm: (insn >> 16) & 0x1f,
+            rd: insn & 0x1f,
+        });
+    }
     // EXT.
     if insn & 0x3fe00000 == 0x2e000000 {
         return Ok(Insn::SimdExt {
@@ -5092,7 +5144,13 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
     // Single-precision keys are 0x2x/0x3x; double-precision keys are 0x6x/0x7x
     // (the type bit shifts the high nibble by 4). Normalize to the low form.
     let lo = if hi >= 0x60 { hi - 0x40 } else { hi };
-    if matches!(lo, 0x20 | 0x21 | 0x24 | 0x25 | 0x28 | 0x29 | 0x30 | 0x31) {
+    // Guard with bits[15:10]==0: a real FCVT FP->int has its opcode fixed to
+    // 0b100000 in bits[20:15] (bits[15:10] are zero). Without this, SIMD
+    // multiply-long instructions such as UMLAL (0x2e6580e0, bits[15:10]=0x20)
+    // were mis-decoded as FCVTAU and silently corrupted Bionic's SIMD loops.
+    if matches!(lo, 0x20 | 0x21 | 0x24 | 0x25 | 0x28 | 0x29 | 0x30 | 0x31)
+        && (insn >> 10) & 0x3f == 0
+    {
         let (mode, unsigned) = match lo {
             0x20 => (1, false), // FCVTNS
             0x21 => (1, true),  // FCVTNU
@@ -6711,5 +6769,50 @@ mod tests {
         assert_eq!(ret, 0);
         assert_eq!(vm.current_state, ThreadState::Runnable);
         assert!(!vm.pending_block);
+    }
+
+    /// A real UMLAL from Bionic's SELinux-init SIMD scan loop was silently
+    /// mis-decoded as FpCvtRound (its loose mask swallowed size=1 SIMD ops),
+    /// corrupting the accumulator so the scan loop never terminated and ran
+    /// off the guest VMA -> SIGSEGV -> "Attempted to kill init". Lock the
+    /// decode and the widening multiply-add semantics here.
+    #[test]
+    fn umlal_decodes_and_accumulates() {
+        // umlal v0.4s, v7.4h, v5.4h
+        assert!(matches!(
+            decode(0x2e6580e0),
+            Ok(Insn::SimdMulAddLong { unsigned: true, high: false, size: 1, rn: 7, rm: 5, rd: 0 })
+        ));
+        // smlal / umlal2 / smlal2
+        assert!(matches!(
+            decode(0x0e6580e0),
+            Ok(Insn::SimdMulAddLong { unsigned: false, high: false, size: 1, .. })
+        ));
+        assert!(matches!(
+            decode(0x6e6580e0),
+            Ok(Insn::SimdMulAddLong { unsigned: true, high: true, size: 1, .. })
+        ));
+        // The old FpCvtRound mask must NOT grab these any more.
+        assert!(!matches!(decode(0x2e6580e0), Ok(Insn::FpCvtRound { .. })));
+        // ... but a genuine fcvtpu still decodes as FpCvtRound.
+        assert!(matches!(decode(0x9e290008), Ok(Insn::FpCvtRound { .. })));
+
+        let mut vm = Vm::new();
+        // v7 = four 16-bit lanes 3,5,7,9 ; v5 = four 16-bit lanes 2,2,2,2
+        vm.cpu.q[7] = 0x0009_0007_0005_0003u128;
+        vm.cpu.q[5] = 0x0002_0002_0002_0002u128;
+        vm.cpu.q[0] = 0; // empty accumulator (umlal accumulates into Vd)
+        vm.exec_one(decode(0x2e6580e0).unwrap(), 0).unwrap();
+        // 3*2=6, 5*2=10, 7*2=14, 9*2=18 -> 32-bit lanes
+        assert_eq!(
+            vm.cpu.q[0],
+            0x0000_0012_0000_000e_0000_000a_0000_0006u128
+        );
+        // A second UMLAL accumulates (Vd += ...) rather than overwriting.
+        vm.exec_one(decode(0x2e6580e0).unwrap(), 0).unwrap();
+        assert_eq!(
+            vm.cpu.q[0],
+            0x0000_0024_0000_001c_0000_0014_0000_000cu128
+        );
     }
 }

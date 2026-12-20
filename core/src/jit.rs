@@ -88,6 +88,7 @@ pub fn classify(word: u32) -> Option<PassthroughStop> {
         | Insn::SimdWidenShift { .. } | Insn::SimdTbl { .. } | Insn::SimdCmpZero { .. }
         | Insn::SimdAddpVec { .. } | Insn::SimdLdN { .. } | Insn::SimdLdStReg { .. }
         | Insn::SimdExt { .. } | Insn::SimdPerm { .. } | Insn::SimdWidenAdd { .. }
+        | Insn::SimdMulAddLong { .. }
         | Insn::SimdAddpScalar { .. } | Insn::FpBin { .. } | Insn::FpUnary { .. }
         | Insn::FpCmp { .. } | Insn::FpCvtPrec { .. } | Insn::FpCvt { .. } | Insn::FpCvtRound { .. }
         | Insn::FpMovImm { .. } | Insn::FpMovReg { .. } | Insn::FpGp { .. } => None,
