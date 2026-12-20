@@ -1625,6 +1625,45 @@ impl Vm {
                 }
                 self.cpu.q[rd as usize] = out;
             }
+            Insn::SimdReduceMinMax { unsigned, min, size, q, rn, rd } => {
+                // SMAXV/UMAXV/SMINV/UMINV: reduce all lanes to min/max, write
+                // the scalar into the low `esize` bits. The D (non-Q) form
+                // zeroes bits[127:64] of the destination V register.
+                let esize = 8u32 << size;
+                let lanes = (if q { 128 } else { 64 }) / esize;
+                let src = self.cpu.q[rn as usize];
+                let mut best_u = 0u64;
+                let mut best_i = 0i64;
+                let mut best_raw = 0u64;
+                for i in 0..lanes {
+                    let raw = q_lane(src, esize, i);
+                    let sh = 64 - esize;
+                    let sv = ((raw << sh) as i64) >> sh; // sign-extended lane
+                    let take = if i == 0 {
+                        true
+                    } else if unsigned {
+                        if min { raw < best_u } else { raw > best_u }
+                    } else if min {
+                        sv < best_i
+                    } else {
+                        sv > best_i
+                    };
+                    if take {
+                        best_u = raw;
+                        best_i = sv;
+                        best_raw = raw;
+                    }
+                }
+                // For signed, AArch64 writes the sign-extended 64-bit value;
+                // for byte/halfword unsigned it writes the zero-extended lane.
+                let result = if !unsigned && esize < 64 {
+                    let sh = 64 - esize;
+                    (((best_raw << sh) as i64) >> sh) as u64
+                } else {
+                    best_raw
+                };
+                self.cpu.q[rd as usize] = result as u128;
+            }
             Insn::SimdAddpVec { q, size, rn, rm, rd } => {
                 // ADDP (vector): pairwise addition. For element size < 64 the
                 // two source halves are concatenated pairwise; the D form
@@ -3809,6 +3848,8 @@ pub enum Insn {
     SimdTbl { tbx: bool, nregs: u32, q: bool, table: u32, index: u32, rd: u32 },
     /// CMLT/CMLE/CMGT/CMGE with zero: signed compare of each lane to 0.
     SimdCmpZero { op: u32, size: u32, q: bool, rn: u32, rd: u32 },
+    /// SMAXV/UMAXV/SMINV/UMINV: horizontal min/max across all lanes into a scalar.
+    SimdReduceMinMax { unsigned: bool, min: bool, size: u32, q: bool, rn: u32, rd: u32 },
     /// ADDP (vector, three-source): pairwise add of Vn and Vm.
     SimdAddpVec { q: bool, size: u32, rn: u32, rm: u32, rd: u32 },
     /// LD1/LD2/LD3/LD4 (single structure, no post-index): de-interleave.
@@ -4833,13 +4874,41 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
                 rd: insn & 0x1f,
             });
         }
-        // CMLT/CMLE/CMGT/CMGE with #0: compare each lane against zero. These
-        // carry bit11=1, bit10=0 (unlike the pairwise group above).
-        0x0e20a800 | 0x2e209800 | 0x0e208800 | 0x2e208800 => {
+        // SMAXV/UMAXV/SMINV/UMINV: horizontal reduce min/max. Shares the
+        // narrow_key with CMLT/CMLE but Rm[4:0] (bits20:16) is 0b10000 (max)
+        // or 0b10001 (min), whereas the compare-with-zero forms use Rm=0.
+        // A real example: umaxv b2,v3.8b = 0x2e30a862.
+        0x0e20a800 | 0x2e20a800 | 0x2e209800 => {
+            let rm = (insn >> 16) & 0x1f;
+            if rm == 0b10000 || rm == 0b10001 {
+                return Ok(Insn::SimdReduceMinMax {
+                    unsigned: (insn >> 29) & 1 == 1,
+                    min: rm == 0b10001,
+                    size: (insn >> 22) & 0x3,
+                    q: (insn >> 30) & 1 == 1,
+                    rn: (insn >> 5) & 0x1f,
+                    rd: insn & 0x1f,
+                });
+            }
+            // Otherwise it is a compare-with-zero form.
             let op = match narrow_key {
                 0x0e20a800 => 0u32, // CMLT
                 0x2e209800 => 1,    // CMLE
-                0x0e208800 => 2,    // CMGT
+                _ => 3,             // CMGE
+            };
+            return Ok(Insn::SimdCmpZero {
+                op,
+                size: (insn >> 22) & 0x3,
+                q: (insn >> 30) & 1 == 1,
+                rn: (insn >> 5) & 0x1f,
+                rd: insn & 0x1f,
+            });
+        }
+        // CMLT/CMLE/CMGT/CMGE with #0: compare each lane against zero. These
+        // carry bit11=1, bit10=0 (unlike the pairwise group above).
+        0x0e208800 | 0x2e208800 => {
+            let op = match narrow_key {
+                0x0e208800 => 2u32, // CMGT
                 _ => 3,             // CMGE
             };
             return Ok(Insn::SimdCmpZero {
@@ -6814,5 +6883,51 @@ mod tests {
             vm.cpu.q[0],
             0x0000_0024_0000_001c_0000_0014_0000_000cu128
         );
+    }
+
+    /// The SELinux-init SIMD loop also uses UMAXV (horizontal unsigned max).
+    /// 0x2e30a862 = umaxv b2, v3.8b used to decode as ILLEGAL -> SIGILL ->
+    /// "Attempted to kill init! exitcode=0x4". Lock decode + reduce semantics
+    /// for all four forms and make sure CMLT/CMLE (which share the mask) stay.
+    #[test]
+    fn simd_reduce_minmax_decodes_and_reduces() {
+        assert!(matches!(
+            decode(0x2e30a862),
+            Ok(Insn::SimdReduceMinMax { unsigned: true, min: false, size: 0, q: false, rn: 3, rd: 2 })
+        ));
+        assert!(matches!(
+            decode(0x0e30a862),
+            Ok(Insn::SimdReduceMinMax { unsigned: false, min: false, .. })
+        ));
+        assert!(matches!(
+            decode(0x2e31a862),
+            Ok(Insn::SimdReduceMinMax { unsigned: true, min: true, .. })
+        ));
+        assert!(matches!(
+            decode(0x0e31a862),
+            Ok(Insn::SimdReduceMinMax { unsigned: false, min: true, .. })
+        ));
+        // The compare-with-zero forms that share narrow_key must be preserved.
+        assert!(matches!(decode(0x0e20a800), Ok(Insn::SimdCmpZero { op: 0, .. })));
+        assert!(matches!(decode(0x2e209800), Ok(Insn::SimdCmpZero { op: 1, .. })));
+
+        let mut vm = Vm::new();
+        // v3 = bytes 0x09,0x02,0x7f,0x04,0x00,0x10,0x03,0x06 (8 lanes)
+        vm.cpu.q[3] = 0x0006_0300_1000_047f_0209u128;
+        // umaxv b2,v3.8b -> max unsigned byte = 0x7f
+        vm.exec_one(decode(0x2e30a862).unwrap(), 0).unwrap();
+        assert_eq!(vm.cpu.q[2], 0x7f);
+        // uminv b2,v3.8b -> min unsigned byte = 0x00
+        vm.exec_one(decode(0x2e31a862).unwrap(), 0).unwrap();
+        assert_eq!(vm.cpu.q[2], 0x00);
+
+        // Signed reduce: v3 bytes include 0x7f (=127) and 0x80 (=-128).
+        vm.cpu.q[3] = 0x0000_0000_0000_0080_7f02_0100u128;
+        // smaxv b2,v3.8b -> max signed = 127 (0x7f)
+        vm.exec_one(decode(0x0e30a862).unwrap(), 0).unwrap();
+        assert_eq!(vm.cpu.q[2] as u64, 127);
+        // sminv b2,v3.8b -> min signed = -128, sign-extended to 0xffff...80
+        vm.exec_one(decode(0x0e31a862).unwrap(), 0).unwrap();
+        assert_eq!(vm.cpu.q[2] as u64, (-128i64) as u64);
     }
 }
