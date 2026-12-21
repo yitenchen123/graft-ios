@@ -385,6 +385,23 @@ pub extern "C" fn darwin_uml_vm_discard_if_stale(_addr: c_ulong, _fd: c_int, _of
 /// (the shadow MMU is a simulator, not a security boundary): exec'd ELF pages
 /// need EXEC for fetch and the Linux PTEs remain the authoritative permission
 /// source. Widening here avoids one extra fault round-trip per code page.
+/// Decide whether a user-space `vm_map` call is the RELRO re-map of an
+/// already-mapped `.got` page (Bionic `mprotect(PROT_READ)` after applying GOT
+/// relocations). Such a re-map must reuse the live shadow bytes instead of
+/// re-reading the pristine ELF file, otherwise the linker-written JUMP_SLOT
+/// values are clobbered back to 0 and the first PLT call jumps to pc=0.
+///
+/// Conditions, all required:
+///   * guest user-space VA (high half) — kernel/client mappings must keep the
+///     normal file-fill behaviour;
+///   * `guest_writable == 0` — the RELRO mprotect drops W (prot 0x7 -> 0x5 in
+///     the observed probe); a fresh RW mapping does not qualify;
+///   * the page is already present in the shadow table — a first-time map has
+///     nothing to preserve.
+fn relro_remap_preserves(addr: u64, guest_writable: c_int, already_mapped: bool) -> bool {
+    addr >= 0x7000_0000_0000 && guest_writable == 0 && already_mapped
+}
+
 fn ensure_pages_for_write(mem: &mut crate::mem::Memory, addr: u64, len: u64) {
     if len == 0 { return }
     let start = (addr / GUEST_PAGE) * GUEST_PAGE;
@@ -635,6 +652,46 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
                 let head = &buf[..buf.len().min(8)];
                 eprintln!("[diag] vm_map USER-FILL addr={:#x} fd={} off={:#x} len={:#x} got={} code={} head={:02x?} base={:#x}",
                           addr, fd, offset, len, got, _guest_code, head, UML_PHYSMEM_BASE.load(Ordering::Relaxed));
+            }
+        }
+        // ---- RELRO re-map: preserve linker-written GOT pages ----
+        // Bionic applies GOT/PLT relocations, then calls mprotect(.got, PROT_READ)
+        // for RELRO. UML implements mprotect as a re-map of the SAME VA with
+        // prot=0x5 (R-X) and guest_writable=0. The generic fill above re-reads
+        // the PRISTINE file bytes — where every JUMP_SLOT is still 0 — and would
+        // clobber the relocations the linker just wrote (this is the observed
+        // jump-to-zero: shadow/host GOT slot both became 0, then `br x17` -> pc=0).
+        // For an already-mapped user page being re-mapped read-only, snapshot the
+        // live shadow content and reuse it instead of the file bytes, so the
+        // relocated GOT values survive RELRO. The shadow MMU is a simulator; the
+        // Linux PTEs remain the authoritative permission source, so re-mapping
+        // with RWX here is unchanged.
+        let mut live: Option<Vec<u8>> = None;
+        let already_mapped = match KERNEL_STATE.lock() {
+            Ok(st) => st.as_ref().map(|s| s.vm.mem.prot_at(addr).is_some()).unwrap_or(false),
+            Err(_) => false,
+        };
+        if relro_remap_preserves(addr, _guest_writable, already_mapped) {
+            if let Ok(st) = KERNEL_STATE.lock() {
+                if let Some(state) = st.as_ref() {
+                    if let Ok(bytes) = state.vm.mem.read(addr, len as usize) {
+                        if bytes.iter().any(|&b| b != 0) {
+                            live = Some(bytes);
+                        }
+                    }
+                }
+            }
+            if let Some(bytes) = live {
+                static P: AtomicI32 = AtomicI32::new(0);
+                if P.fetch_add(1, Ordering::SeqCst) < 12 {
+                    let nz = bytes.iter().filter(|&&b| b != 0).count();
+                    let s = 0x8c8usize.min(bytes.len());
+                    let e = (0x8c8usize + 8).min(bytes.len());
+                    eprintln!("[diag] RELRO-PRESERVE addr={:#x} len={:#x} nonzero={} head={:02x?} slot8c8={:02x?}",
+                              addr, len, nz, &bytes[..bytes.len().min(8)], &bytes[s..e]);
+                }
+                buf.copy_from_slice(&bytes);
+                got = len as isize;
             }
         }
         if got > 0 {
@@ -1626,6 +1683,23 @@ pub extern "C" fn graft_kernel_boot(kernel_path: *const c_char, rootfs_path: *co
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // RELRO re-map detection: only an already-mapped high user-space page
+    // whose mapping drops write permission qualifies as the linker's GOT
+    // mprotect. Everything else must keep the normal file-fill behaviour.
+    #[test]
+    fn relro_remap_preserves_only_relocated_got_pages() {
+        // The exact observed case: GOT page 0x7fff84c4e000, guest_writable=0,
+        // already mapped from the first RW mmap.
+        assert!(relro_remap_preserves(0x7fff84c4e000, 0, true));
+        // A first-time mapping of a user page has nothing to preserve.
+        assert!(!relro_remap_preserves(0x7fff84c4e000, 0, false));
+        // A fresh RW user mapping (the initial .got.plt mmap) must file-fill.
+        assert!(!relro_remap_preserves(0x7fff84c4e000, 1, true));
+        // Kernel/client low addresses never qualify.
+        assert!(!relro_remap_preserves(0xc0001_0000, 0, true));
+        assert!(!relro_remap_preserves(0x0, 0, true));
+    }
 
     /// With `GRAFT_VMLINUX` pointing at the real self-built kernel, verify the
     /// two prerequisites for boot: every PT_LOAD segment maps at its linked
