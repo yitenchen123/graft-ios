@@ -394,6 +394,29 @@ pub extern "C" fn darwin_uml_vm_discard_if_stale(_addr: c_ulong, _fd: c_int, _of
 /// (the shadow MMU is a simulator, not a security boundary): exec'd ELF pages
 /// need EXEC for fetch and the Linux PTEs remain the authoritative permission
 /// source. Widening here avoids one extra fault round-trip per code page.
+/// Merge live shadow bytes into a freshly file-filled buffer before a user-space
+/// re-map. Returns true if any byte changed (caller then trusts the merged buf).
+///
+/// Bionic resolves R_AARCH64_IRELATIVE (IFUNC: memset/memcpy/...) very early via
+/// `sync_from_buffer` / guest `str` into the GOT page. A later `vm_map` of that
+/// page re-reads the PRISTINE ELF bytes where every IRELATIVE slot is still 0,
+/// clobbering the resolved pointer. Shadow bytes are always newer than file
+/// bytes, so where the shadow is non-zero it wins; file bytes fill the rest.
+fn merge_shadow_into_buf(buf: &mut [u8], shadow: &[u8]) -> bool {
+    let n = core::cmp::min(buf.len(), shadow.len());
+    if n != buf.len() || !shadow[..n].iter().any(|&b| b != 0) {
+        return false;
+    }
+    let mut merged = false;
+    for i in 0..n {
+        if shadow[i] != 0 && buf[i] != shadow[i] {
+            buf[i] = shadow[i];
+            merged = true;
+        }
+    }
+    merged
+}
+
 fn ensure_pages_for_write(mem: &mut crate::mem::Memory, addr: u64, len: u64) {
     if len == 0 { return }
     let start = (addr / GUEST_PAGE) * GUEST_PAGE;
@@ -691,7 +714,7 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
                 }
             }
         }
-        if let Some(bytes) = live {
+        if let Some(ref bytes) = live {
             static P: AtomicI32 = AtomicI32::new(0);
             if P.fetch_add(1, Ordering::SeqCst) < 12 {
                 let nz = bytes.iter().filter(|&&b| b != 0).count();
@@ -704,6 +727,45 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
             if need == buf.len() {
                 buf.copy_from_slice(&bytes[..need]);
                 got = len as isize;
+            }
+        }
+        // ---- IRELATIVE / early-reloc rescue: merge live shadow bytes on ANY
+        // user-space re-map (including writable prot=0x7) ----
+        // Bionic resolves R_AARCH64_IRELATIVE (IFUNC: memset/memcpy/...) very
+        // early, via `sync_from_buffer` or guest `str`, into the .got/.got.plt
+        // page. That page may then be re-mapped by a normal `vm_map` (e.g. the
+        // ELF segment mmap at prot=0x7) which re-reads the PRISTINE file bytes
+        // where every IRELATIVE slot is still 0 — clobbering the resolved
+        // pointer (observed: memset GOT slot cd18c8 reset to 0, `br x17` -> pc=0
+        // in RELRO). The RELRO-only preserve above misses this because the
+        // clobbering re-map is a *writable* mapping.
+        // Merge strategy: if the shadow page already exists and holds non-zero
+        // bytes, copy those non-zero bytes over buf (shadow wins where it has
+        // data, file bytes fill the rest). This is safe: shadow bytes are always
+        // newer than the pristine file (they come from sync_from_buffer / guest
+        // stores), and a first-time map has no shadow page so buf is untouched.
+        if live.is_none() && addr >= 0x7000_0000_0000 {
+            let already = match KERNEL_STATE.lock() {
+                Ok(st) => st.as_ref().map(|s| s.vm.mem.prot_at(addr).is_some()).unwrap_or(false),
+                Err(_) => false,
+            };
+            if already {
+                if let Ok(st) = KERNEL_STATE.lock() {
+                    if let Some(state) = st.as_ref() {
+                        if let Ok(bytes) = state.vm.mem.read(addr, len as usize) {
+                            if merge_shadow_into_buf(&mut buf, &bytes) {
+                                static Q: AtomicI32 = AtomicI32::new(0);
+                                if Q.fetch_add(1, Ordering::SeqCst) < 12 {
+                                    let s = 0x8c8usize.min(buf.len());
+                                    let e = (0x8c8usize + 8).min(buf.len());
+                                    eprintln!("[diag] IRELATIVE-MERGE addr={:#x} len={:#x} slot8c8={:02x?}",
+                                              addr, len, &buf[s..e]);
+                                }
+                                got = len as isize;
+                            }
+                        }
+                    }
+                }
             }
         }
         if got > 0 {
@@ -1715,6 +1777,34 @@ pub extern "C" fn graft_kernel_boot(kernel_path: *const c_char, rootfs_path: *co
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // IRELATIVE (IFUNC) GOT slots are resolved very early into the shadow page.
+    // A later writable vm_map re-reads pristine file bytes (slot still 0); the
+    // merge must keep the resolved non-zero pointer while letting file bytes
+    // fill shadow-zero positions.
+    #[test]
+    fn merge_shadow_presolves_irelative_got_slot() {
+        let mut buf = vec![0u8; 64];
+        let mut shadow = vec![0u8; 64];
+        // File bytes: a non-zero GOT[1] link_map at 0..8, slot at 0x8c8(=40 here) is 0.
+        buf[0..4].copy_from_slice(&[0x00, 0xe0, 0xff, 0x6f]);
+        // Shadow: linker resolved the IRELATIVE slot at index 40 to a code pointer.
+        shadow[40..48].copy_from_slice(&0x7fff_94bf_85c0u64.to_le_bytes());
+        assert!(merge_shadow_into_buf(&mut buf, &shadow));
+        assert_eq!(u64::from_le_bytes(buf[40..48].try_into().unwrap()), 0x7fff_94bf_85c0);
+        // File-only bytes survive (shadow was zero there).
+        assert_eq!(&buf[0..4], &[0x00, 0xe0, 0xff, 0x6f]);
+    }
+
+    #[test]
+    fn merge_shadow_noop_when_shadow_empty_or_length_mismatch() {
+        let mut buf = vec![0xAAu8; 16];
+        let shadow = vec![0u8; 16];
+        assert!(!merge_shadow_into_buf(&mut buf, &shadow), "all-zero shadow must not merge");
+        assert_eq!(buf, vec![0xAAu8; 16]);
+        let shadow_short = vec![1u8; 8];
+        assert!(!merge_shadow_into_buf(&mut buf, &shadow_short), "length mismatch must not merge");
+    }
 
     // The rescue path must carry the linker-written bytes (notably a non-zero
     // GOT slot) across an unmap: snapshot -> unmap -> re-map restores them.
