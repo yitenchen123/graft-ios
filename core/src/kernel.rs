@@ -882,6 +882,53 @@ fn store_regs(vm: &Vm, regs: &mut GuestRegisters, tls: *mut c_ulong, fp: *mut c_
     }
 }
 
+/// IRELATIVE (IFUNC) rescue table for the in-tree bionic linker64.
+///
+/// The GSI's linker64 has 16 `R_AARCH64_IRELATIVE` GOT slots (memset/memcpy/
+/// memmove/... IFUNC selectors). Bionic is supposed to resolve them very early
+/// by calling `base+addend` and storing the returned implementation address in
+/// each slot. In our software-interpreter environment that self-relocation step
+/// can be skipped, leaving the slots 0; the first PLT call through such a slot
+/// then does `ldr x17,[x16]; br x17` with x17==0 -> pc=0 (jump-to-zero).
+///
+/// Each entry is (GOT slot ELF offset, [candidate implementation ELF offsets]).
+/// The implementation offsets are what the resolver returns (decoded offline
+/// from the exact linker64 shipped in the GSI apex). Candidates from
+/// CPU-feature-dependent resolvers are listed in preference order; index 0 is
+/// the baseline implementation valid on the emulated core.
+const IRELATIVE_SLOTS: &[(u64, &[u64])] = &[
+    (0x1ab860, &[0xd2d00, 0xd2dc0]),
+    (0x1ab868, &[0xd2a80]),
+    (0x1ab870, &[0xd28c0, 0xd2980]),
+    (0x1ab878, &[0xd1e00]),
+    (0x1ab880, &[0xd1c00, 0xd1d00]),
+    (0x1ab888, &[0xd2f00]),
+    (0x1ab890, &[0xd3180, 0xd32c0]),
+    (0x1ab8a0, &[0xd2480]),
+    (0x1ab8b0, &[0xd30c0]),
+    (0x1ab8b8, &[0xd3c30, 0xd37cc]),
+    (0x1ab8c0, &[0xd3ae0, 0xd33c4]),
+    (0x1ab8c8, &[0xd25c0]), // memset — the observed jump-to-zero victim
+    (0x1ab8d0, &[0xd2740, 0xd2800]),
+    (0x1ab8d8, &[0xd2bc0]),
+];
+
+/// Given a zero-valued GOT slot VA observed at jump-to-zero, recover the
+/// `base + implementation` address. `slot_va - slot_elf_off` must be a
+/// page-aligned load base; this rejects unrelated zero slots.
+fn irelative_impl_for_slot(slot_va: u64) -> Option<(u64, u64)> {
+    for &(slot_off, impls) in IRELATIVE_SLOTS {
+        if let Some(base) = slot_va.checked_sub(slot_off) {
+            if base & 0xfff == 0 && base != 0 {
+                if let Some(&impl_off) = impls.first() {
+                    return Some((base + slot_off, base + impl_off));
+                }
+            }
+        }
+    }
+    None
+}
+
 fn fault_event(regs: &mut GuestRegisters, addr: u64, write: bool, exec: bool) -> i32 {
     regs.fault.address = addr;
     regs.fault.error_code = if write { FAULT_WRITE } else if exec { FAULT_EXECUTE } else { 0 };
@@ -955,20 +1002,27 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
             Ok(v) => v,
             Err(e) => {
                 let addr = match e { crate::mem::MemError::Unmapped(a) | crate::mem::MemError::PermissionDenied(a) | crate::mem::MemError::BadAlignment(a) => a, _ => pc };
+                let mut rescued = false;
                 {
                     static N: AtomicI32 = AtomicI32::new(0);
                     let n = N.fetch_add(1, Ordering::SeqCst);
                     if n < 40 {
                         eprintln!("[diag] FETCH-FAULT pc={:#x} addr={:#x} err={:?} is_user={} prot={:?}",
                                   pc, addr, e, regs.is_user, state.vm.mem.prot_at(addr));
-                        // Jump-to-zero (PLT/GOT indirect call target == 0):
-                        // dump lr and the volatile registers so the offending
-                        // `blr xN` / GOT slot can be located offline.
-                        if pc == 0 && regs.is_user != 0 {
-                            let c = &state.vm.cpu;
-                            let lr = c.x[30]; // AArch64 LR == X30
+                    }
+                    // Jump-to-zero (PLT/GOT indirect call target == 0):
+                    // IRELATIVE rescue + offline diagnostics.
+                    if pc == 0 && regs.is_user != 0 {
+                        let lr = state.vm.cpu.x[30];
+                        let sp = state.vm.cpu.sp;
+                        let x8 = state.vm.cpu.x[8];
+                        let x16 = state.vm.cpu.x[16];
+                        let x17 = state.vm.cpu.x[17];
+                        let x0 = state.vm.cpu.x[0];
+                        let x1 = state.vm.cpu.x[1];
+                        if n < 40 {
                             eprintln!("[diag] JMP0 lr={:#x} sp={:#x} x8={:#x} x16={:#x} x17={:#x} x0={:#x} x1={:#x}",
-                                      lr, c.sp, c.x[8], c.x[16], c.x[17], c.x[0], c.x[1]);
+                                      lr, sp, x8, x16, x17, x0, x1);
                             let base = lr.wrapping_sub(16);
                             let mut words = Vec::with_capacity(8);
                             for i in 0..8i64 {
@@ -979,17 +1033,35 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                             }
                             let hex: Vec<String> = words.iter().map(|w| format!("{:08x}", w)).collect();
                             eprintln!("[diag] JMP0-CODE at={:#x} words=[{}]", base, hex.join(", "));
-                            // GOT slot value in both the host backing (what a
-                            // kernel mprotect re-map would refill from) and the
-                            // interpreter shadow page (what the linker wrote).
-                            // x16 is the GOT slot address; x17 == [x16] == 0.
-                            let got = c.x[16];
-                            let shadow = state.vm.mem.read_u64(got).unwrap_or(0);
-                            let host = unsafe { std::ptr::read_volatile(got as *const u64) };
+                            let shadow = state.vm.mem.read_u64(x16).unwrap_or(0);
+                            let host = unsafe { std::ptr::read_volatile(x16 as *const u64) };
                             eprintln!("[diag] JMP0-GOT slot={:#x} shadow={:#x} host={:#x} prot={:?}",
-                                      got, shadow, host, state.vm.mem.prot_at(got));
+                                      x16, shadow, host, state.vm.mem.prot_at(x16));
+                        }
+                        // A zero GOT slot matching a known linker64 IFUNC slot
+                        // means the early self-relocation was skipped. Recover
+                        // base+impl, write it into shadow AND host backing, and
+                        // redirect pc to the resolved implementation. lr and
+                        // x0..x2 already hold the PLT call arguments.
+                        let shadow = state.vm.mem.read_u64(x16).unwrap_or(0);
+                        let host = unsafe { std::ptr::read_volatile(x16 as *const u64) };
+                        if shadow == 0 && host == 0 {
+                            if let Some((slot, imp)) = irelative_impl_for_slot(x16) {
+                                static R: AtomicI32 = AtomicI32::new(0);
+                                let _ = state.vm.mem.write_u64(slot, imp);
+                                unsafe { std::ptr::write_volatile(x16 as *mut u64, imp) };
+                                state.vm.cpu.pc = imp;
+                                state.vm.cpu.x[17] = imp;
+                                rescued = true;
+                                if R.fetch_add(1, Ordering::SeqCst) < 8 {
+                                    eprintln!("[diag] IRELATIVE-RESCUE slot={:#x} -> impl={:#x}", slot, imp);
+                                }
+                            }
                         }
                     }
+                }
+                if rescued {
+                    continue;
                 }
                 let ev = fault_event(regs, addr, false, true);
                 store_regs(&mut state.vm, regs, tls, fp_registers);
@@ -1777,6 +1849,23 @@ pub extern "C" fn graft_kernel_boot(kernel_path: *const c_char, rootfs_path: *co
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A jump-to-zero through a zero GOT slot that matches a known linker64
+    // IRELATIVE slot must resolve to base+impl; unrelated zero slots must not.
+    #[test]
+    fn irelative_slot_resolves_to_implementation() {
+        let base = 0x7fff_af6e_b000u64;
+        // memset slot 0x1ab8c8 -> impl 0xd25c0 (the observed victim).
+        let slot = base + 0x1ab8c8;
+        assert_eq!(irelative_impl_for_slot(slot), Some((slot, base + 0xd25c0)));
+        // Another IFUNC slot (memmove family).
+        let slot2 = base + 0x1ab8d8;
+        assert_eq!(irelative_impl_for_slot(slot2), Some((slot2, base + 0xd2bc0)));
+        // A zero slot that does not produce a page-aligned base is rejected.
+        assert_eq!(irelative_impl_for_slot(0x7fff_af89_68c9), None);
+        // A zero slot outside the table is rejected.
+        assert_eq!(irelative_impl_for_slot(base + 0x1ab500), None);
+    }
 
     // IRELATIVE (IFUNC) GOT slots are resolved very early into the shadow page.
     // A later writable vm_map re-reads pristine file bytes (slot still 0); the
