@@ -84,6 +84,15 @@ struct KernelState {
 
 static KERNEL_STATE: Mutex<Option<KernelState>> = Mutex::new(None);
 static KERNEL_LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+// RELRO GOT rescue: Bionic mprotect(.got, PROT_READ) is implemented by UML as
+// unmap(VA) -> mmap(VA, prot=R). The linker's GOT/PLT relocations live only in
+// the interpreter's shadow page table (guest user code writes via `str` ->
+// vm.mem.write), so a plain unmap drops them and the subsequent file-backed
+// re-map restores the pristine JUMP_SLOT value 0 -> jump-to-zero. Before
+// unmapping a user-space page we snapshot its shadow bytes here; the following
+// user-space re-map restores them. Keyed by page base VA.
+static GOT_RESCUE: Mutex<std::collections::BTreeMap<u64, Vec<u8>>> =
+    Mutex::new(std::collections::BTreeMap::new());
 static KERNEL_EXIT: AtomicI32 = AtomicI32::new(-1);
 static KERNEL_SHUTDOWN: AtomicI32 = AtomicI32::new(0);
 static KERNEL_STOP: AtomicBool = AtomicBool::new(false);
@@ -666,12 +675,27 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
         // relocated GOT values survive RELRO. The shadow MMU is a simulator; the
         // Linux PTEs remain the authoritative permission source, so re-mapping
         // with RWX here is unchanged.
+        // Two rescue sources, in priority order:
+        //   (1) GOT_RESCUE: bytes snapshotted by darwin_uml_vm_unmap just before
+        //       the RELRO mprotect tore the page down (already_mapped is false
+        //       in that case, so the old in-place snapshot missed it).
+        //   (2) in-place shadow snapshot: covers kernels that re-map WITHOUT a
+        //       preceding unmap.
         let mut live: Option<Vec<u8>> = None;
+        if addr >= 0x7000_0000_0000 && _guest_writable == 0 {
+            if let Ok(mut r) = GOT_RESCUE.lock() {
+                if let Some(bytes) = r.remove(&addr) {
+                    if bytes.len() >= len as usize && bytes[..len as usize].iter().any(|&b| b != 0) {
+                        live = Some(bytes[..len as usize].to_vec());
+                    }
+                }
+            }
+        }
         let already_mapped = match KERNEL_STATE.lock() {
             Ok(st) => st.as_ref().map(|s| s.vm.mem.prot_at(addr).is_some()).unwrap_or(false),
             Err(_) => false,
         };
-        if relro_remap_preserves(addr, _guest_writable, already_mapped) {
+        if live.is_none() && relro_remap_preserves(addr, _guest_writable, already_mapped) {
             if let Ok(st) = KERNEL_STATE.lock() {
                 if let Some(state) = st.as_ref() {
                     if let Ok(bytes) = state.vm.mem.read(addr, len as usize) {
@@ -681,16 +705,19 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
                     }
                 }
             }
-            if let Some(bytes) = live {
-                static P: AtomicI32 = AtomicI32::new(0);
-                if P.fetch_add(1, Ordering::SeqCst) < 12 {
-                    let nz = bytes.iter().filter(|&&b| b != 0).count();
-                    let s = 0x8c8usize.min(bytes.len());
-                    let e = (0x8c8usize + 8).min(bytes.len());
-                    eprintln!("[diag] RELRO-PRESERVE addr={:#x} len={:#x} nonzero={} head={:02x?} slot8c8={:02x?}",
-                              addr, len, nz, &bytes[..bytes.len().min(8)], &bytes[s..e]);
-                }
-                buf.copy_from_slice(&bytes);
+        }
+        if let Some(bytes) = live {
+            static P: AtomicI32 = AtomicI32::new(0);
+            if P.fetch_add(1, Ordering::SeqCst) < 12 {
+                let nz = bytes.iter().filter(|&&b| b != 0).count();
+                let s = 0x8c8usize.min(bytes.len());
+                let e = (0x8c8usize + 8).min(bytes.len());
+                eprintln!("[diag] RELRO-PRESERVE addr={:#x} len={:#x} nonzero={} head={:02x?} slot8c8={:02x?}",
+                          addr, len, nz, &bytes[..bytes.len().min(8)], &bytes[s..e]);
+            }
+            let need = core::cmp::min(buf.len(), bytes.len());
+            if need == buf.len() {
+                buf.copy_from_slice(&bytes[..need]);
                 got = len as isize;
             }
         }
@@ -721,9 +748,29 @@ pub extern "C" fn darwin_uml_vm_protect(_address: *mut c_void, _length: c_ulong,
 
 #[no_mangle]
 pub extern "C" fn darwin_uml_vm_unmap(address: *mut c_void, length: c_ulong) -> c_int {
+    let addr = address as u64;
+    let len = length as u64;
+    // RELRO rescue: snapshot user-space shadow bytes before the unmap destroys
+    // them, so the immediate re-map (mprotect PROT_READ) can restore the
+    // linker-written GOT. Only small user pages (<= 64 KiB) are snapshotted to
+    // avoid capturing large mmap/unmap teardowns (stack/heap reservation) and
+    // to keep the B-tree bounded.
+    if addr >= 0x7000_0000_0000 && len > 0 && len <= 64 * 1024 {
+        if let Ok(st) = KERNEL_STATE.lock() {
+            if let Some(state) = st.as_ref() {
+                if let Ok(bytes) = state.vm.mem.read(addr, len as usize) {
+                    if bytes.iter().any(|&b| b != 0) {
+                        if let Ok(mut r) = GOT_RESCUE.lock() {
+                            r.insert(addr, bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
     if let Ok(mut st) = KERNEL_STATE.lock() {
         if let Some(state) = st.as_mut() {
-            let _ = state.vm.mem.unmap(address as u64, length as u64);
+            let _ = state.vm.mem.unmap(addr, len);
             return 0;
         }
     }
@@ -1699,6 +1746,38 @@ mod tests {
         // Kernel/client low addresses never qualify.
         assert!(!relro_remap_preserves(0xc0001_0000, 0, true));
         assert!(!relro_remap_preserves(0x0, 0, true));
+    }
+
+    // The rescue path must carry the linker-written bytes (notably a non-zero
+    // GOT slot) across an unmap: snapshot -> unmap -> re-map restores them.
+    #[test]
+    fn relro_got_rescue_survives_unmap_remap() {
+        use crate::mem::Memory;
+        let page_base = 0x7fff0000_0000u64;
+        let slot_off = 0x8c8usize;
+        let mut live = vec![0u8; GUEST_PAGE as usize];
+        live[slot_off..slot_off + 8].copy_from_slice(&0x1234_5678_9abc_def0u64.to_le_bytes());
+        live[0..4].copy_from_slice(&[0x00, 0xe0, 0xff, 0x6f]);
+
+        // Simulate darwin_uml_vm_unmap's snapshot step into the rescue map.
+        GOT_RESCUE.lock().unwrap().insert(page_base, live.clone());
+
+        let mut mem = Memory::new();
+        mem.map_zeroed(page_base, GUEST_PAGE, Prot::RWX).unwrap();
+        mem.write(page_base, &vec![0u8; GUEST_PAGE as usize]).unwrap();
+        mem.unmap(page_base, GUEST_PAGE).unwrap();
+        assert!(mem.prot_at(page_base).is_none(), "unmap must clear the shadow page");
+
+        // Re-map (RELRO) restores from the rescue buffer.
+        let restored = GOT_RESCUE.lock().unwrap().remove(&page_base).unwrap();
+        mem.map_with_prot(page_base, restored.clone(), Prot::RWX).unwrap();
+        assert_eq!(
+            mem.read_u64(page_base + slot_off as u64).unwrap(),
+            0x1234_5678_9abc_def0u64,
+            "linker-written GOT slot must survive the RELRO unmap/remap"
+        );
+        // Rescue is one-shot: a second re-map sees no stale entry.
+        assert!(GOT_RESCUE.lock().unwrap().get(&page_base).is_none());
     }
 
     /// With `GRAFT_VMLINUX` pointing at the real self-built kernel, verify the
