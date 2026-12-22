@@ -93,6 +93,147 @@ static KERNEL_LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 // user-space re-map restores them. Keyed by page base VA.
 static GOT_RESCUE: Mutex<std::collections::BTreeMap<u64, Vec<u8>>> =
     Mutex::new(std::collections::BTreeMap::new());
+
+// ---- Version-independent IRELATIVE rescue -------------------------------
+// Bionic's self-relocation of the bootstrap linker64 does not run in the
+// interpreter, so its IRELATIVE (IFUNC) GOT slots stay 0. When guest code
+// later calls one of them through its PLT (`blr x17` with [x16]==0), we land
+// at pc==0. Instead of hard-coding slot->impl offsets (which change with every
+// GSI / linker64 build), recover the implementation from the guest memory
+// image itself:
+//   1. find the ELF64 ET_DYN header owning the zero slot (scan down page by
+//      page from the slot VA for `\x7fELF` + AArch64);
+//   2. parse PT_DYNAMIC -> DT_RELA / DT_RELASZ;
+//   3. find the RELA entry whose r_offset + base == slot and whose type is
+//      R_AARCH64_IRELATIVE (1032); its r_addend points at the resolver;
+//   4. statically decode the resolver's first `adr x0, #imm` (the default
+//      IFUNC implementation) and return base + that target.
+// Every offset is discovered at runtime from the running image, so this works
+// for old/bootstrap/runtime linker64 and any future GSI without a table.
+
+const DT_NULL: i64 = 0;
+const DT_RELA: i64 = 7;
+const DT_RELASZ: i64 = 8;
+const DT_RELAENT: i64 = 9;
+const PT_DYNAMIC: u32 = 2;
+const R_AARCH64_IRELATIVE: u32 = 1032;
+
+fn rd16(vm: &Vm, addr: u64) -> Option<u16> {
+    let b = vm.mem.read(addr, 2).ok()?;
+    Some(u16::from_le_bytes([b[0], b[1]]))
+}
+fn rd32(vm: &Vm, addr: u64) -> Option<u32> {
+    let b = vm.mem.read(addr, 4).ok()?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+fn rd64(vm: &Vm, addr: u64) -> Option<u64> {
+    let b = vm.mem.read(addr, 8).ok()?;
+    Some(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+}
+
+/// Scan down from `slot_va` (page-aligned) for an ELF64 little-endian ET_DYN
+/// AArch64 image header. Returns its base VA. Bounded to 8 MiB / 2048 pages.
+fn find_guest_elf_base(vm: &Vm, slot_va: u64) -> Option<u64> {
+    let mut cur = slot_va & !(GUEST_PAGE - 1);
+    for _ in 0..2048 {
+        if let Ok(h) = vm.mem.read(cur, 20) {
+            if h[0] == 0x7f && h[1] == b'E' && h[2] == b'L' && h[3] == b'F'
+                && h[4] == 2 && h[5] == 1            // ELFCLASS64, ELFDATA2LSB
+                && h[6] == 1                          // EV_CURRENT
+                && u16::from_le_bytes([h[16], h[17]]) == 3  // ET_DYN
+                && u16::from_le_bytes([h[18], h[19]]) == 183 // EM_AARCH64
+            {
+                return Some(cur);
+            }
+        }
+        if cur < GUEST_PAGE { break; }
+        cur -= GUEST_PAGE;
+    }
+    None
+}
+
+/// Decode an AArch64 `ADR X0, #imm` instruction and return the absolute target
+/// `pc + sign_extend(imm)`. Returns None for ADRP or a different destination.
+fn adr_x0_target(word: u32, pc: u64) -> Option<u64> {
+    // ADR: 0b0 immlo(2) 10000 immhi(19) Rd(5). ADRP has bit31 == 1.
+    if word & 0x8000_0000 != 0 { return None; }          // not ADR (ADRP/other)
+    if word & 0x1f00_0000 != 0x1000_0000 { return None; } // opcode 10000
+    if (word & 0x1f) != 0 { return None; }                // Rd must be X0
+    let immlo = ((word >> 29) & 0x3) as i64;
+    let immhi = ((word >> 5) & 0x7ffff) as i64;
+    let imm = ((immhi << 2) | immlo) as i64;
+    let imm = if imm & (1 << 20) != 0 { imm - (1 << 21) } else { imm };
+    Some(pc.wrapping_add(imm as u64))
+}
+
+/// Recover the IFUNC implementation address for a zero GOT slot by parsing the
+/// owning ELF image in guest memory. Fully version-independent.
+fn irelative_impl_from_guest(vm: &Vm, slot_va: u64) -> Option<u64> {
+    let base = find_guest_elf_base(vm, slot_va)?;
+    let phoff = rd64(vm, base + 0x20)?;
+    let phentsize = rd16(vm, base + 0x36)? as u64;
+    let phnum = rd16(vm, base + 0x38)? as u64;
+    if phentsize < 56 { return None; }
+
+    let mut rela_vaddr = 0u64;
+    let mut rela_size = 0u64;
+    let mut rela_ent = 24u64;
+    let mut found_dyn = false;
+    for i in 0..phnum {
+        let ph = base + phoff + i * phentsize;
+        let p_type = rd32(vm, ph)?;
+        if p_type != PT_DYNAMIC { continue; }
+        let p_vaddr = rd64(vm, ph + 0x10)?;
+        let p_filesz = rd64(vm, ph + 0x20)?;
+        found_dyn = true;
+        let mut d = base + p_vaddr;
+        let end = d + p_filesz;
+        while d + 16 <= end {
+            let tag = match rd64(vm, d) { Some(v) => v as i64, None => break };
+            let val = match rd64(vm, d + 8) { Some(v) => v, None => break };
+            match tag {
+                DT_NULL => break,
+                DT_RELA => rela_vaddr = val,
+                DT_RELASZ => rela_size = val,
+                DT_RELAENT => rela_ent = val,
+                _ => {}
+            }
+            d += 16;
+        }
+        break;
+    }
+    if !found_dyn || rela_vaddr == 0 || rela_size == 0 { return None; }
+    if rela_ent < 24 { rela_ent = 24; }
+
+    let target_off = slot_va.wrapping_sub(base);
+    let mut r = base + rela_vaddr;
+    let end = r + rela_size;
+    while r + 24 <= end {
+        let r_offset = match rd64(vm, r) { Some(v) => v, None => break };
+        let r_info = match rd64(vm, r + 8) { Some(v) => v, None => break };
+        let r_addend = match rd64(vm, r + 16) { Some(v) => v, None => break };
+        let r_type = (r_info & 0xffff_ffff) as u32;
+        if r_type == R_AARCH64_IRELATIVE && r_offset == target_off {
+            let resolver = base.wrapping_add(r_addend);
+            // Default IFUNC implementation: scan the first 32 instructions for
+            // the first `adr x0, #imm` (bionic resolvers: bti c; ldrb/tbnz;
+            // adr x0, impl; ret). Return its absolute target.
+            for i in 0..32u64 {
+                let pc = resolver + i * 4;
+                if let Some(w) = rd32(vm, pc) {
+                    if let Some(impl_va) = adr_x0_target(w, pc) {
+                        return Some(impl_va);
+                    }
+                    if w == 0xd65f_03c0 { break; } // ret before any adr x0
+                }
+            }
+            return None;
+        }
+        r += rela_ent;
+    }
+    None
+}
+
 static KERNEL_EXIT: AtomicI32 = AtomicI32::new(-1);
 static KERNEL_SHUTDOWN: AtomicI32 = AtomicI32::new(0);
 static KERNEL_STOP: AtomicBool = AtomicBool::new(false);
@@ -927,6 +1068,28 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                             eprintln!("[diag] JMP0-GOT slot={:#x} shadow={:#x} host={:#x} prot={:?}",
                                       got, shadow, host, state.vm.mem.prot_at(got));
                         }
+                    }
+                    // Version-independent IRELATIVE rescue: pc==0 in user code
+                    // means an IFUNC GOT slot was never relocated. Recover the
+                    // implementation from the running ELF image (no hard-coded
+                    // offsets), refill the slot, and resume at the impl.
+                    let slot = state.vm.cpu.x[16];
+                    let mut rescued = false;
+                    if let Some(impl_va) = irelative_impl_from_guest(&state.vm, slot) {
+                        let _ = state.vm.mem.write_u64(slot, impl_va);
+                        unsafe { std::ptr::write_volatile(slot as *mut u64, impl_va) };
+                        state.vm.cpu.pc = impl_va;
+                        state.vm.cpu.x[17] = impl_va;
+                        static R: AtomicI32 = AtomicI32::new(0);
+                        if R.fetch_add(1, Ordering::SeqCst) < 24 {
+                            eprintln!("[diag] IRELATIVE-RESCUE slot={:#x} impl={:#x} steps={}",
+                                      slot, impl_va, KERNEL_STEPS.load(Ordering::Relaxed));
+                        }
+                        rescued = true;
+                    }
+                    if rescued {
+                        KERNEL_STEPS.fetch_add(1, Ordering::Relaxed);
+                        continue;
                     }
                 }
                 let ev = fault_event(regs, addr, false, true);
@@ -1911,5 +2074,83 @@ mod tests {
         assert!(!insn_is_store(0xf8400020));
         // adrp x16 (0xd0000050 from the trace) is not a memory store
         assert!(!insn_is_store(0xd0000050));
+    }
+
+    /// Build a synthetic linker64 guest image in memory and verify the
+    /// version-independent IRELATIVE resolver recovers the impl address purely
+    /// from ELF metadata (no slot->impl table). This is the exact path JMP0
+    /// rescue takes on-device.
+    #[test]
+    fn irelative_impl_recovered_from_guest_elf() {
+        use crate::interp::Vm;
+        let base = 0x7000_0000_0000u64;
+        let mut vm = Vm::new();
+
+        // --- page 0: ELF64 ET_DYN AArch64 header + one program header ---
+        let mut p0 = vec![0u8; GUEST_PAGE as usize];
+        p0[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        p0[4] = 2; p0[5] = 1; p0[6] = 1;                 // class64, LSB, version
+        p0[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        p0[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+        p0[0x20..0x28].copy_from_slice(&0x40u64.to_le_bytes()); // e_phoff
+        p0[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());   // e_phentsize
+        p0[0x38..0x3a].copy_from_slice(&1u16.to_le_bytes());    // e_phnum
+        // PT_DYNAMIC program header @0x40: p_type=2, p_vaddr=0x2000, p_filesz=64
+        p0[0x40..0x44].copy_from_slice(&2u32.to_le_bytes());
+        p0[0x50..0x58].copy_from_slice(&0x2000u64.to_le_bytes());
+        p0[0x60..0x68].copy_from_slice(&64u64.to_le_bytes());
+        vm.mem.map_with_prot(base, p0, Prot::RX).unwrap();
+
+        // --- page 1: PT_DYNAMIC entries ---
+        let mut p1 = vec![0u8; GUEST_PAGE as usize];
+        let d = |idx: usize, tag: i64, val: u64, buf: &mut [u8]| {
+            let o = idx * 16;
+            buf[o..o+8].copy_from_slice(&(tag as u64).to_le_bytes());
+            buf[o+8..o+16].copy_from_slice(&val.to_le_bytes());
+        };
+        d(0, DT_RELA, 0x3000, &mut p1);
+        d(1, DT_RELASZ, 24, &mut p1);
+        d(2, DT_RELAENT, 24, &mut p1);
+        d(3, DT_NULL, 0, &mut p1);
+        vm.mem.map_with_prot(base + 0x2000, p1, Prot::RW).unwrap();
+
+        // --- page 2: RELA entry: r_offset=0x8c8, type=IRELATIVE, addend=0x4000 ---
+        let mut p2 = vec![0u8; GUEST_PAGE as usize];
+        p2[0..8].copy_from_slice(&0x8c8u64.to_le_bytes());
+        p2[8..16].copy_from_slice(&(R_AARCH64_IRELATIVE as u64).to_le_bytes());
+        p2[16..24].copy_from_slice(&0x4000u64.to_le_bytes());
+        vm.mem.map_with_prot(base + 0x3000, p2, Prot::RW).unwrap();
+
+        // --- page 3: resolver code @base+0x4000: `adr x0, #imm; ret` ---
+        // Use a real encoding from bootstrap memset resolver: 0x1006b160.
+        let resolver_pc = base + 0x4000;
+        let adr_word = 0x1006b160u32;
+        let expected = adr_x0_target(adr_word, resolver_pc).expect("adr x0 decodes");
+        let mut p3 = vec![0u8; GUEST_PAGE as usize];
+        p3[0..4].copy_from_slice(&adr_word.to_le_bytes());
+        p3[4..8].copy_from_slice(&0xd65f03c0u32.to_le_bytes()); // ret
+        vm.mem.map_with_prot(resolver_pc, p3, Prot::RX).unwrap();
+
+        // slot lives inside page 0 (already mapped, pristine zero) — the
+        // exact jump-to-zero condition.
+        let slot_va = base + 0x8c8;
+        assert_eq!(vm.mem.read_u64(slot_va).unwrap(), 0);
+
+        let got = irelative_impl_from_guest(&vm, slot_va).expect("resolver recovered");
+        assert_eq!(got, expected, "impl must be resolver + adr displacement");
+        // The displacement must be non-zero and point into the mapped image.
+        assert!(got != resolver_pc);
+    }
+
+    #[test]
+    fn adr_x0_decoding_matches_real_resolver() {
+        // Real bootstrap memset resolver: c8654: 1006b160 adr x0, 0xd5c80
+        let w = 0x1006b160u32;
+        let pc = 0xc8654u64;
+        assert_eq!(adr_x0_target(w, pc), Some(0xd5c80));
+        // ADRP (bit31 set) must be rejected.
+        assert_eq!(adr_x0_target(0x90000000 | (w & 0x7fffffff), pc), None);
+        // ADR with Rd != x0 must be rejected.
+        assert_eq!(adr_x0_target(w | 1, pc), None);
     }
 }
