@@ -137,9 +137,12 @@ jobs:
 
   native-exec:
     name: Native execution path (Apple Silicon, real RX page)
-    # Standard hosted macOS image: macos-15/xcode-27 leave this job queued
-    # until GitHub cancels it, and the boot probe does not need the app build
-    # (it compiles the core crate itself), so it does not wait for `core`.
+    # Serialise all macOS jobs: the free-account macOS runner concurrency is
+    # 1, so three jobs requesting macos-26 at once all sit queued until GitHub
+    # cancels them (observed repeatedly 2026-12-22). Chain them so only one
+    # macOS job runs at a time: core (probe + staticlib) -> ipa (deliverable)
+    # -> native-exec (extra validation, already covered by core's probe).
+    needs: ipa
     runs-on: macos-26
     # The real kernel main() probe intentionally never returns (UML scheduler
     # loop). The probe is now bounded by a SIGKILL watchdog, but keep a hard
