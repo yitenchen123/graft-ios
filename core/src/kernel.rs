@@ -1033,7 +1033,7 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
         let insn = match state.vm.mem.fetch_u32(pc) {
             Ok(v) => v,
             Err(e) => {
-                let addr = match e { crate::mem::MemError::Unmapped(a) | crate::mem::MemError::PermissionDenied(a) | crate::mem::MemError::BadAlignment(a) => a, _ => pc };
+                let mut addr = match e { crate::mem::MemError::Unmapped(a) | crate::mem::MemError::PermissionDenied(a) | crate::mem::MemError::BadAlignment(a) => a, _ => pc };
                 {
                     static N: AtomicI32 = AtomicI32::new(0);
                     let n = N.fetch_add(1, Ordering::SeqCst);
@@ -1069,23 +1069,34 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                                       got, shadow, host, state.vm.mem.prot_at(got));
                         }
                     }
-                    // Version-independent IRELATIVE rescue: pc==0 in user code
-                    // means an IFUNC GOT slot was never relocated. Recover the
-                    // implementation from the running ELF image (no hard-coded
-                    // offsets), refill the slot, and resume at the impl.
-                    let slot = state.vm.cpu.x[16];
+                    // Version-independent IRELATIVE rescue: ONLY fire at a
+                    // genuine jump-to-zero (pc==0 in user code). Refill the
+                    // IFUNC GOT slot from the running ELF, point pc at the impl,
+                    // then handle the impl page's mapping explicitly:
+                    //   * impl page already executable -> continue (execute it);
+                    //   * impl page not mapped -> fall through to fault_event()
+                    //     with addr redirected to impl, so the kernel demand-pages
+                    //     that page. Never `continue` on an unmapped impl — that
+                    //     bypasses fault_event() and loops forever (probe 24x).
                     let mut rescued = false;
-                    if let Some(impl_va) = irelative_impl_from_guest(&state.vm, slot) {
-                        let _ = state.vm.mem.write_u64(slot, impl_va);
-                        unsafe { std::ptr::write_volatile(slot as *mut u64, impl_va) };
-                        state.vm.cpu.pc = impl_va;
-                        state.vm.cpu.x[17] = impl_va;
-                        static R: AtomicI32 = AtomicI32::new(0);
-                        if R.fetch_add(1, Ordering::SeqCst) < 24 {
-                            eprintln!("[diag] IRELATIVE-RESCUE slot={:#x} impl={:#x} steps={}",
-                                      slot, impl_va, KERNEL_STEPS.load(Ordering::Relaxed));
+                    if pc == 0 && regs.is_user != 0 {
+                        let slot = state.vm.cpu.x[16];
+                        if let Some(impl_va) = irelative_impl_from_guest(&state.vm, slot) {
+                            let _ = state.vm.mem.write_u64(slot, impl_va);
+                            unsafe { std::ptr::write_volatile(slot as *mut u64, impl_va) };
+                            state.vm.cpu.pc = impl_va;
+                            state.vm.cpu.x[17] = impl_va;
+                            if state.vm.mem.fetch_u32(impl_va).is_ok() {
+                                rescued = true; // impl page mapped: execute now
+                            } else {
+                                addr = impl_va; // redirect fault to impl page
+                            }
+                            static R: AtomicI32 = AtomicI32::new(0);
+                            if R.fetch_add(1, Ordering::SeqCst) < 24 {
+                                eprintln!("[diag] IRELATIVE-RESCUE slot={:#x} impl={:#x} steps={} mapped={}",
+                                          slot, impl_va, KERNEL_STEPS.load(Ordering::Relaxed), rescued);
+                            }
                         }
-                        rescued = true;
                     }
                     if rescued {
                         KERNEL_STEPS.fetch_add(1, Ordering::Relaxed);
