@@ -36,6 +36,10 @@ const EVENT_FATAL: i32 = -1;
 
 const FAULT_WRITE: i32 = 2;
 const FAULT_EXECUTE: i32 = 16;
+// A guest user-space pc below this bound is not a legitimate mmap address
+// on Android (all ET_DYN images load at 0x7fff...). Such a value is a
+// link-time VA that missed its load base; see LINKVA-RESCUE below.
+const LINKVA_MAX: u64 = 0x1_0000_0000;
 // UML_ARM64_FAULT_PAGE (arch/arm64/um/shared/sysdep/faultinfo.h). UML's segv()
 // only demand-pages a fault when SEGV_IS_FIXABLE(fi) is true, i.e.
 // fi.trap_no == 14. The interpreter's fault_event must set trap_number to
@@ -1095,6 +1099,55 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                             if R.fetch_add(1, Ordering::SeqCst) < 24 {
                                 eprintln!("[diag] IRELATIVE-RESCUE slot={:#x} impl={:#x} steps={} mapped={}",
                                           slot, impl_va, KERNEL_STEPS.load(Ordering::Relaxed), rescued);
+                            }
+                        }
+                    }
+                    if rescued {
+                        KERNEL_STEPS.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    // Link-time-VA escape rescue.  After bionic's relocation
+                    // loop is skipped, some function pointers / return addresses
+                    // retain a link-time VA (e.g. 0x197a00) with NO load base
+                    // added.  Executing one lands pc far below the normal
+                    // 0x7fff... user mapping and faults as Unmapped.  The
+                    // correct VA is base + pc; infer `base` from LR (a live VA
+                    // in the same ELF) and redirect.  This is version-
+                    // independent: the ELF base is discovered from guest memory
+                    // at runtime, not hard-coded.
+                    if !rescued && regs.is_user != 0 && pc != 0 && pc < LINKVA_MAX {
+                        let lr = state.vm.cpu.x[30];
+                        if let Some(base) = find_guest_elf_base(&state.vm, lr) {
+                            let fixed = base.wrapping_add(pc);
+                            // Sanity: the redirected VA must be a plausible
+                            // user address and must be executable/mappable.
+                            if fixed > pc && fixed >= 0x7000_0000_0000 {
+                                // Guard against a rescue loop on the same bad
+                                // pc resolving to the same fixed target with
+                                // no forward progress: allow a bounded number
+                                // of rescues per (pc,base) pair.
+                                static LINKVA: std::sync::Mutex<std::collections::BTreeMap<u64, u32>> =
+                                    std::sync::Mutex::new(std::collections::BTreeMap::new());
+                                let key = pc;
+                                let mut allow = true;
+                                if let Ok(mut m) = LINKVA.lock() {
+                                    let c = m.entry(key).or_insert(0);
+                                    *c += 1;
+                                    if *c > 8 { allow = false; }
+                                }
+                                if allow {
+                                    state.vm.cpu.pc = fixed;
+                                    if state.vm.mem.fetch_u32(fixed).is_ok() {
+                                        rescued = true;
+                                    } else {
+                                        addr = fixed; // demand-page the redirected VA
+                                    }
+                                    static LV: AtomicI32 = AtomicI32::new(0);
+                                    if LV.fetch_add(1, Ordering::SeqCst) < 24 {
+                                        eprintln!("[diag] LINKVA-RESCUE pc={:#x} lr={:#x} base={:#x} fixed={:#x} steps={} mapped={}",
+                                                  pc, lr, base, fixed, KERNEL_STEPS.load(Ordering::Relaxed), rescued);
+                                    }
+                                }
                             }
                         }
                     }
@@ -2163,5 +2216,39 @@ mod tests {
         assert_eq!(adr_x0_target(0x90000000 | (w & 0x7fffffff), pc), None);
         // ADR with Rd != x0 must be rejected.
         assert_eq!(adr_x0_target(w | 1, pc), None);
+    }
+
+    /// A link-time VA left in pc (e.g. 0x197a00) must be recovered by locating
+    /// the owning ELF base from LR (a live VA in the same image) and adding it
+    /// back. This mirrors the live case: base=0x7fffb5ce9000, lr=...d4c58c
+    /// (offset 0x5c58c), bad pc=0x197a00 -> fixed=0x7fffb5e80a00.
+    #[test]
+    fn linkva_escape_recovered_from_lr() {
+        use crate::interp::Vm;
+        let base = 0x7000_0000_1000u64;
+        let mut vm = Vm::new();
+
+        // ELF64 ET_DYN AArch64 header at `base`.
+        let mut p0 = vec![0u8; GUEST_PAGE as usize];
+        p0[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        p0[4] = 2; p0[5] = 1; p0[6] = 1;
+        p0[16..18].copy_from_slice(&3u16.to_le_bytes());  // ET_DYN
+        p0[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+        vm.mem.map_with_prot(base, p0, Prot::RX).unwrap();
+
+        // LR is a live VA in the same image, a few pages above the header.
+        let lr = base + 0x5c58c;
+        let bad_pc = 0x197a00u64; // link-time VA, no load base
+
+        let found = find_guest_elf_base(&vm, lr).expect("base from lr");
+        assert_eq!(found, base, "must scan down from LR to the ELF header");
+
+        let fixed = found.wrapping_add(bad_pc);
+        assert_eq!(fixed, base + bad_pc);
+        assert!(fixed > bad_pc && fixed >= 0x7000_0000_0000,
+                "redirected VA must be a plausible user address");
+
+        // A bogus LR in unmapped low memory must not yield a base.
+        assert!(find_guest_elf_base(&vm, 0x197a00).is_none());
     }
 }
