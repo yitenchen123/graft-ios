@@ -1255,7 +1255,40 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                         }
                     }
                 }
-                let ev = fault_event(regs, addr, is_store, false);
+                // Data-link-time-VA escape rescue: a pointer loaded from an
+                // unrelocated GOT/data slot can hold a link-time VA (e.g.
+                // 0x1b2658 soinfo chain) that faults as Unmapped far below the
+                // normal 0x7fff... user mapping. This is the DATA-side sibling
+                // of the FETCH-side LINKVA-RESCUE. Redirect the access address
+                // to base + addr (base inferred from the current pc's owning
+                // ELF) so the kernel demand-pages the real location instead of
+                // delivering SIGSEGV to init. Keep the diagnostic addr above
+                // untouched so logs still show the original bad pointer.
+                let mut effective_addr = addr;
+                if regs.is_user != 0 && addr != 0 && addr < LINKVA_MAX && addr >= 0x1_0000 {
+                    if let Some(base) = find_guest_elf_base(&state.vm, pc) {
+                        let fixed = base.wrapping_add(addr);
+                        if fixed > addr && fixed >= 0x7000_0000_0000 {
+                            static DATA_LV: std::sync::Mutex<std::collections::BTreeMap<u64, u32>> =
+                                std::sync::Mutex::new(std::collections::BTreeMap::new());
+                            let mut allow = true;
+                            if let Ok(mut m) = DATA_LV.lock() {
+                                let c = m.entry(addr).or_insert(0);
+                                *c += 1;
+                                if *c > 8 { allow = false; }
+                            }
+                            if allow {
+                                effective_addr = fixed;
+                                static DLV: AtomicI32 = AtomicI32::new(0);
+                                if DLV.fetch_add(1, Ordering::SeqCst) < 24 {
+                                    eprintln!("[diag] DATA-LINKVA-RESCUE pc={:#x} addr={:#x} base={:#x} fixed={:#x} store={} steps={}",
+                                              pc, addr, base, fixed, is_store, KERNEL_STEPS.load(Ordering::Relaxed));
+                                }
+                            }
+                        }
+                    }
+                }
+                let ev = fault_event(regs, effective_addr, is_store, false);
                 store_regs(&mut state.vm, regs, tls, fp_registers);
                 return ev;
             }
