@@ -92,9 +92,19 @@ static KERNEL_LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 // unmap(VA) -> mmap(VA, prot=R). The linker's GOT/PLT relocations live only in
 // the interpreter's shadow page table (guest user code writes via `str` ->
 // vm.mem.write), so a plain unmap drops them and the subsequent file-backed
-// re-map restores the pristine JUMP_SLOT value 0 -> jump-to-zero. Before
-// unmapping a user-space page we snapshot its shadow bytes here; the following
-// user-space re-map restores them. Keyed by page base VA.
+// re-map restores the pristine JUMP_SLOT / RELR value (0 or a link-time VA with
+// no load base) -> jump-to-zero or SIGSEGV on a data pointer. Before unmapping
+// a user-space page we snapshot its shadow bytes here; the following user-space
+// re-map restores them.
+//
+// Keyed by GUEST_PAGE (4096) base VA, NOT by the raw unmap address: UML unmaps
+// at HOST_PAGE (16384) granularity while mprotect re-maps each 4096-byte guest
+// page separately. An exact-address key therefore misses every guest page
+// after the first inside a host page. Observed on linker64's .data.rel.ro+GOT:
+// 0x7fffa59d9000 hit its snapshot (nonzero=5643) but 0x7fffa59e2000 (same
+// 16 KiB host page tail) missed, losing all RELR relocations incl. 0x1ad558
+// (link-time VA 0x1b2668 -> __dl__GLOBAL__I_000101 SIGSEGV at 0x1b2658).
+// Per-guest-page keys make the restore alignment-independent.
 static GOT_RESCUE: Mutex<std::collections::BTreeMap<u64, Vec<u8>>> =
     Mutex::new(std::collections::BTreeMap::new());
 
@@ -811,11 +821,30 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
         //       preceding unmap.
         let mut live: Option<Vec<u8>> = None;
         if addr >= 0x7000_0000_0000 && _guest_writable == 0 {
+            // Per-guest-page restore: the re-map comes in 4096-byte guest pages
+            // while the preceding unmap was 16384-byte host-page aligned, so a
+            // single exact-address lookup misses pages after the first in the
+            // host page. Reassemble buf from every GUEST_PAGE snapshot in
+            // [addr, addr+len), consuming each one-shot entry.
             if let Ok(mut r) = GOT_RESCUE.lock() {
-                if let Some(bytes) = r.remove(&addr) {
-                    if bytes.len() >= len as usize && bytes[..len as usize].iter().any(|&b| b != 0) {
-                        live = Some(bytes[..len as usize].to_vec());
+                let mut page = addr;
+                let end = addr.saturating_add(len);
+                let mut merged = vec![0u8; len as usize];
+                let mut any = false;
+                while page < end {
+                    if let Some(bytes) = r.remove(&page) {
+                        let off = (page - addr) as usize;
+                        let n = core::cmp::min(bytes.len(), merged.len().saturating_sub(off));
+                        merged[off..off + n].copy_from_slice(&bytes[..n]);
+                        any = any || bytes[..n].iter().any(|&b| b != 0);
                     }
+                    page = match page.checked_add(GUEST_PAGE) {
+                        Some(p) => p,
+                        None => break,
+                    };
+                }
+                if any {
+                    live = Some(merged);
                 }
             }
         }
@@ -888,12 +917,24 @@ pub extern "C" fn darwin_uml_vm_unmap(address: *mut c_void, length: c_ulong) -> 
     if addr >= 0x7000_0000_0000 && len > 0 && len <= 64 * 1024 {
         if let Ok(st) = KERNEL_STATE.lock() {
             if let Some(state) = st.as_ref() {
-                if let Ok(bytes) = state.vm.mem.read(addr, len as usize) {
-                    if bytes.iter().any(|&b| b != 0) {
-                        if let Ok(mut r) = GOT_RESCUE.lock() {
-                            r.insert(addr, bytes);
+                // Snapshot per GUEST_PAGE (4096) keyed by page base, matching
+                // the per-page restore in darwin_uml_vm_map. A single bulk
+                // insert keyed by the raw unmap address (16384-aligned) is
+                // unreachable by the 4096-byte re-map for pages 2..4.
+                let mut page = addr;
+                let end = addr.saturating_add(len);
+                while page < end {
+                    if let Ok(bytes) = state.vm.mem.read(page, GUEST_PAGE as usize) {
+                        if bytes.iter().any(|&b| b != 0) {
+                            if let Ok(mut r) = GOT_RESCUE.lock() {
+                                r.insert(page, bytes);
+                            }
                         }
                     }
+                    page = match page.checked_add(GUEST_PAGE) {
+                        Some(p) => p,
+                        None => break,
+                    };
                 }
             }
         }
@@ -2006,6 +2047,55 @@ mod tests {
         );
         // Rescue is one-shot: a second re-map sees no stale entry.
         assert!(GOT_RESCUE.lock().unwrap().get(&page_base).is_none());
+    }
+
+    // The real bug: UML unmaps at HOST_PAGE (16384) granularity but mprotect
+    // re-maps each GUEST_PAGE (4096) separately. An exact-address rescue key
+    // misses pages 2..4 of the host page, so every RELR relocation on those
+    // pages reverts to a link-time VA (e.g. 0x1ad558 -> 0x1b2668) and init
+    // dies with SIGSEGV. Per-guest-page keys must let a 4096-byte re-map of
+    // the 3rd page recover its own relocated slot.
+    #[test]
+    fn relro_got_rescue_recovers_guest_page_inside_host_page() {
+        let host_base = 0x7fff0000_0000u64;
+        let host_len = 16384u64; // 4 guest pages
+        let target_page = host_base + 2 * GUEST_PAGE; // 3rd guest page
+        let slot_off = 0x558usize; // like .got 0x1ad558
+        let relocated = 0x7fff1234_5678u64; // base + link-time VA
+
+        let mut shadow = vec![0u8; host_len as usize];
+        let p = (target_page - host_base) as usize;
+        shadow[p + slot_off..p + slot_off + 8].copy_from_slice(&relocated.to_le_bytes());
+
+        // Snapshot per guest page (as darwin_uml_vm_unmap now does).
+        {
+            let mut r = GOT_RESCUE.lock().unwrap();
+            let mut page = host_base;
+            while page < host_base + host_len {
+                let off = (page - host_base) as usize;
+                let bytes = shadow[off..off + GUEST_PAGE as usize].to_vec();
+                if bytes.iter().any(|&b| b != 0) {
+                    r.insert(page, bytes);
+                }
+                page += GUEST_PAGE;
+            }
+        }
+        assert_eq!(GOT_RESCUE.lock().unwrap().len(), 1, "only the 3rd page has data");
+
+        // Re-map just the 3rd guest page (as darwin_uml_vm_map does).
+        let mut buf = vec![0u8; GUEST_PAGE as usize]; // pristine file bytes
+        {
+            let mut r = GOT_RESCUE.lock().unwrap();
+            if let Some(bytes) = r.remove(&target_page) {
+                buf.copy_from_slice(&bytes[..GUEST_PAGE as usize]);
+            }
+        }
+        assert_eq!(
+            u64::from_le_bytes(buf[slot_off..slot_off + 8].try_into().unwrap()),
+            relocated,
+            "RELR-relocated GOT slot on a non-first guest page must survive RELRO"
+        );
+        assert!(GOT_RESCUE.lock().unwrap().is_empty());
     }
 
     /// With `GRAFT_VMLINUX` pointing at the real self-built kernel, verify the
