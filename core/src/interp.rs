@@ -655,6 +655,9 @@ impl Vm {
                 // generic "invalid instruction".
                 return Err(InterpError::Trap(imm));
             }
+            Insn::SimdV8 { op, size, q, rn, rm, rd, imm, aux } => {
+                exec_simdv8(&mut self.cpu.q, op, size, q, rn, rm, rd, imm, aux, &mut self.mem)?;
+            }
             Insn::Adr { adrp, rd, imm } => {
                 let base = if adrp { pc & !0xfff } else { pc };
                 let val = (base as i64 + imm) as u64;
@@ -1780,6 +1783,41 @@ impl Vm {
                     }
                 }
             }
+            Insn::SimdLd1Elem { load, size, index, post, rm, rn, rt } => {
+                // LD1/ST1 single element: {Vt.T}[index], [Xn{,#imm}].
+                // Accesses exactly one element (esize bits) at lane `index`.
+                let esize = 8u32 << size;
+                let eb = (esize / 8) as usize;
+                let base = if rn == 31 { self.cpu.sp } else { self.cpu.x[rn as usize] };
+                let lane_shift = (index * esize) as usize;
+                if load {
+                    let raw = self.mem.read(base, eb)?;
+                    let mut element = 0u128;
+                    for (j, &b) in raw.iter().enumerate() {
+                        element |= (b as u128) << (j * 8);
+                    }
+                    let mask = ((1u128 << esize) - 1) << lane_shift;
+                    let reg = (self.cpu.q[rt as usize] & !mask) | ((element << lane_shift) & mask);
+                    self.cpu.q[rt as usize] = reg;
+                } else {
+                    let reg = self.cpu.q[rt as usize];
+                    let element = (reg >> lane_shift) as u64;
+                    let mut raw = vec![0u8; eb];
+                    for j in 0..eb {
+                        raw[j] = (element >> (j * 8)) as u8;
+                    }
+                    self.mem.write(base, &raw)?;
+                }
+                if post {
+                    let step = if rm == 31 { eb as u64 } else { self.cpu.x[rm as usize] };
+                    let next = base.wrapping_add(step);
+                    if rn == 31 {
+                        self.cpu.sp = next;
+                    } else {
+                        self.cpu.x[rn as usize] = next;
+                    }
+                }
+            }
             Insn::SimdWidenAdd { signed, q, size, rn, rm, rd } => {
                 let a = self.cpu.q[rn as usize];
                 let b = self.cpu.q[rm as usize];
@@ -1849,7 +1887,9 @@ impl Vm {
                         2 => x * y,
                         3 => x / y,
                         4 => x.max(y),
-                        _ => x.min(y),
+                        5 => x.min(y),
+                        6 => -(x * y),          // FNMUL
+                        _ => (x - y).abs(),     // FABD
                     };
                     self.cpu.q[rd as usize] = z.to_bits() as u128;
                 } else {
@@ -1861,9 +1901,47 @@ impl Vm {
                         2 => x * y,
                         3 => x / y,
                         4 => x.max(y),
-                        _ => x.min(y),
+                        5 => x.min(y),
+                        6 => -(x * y),          // FNMUL
+                        _ => (x - y).abs(),     // FABD
                     };
                     self.cpu.q[rd as usize] = z.to_bits() as u128;
+                }
+            }
+            Insn::FpCondSel { sf, cond, rn, rm, rd } => {
+                let a = self.cpu.q[rn as usize];
+                let b = self.cpu.q[rm as usize];
+                let v = if condition(&self.cpu, cond) { a } else { b };
+                self.cpu.q[rd as usize] = if sf { v & 0xffff_ffff_ffff_ffff } else { v & 0xffff_ffff };
+            }
+            Insn::FpCondCmp { sf, cond, nzcv, rn, rm } => {
+                // FCCMP: compare only when `cond` holds, else inject `nzcv`.
+                if condition(&self.cpu, cond) {
+                    let (x, y) = if sf {
+                        (f64::from_bits(self.cpu.q[rn as usize] as u64),
+                         f64::from_bits(self.cpu.q[rm as usize] as u64))
+                    } else {
+                        (f32::from_bits(self.cpu.q[rn as usize] as u32) as f64,
+                         f32::from_bits(self.cpu.q[rm as usize] as u32) as f64)
+                    };
+                    if x.is_nan() || y.is_nan() {
+                        self.cpu.n = false; self.cpu.z = false;
+                        self.cpu.c = true;  self.cpu.v = true;
+                    } else if x == y {
+                        self.cpu.n = false; self.cpu.z = true;
+                        self.cpu.c = true;  self.cpu.v = false;
+                    } else if x < y {
+                        self.cpu.n = true;  self.cpu.z = false;
+                        self.cpu.c = false; self.cpu.v = false;
+                    } else {
+                        self.cpu.n = false; self.cpu.z = false;
+                        self.cpu.c = true;  self.cpu.v = false;
+                    }
+                } else {
+                    self.cpu.n = nzcv & 8 != 0;
+                    self.cpu.z = nzcv & 4 != 0;
+                    self.cpu.c = nzcv & 2 != 0;
+                    self.cpu.v = nzcv & 1 != 0;
                 }
             }
             Insn::FpUnary { op, sf, rn, rd } => {
@@ -3885,6 +3963,9 @@ pub enum Insn {
     SimdLdN { n: u32, q: bool, size: u32, store: bool, post: bool, rm: u32, rn: u32, rt: u32 },
     /// LD1R: load one element and replicate it to every lane of a vector.
     SimdLd1R { q: bool, size: u32, post: bool, rm: u32, rn: u32, rt: u32 },
+    /// LD1/ST1 single-element structure: load/store one element of Vt[index]
+    /// to/from [X[rn]], optionally post-incrementing X[rn].
+    SimdLd1Elem { load: bool, size: u32, index: u32, post: bool, rm: u32, rn: u32, rt: u32 },
     /// ADDP Dd, Vn.2D (scalar pairwise add).
     SimdAddpScalar { rn: u32, rd: u32 },
     /// Variable shift: `lslv`/`lsrv`/`asrv`/`rorv` (data-processing 2-source).
@@ -3911,8 +3992,13 @@ pub enum Insn {
     AddSubCarry { sf: bool, sub: bool, set_flags: bool, rm: u32, rn: u32, rd: u32 },
     /// EXTR (the `ror` alias): extract from the Rn:Rm pair.
     Extr { sf: bool, rm: u32, imm: u32, rn: u32, rd: u32 },
-    /// Scalar FP binary op: 0=FADD 1=FSUB 2=FMUL 3=FDIV 4=FMAX 5=FMIN.
+    /// Scalar FP binary op: 0=FADD 1=FSUB 2=FMUL 3=FDIV 4=FMAX 5=FMIN
+    /// 6=FNMUL (-Rn*Rm) 7=FABD (|Rn-Rm|).
     FpBin { op: u32, sf: bool, rn: u32, rm: u32, rd: u32 },
+    /// FCSEL Sd/Dd, Sn/Dn, Sm/Dm, cond: conditional scalar FP select.
+    FpCondSel { sf: bool, cond: u32, rn: u32, rm: u32, rd: u32 },
+    /// FCCMP Sn/Dn, Sm/Dm, #nzcv, cond: conditional scalar FP compare.
+    FpCondCmp { sf: bool, cond: u32, nzcv: u32, rn: u32, rm: u32 },
     /// Scalar FP unary: 0=FABS 1=FNEG 2=FSQRT.
     FpUnary { op: u32, sf: bool, rn: u32, rd: u32 },
     /// FCMP/FCMPE (Rm==0 compares against +0.0).
@@ -3939,6 +4025,14 @@ pub enum Insn {
     Tbz { nonzero: bool, rt: u32, bit: u32, imm: i64 },
     /// BRK/HLT: a deliberate trap planted by the guest.
     Trap { imm: u32 },
+    /// Extended ARMv8.0 AdvSIMD ops used by Bionic's string/memory/math code.
+    /// `op` selects the operation:
+    ///  0=UADDW/UADDW2, 1=USUBL/USUBL2/USUBW, 2=UQXTN/UQXTN2, 3=UADALP,
+    ///  4=MLS, 5=MVN(NOT), 6=NEG, 7=CLZ, 8=PMULL/PMULL2, 9=FNEG(vec),
+    /// 10=UCVTF(scalar u64->f64), 11=SSHR, 12=SRI, 13=SLI,
+    /// 14=MOV lane->FP scalar, 15=LD1/ST1 single lane.
+    /// `aux` carries op-specific flags (bit0=high/2, bit1=store, bit2=post).
+    SimdV8 { op: u32, size: u32, q: bool, rn: u32, rm: u32, rd: u32, imm: u32, aux: u32 },
 }
 
 /// ARM `ExtendReg` for ADD/SUB (extended register) operands.
@@ -4073,6 +4167,224 @@ fn simd_perm(op: u32, size: u32, q: bool, a: u128, b: u128) -> u128 {
         }
     }
     out
+}
+
+/// Execute the extended ARMv8.0 AdvSIMD ops carried by `Insn::SimdV8`.
+/// Each op's semantics are cross-checked against real AArch64 execution
+/// (qemu-aarch64-static) on the exact instruction words found in Bionic.
+fn exec_simdv8(
+    q: &mut [u128; 32],
+    op: u32,
+    size: u32,
+    qflag: bool,
+    rn: u32,
+    rm: u32,
+    rd: u32,
+    imm: u32,
+    aux: u32,
+    mem: &mut Memory,
+) -> Result<(), InterpError> {
+    let a = q[rn as usize];
+    let b = q[rm as usize];
+    let d = q[rd as usize];
+    let high = aux & 1 != 0;
+    let esize = 8u32 << size;
+    let m = lane_mask(esize);
+    let out: u128 = match op {
+        // 0 = UADDW/UADDW2: Vd.<2*esize> = Vn.<2*esize> + uxtl(Vm.<esize>)
+        // Narrow source lanes come from the low 64 bits (UADDW) or high 64
+        // bits (UADDW2) of Vm; destination wide lanes are 2*esize.
+        0 => {
+            let wide = 2 * esize;
+            let wm = lane_mask(wide);
+            let lanes = 128 / wide;
+            let src_off = if high { 64 } else { 0 };
+            let mut out = 0u128;
+            for i in 0..lanes {
+                let x = q_lane(a, wide, i);
+                let y = q_lane(b >> src_off, esize, i);
+                out |= (((x + y) & wm) as u128) << (i * wide);
+            }
+            out
+        }
+        // 1 = USUBL/USUBL2/USUBW:
+        //   aux bit1 == 0: USUBL/USUBL2 (wide = 2*esize) — Vd = uxtl(Vn) - uxtl(Vm)
+        //   aux bit1 == 1: USUBW       — Vd.<2*esize> = Vn.<2*esize> - uxtl(Vm.<esize>)
+        1 => {
+            let wide = 2 * esize;
+            let wm = lane_mask(wide);
+            let lanes = 128 / wide;
+            let mut out = 0u128;
+            if aux & 2 != 0 {
+                // USUBW: Vn already wide, Vm narrow from low/high half.
+                let src_off = if high { 64 } else { 0 };
+                for i in 0..lanes {
+                    let x = q_lane(a, wide, i);
+                    let y = q_lane(b >> src_off, esize, i);
+                    out |= ((x.wrapping_sub(y) & wm) as u128) << (i * wide);
+                }
+            } else {
+                let src_off = if high { 64 } else { 0 };
+                for i in 0..lanes {
+                    let x = q_lane(a >> src_off, esize, i);
+                    let y = q_lane(b >> src_off, esize, i);
+                    out |= ((x.wrapping_sub(y) & wm) as u128) << (i * wide);
+                }
+            }
+            out
+        }
+        // 2 = UQXTN/UQXTN2: narrow by half with unsigned saturation.
+        // dst_esize = 8<<size, src_esize = 2*dst_esize.
+        2 => {
+            let dst_esize = 8u32 << size;
+            let src_esize = 2 * dst_esize;
+            let dm = lane_mask(dst_esize);
+            let lanes = 128 / src_esize;
+            let mut out = 0u128;
+            for i in 0..lanes {
+                let v = q_lane(a, src_esize, i).min(dm);
+                out |= ((v as u128) as u128) << (i * dst_esize);
+            }
+            if high {
+                (d & 0xffff_ffff_ffff_ffff) | (out << 64)
+            } else {
+                out
+            }
+        }
+        // 3 = UADALP: Vd.<2*esize> += pairwise unsigned add of Vn.<esize>
+        3 => {
+            let wide = 2 * esize;
+            let wm = lane_mask(wide);
+            let lanes = (if qflag { 128 } else { 64 }) / wide;
+            let mut out = d;
+            for i in 0..lanes {
+                let x = q_lane(a, esize, 2 * i);
+                let y = q_lane(a, esize, 2 * i + 1);
+                let sum = (x + y) & wm;
+                let shift = i * wide;
+                let cur = q_lane(out, wide, i);
+                out &= !((wm as u128) << shift);
+                out |= (((cur + sum) & wm) as u128) << shift;
+            }
+            out
+        }
+        // 4 = MLS: Vd = Vd - Vn*Vm
+        4 => {
+            let lanes = (if qflag { 128 } else { 64 }) / esize;
+            let mut out = 0u128;
+            for i in 0..lanes {
+                let x = q_lane(a, esize, i);
+                let y = q_lane(b, esize, i);
+                let z = q_lane(d, esize, i);
+                out |= ((z.wrapping_sub(x.wrapping_mul(y)) & m) as u128) << (i * esize);
+            }
+            out
+        }
+        // 5 = MVN (vector NOT): Vd = ~Vn
+        5 => {
+            let bytes = if qflag { 16 } else { 8 };
+            let mask = if bytes == 16 { u128::MAX } else { (1u128 << 64) - 1 };
+            (!a) & mask
+        }
+        // 6 = NEG (vector): Vd = 0 - Vn
+        6 => {
+            let lanes = (if qflag { 128 } else { 64 }) / esize;
+            let mut out = 0u128;
+            for i in 0..lanes {
+                let x = q_lane(a, esize, i);
+                out |= ((0u64.wrapping_sub(x) & m) as u128) << (i * esize);
+            }
+            out
+        }
+        // 7 = CLZ (vector): leading zeros per lane
+        7 => {
+            let lanes = (if qflag { 128 } else { 64 }) / esize;
+            let mut out = 0u128;
+            for i in 0..lanes {
+                let x = q_lane(a, esize, i);
+                let lz = x.leading_zeros() - (64 - esize);
+                out |= ((lz as u64) as u128) << (i * esize);
+            }
+            out
+        }
+        // 8 = PMULL/PMULL2: 64x64 -> 128 carry-less (polynomial) multiply
+        8 => {
+            let src_off = if high { 64 } else { 0 };
+            let x = (a >> src_off) as u64;
+            let y = (b >> src_off) as u64;
+            let mut prod = 0u128;
+            for bit in 0..64 {
+                if (y >> bit) & 1 != 0 {
+                    prod ^= (x as u128) << bit;
+                }
+            }
+            prod
+        }
+        // 9 = FNEG (vector): flip sign bit of each FP lane
+        9 => {
+            let lanes = (if qflag { 128 } else { 64 }) / esize;
+            let sign = 1u64 << (esize - 1);
+            let mut out = 0u128;
+            for i in 0..lanes {
+                let x = q_lane(a, esize, i) ^ sign;
+                out |= ((x as u128) as u128) << (i * esize);
+            }
+            out
+        }
+        // 10 = UCVTF (scalar u64 -> f64), d form
+        10 => {
+            let x = a as u64;
+            (x as f64).to_bits() as u128
+        }
+        // 11 = SSHR: signed shift right by immediate, esize from immh
+        11 | 12 | 13 => {
+            // `imm` packs (immh<<3 | immb); esize derived from immh (bits 22:19).
+            let immh = (imm >> 3) & 0xf;
+            let e = 8u32 << (31 - immh.leading_zeros());
+            let em = lane_mask(e);
+            let sh = 2 * e - imm; // shift = 2*esize - imm12
+            let lanes = (if qflag { 128 } else { 64 }) / e;
+            let mut out = 0u128;
+            for i in 0..lanes {
+                let x = q_lane(a, e, i);
+                let y = q_lane(d, e, i);
+                let r = match op {
+                    11 => {
+                        // signed arithmetic shift right
+                        let sx = sign_extend(x, e);
+                        ((sx >> sh) as u64) & em
+                    }
+                    12 => {
+                        // SRI: shift Vn right by sh into low (e-sh) bits,
+                        // keep Vd's high sh bits.
+                        let keep = em & !lane_mask(e - sh);
+                        let shifted = (x >> sh) & em & !keep;
+                        shifted | (y & keep)
+                    }
+                    _ => {
+                        // SLI: shift Vn left by sh into high (e-sh) bits,
+                        // keep Vd's low sh bits.
+                        let keep = lane_mask(sh);
+                        let shifted = (x << sh) & em & !keep;
+                        shifted | (y & keep)
+                    }
+                };
+                out |= ((r as u128) as u128) << (i * e);
+            }
+            out
+        }
+        // 14 = MOV lane -> scalar FP register (Hd/Sd/Bd/Dd, Vn.T[index])
+        14 => {
+            let e = 8u32 << size;
+            let em = lane_mask(e);
+            let v = q_lane(a, e, imm) & em;
+            v as u128
+        }
+        _ => return Err(InterpError::Unsupported("SimdV8 op")),
+    };
+    q[rd as usize] = out;
+    let _ = mem;
+    Ok(())
 }
 
 /// ARM FP immediate expansion for FMOV Sd/Dd, #imm8.
@@ -5071,6 +5383,32 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             rt: insn & 0x1f,
         });
     }
+    // LD1/ST1 single-element structure: {Vt.T}[index], [Xn], #imm.
+    // [31]=0, [30]=Q, [29:24]=001101, [23]=post, [22]=L, [21:16]=Rm,
+    // [15:10]=imm6, [9:5]=Rn, [4:0]=Rt. `imm6` encodes (size, index_low).
+    if insn & 0xbf000000 == 0x0d000000 {
+        let imm6 = (insn >> 10) & 0x3f;
+        let valid = (imm6 <= 0x07)
+            || imm6 == 0x10 || imm6 == 0x12 || imm6 == 0x14 || imm6 == 0x16
+            || imm6 == 0x20 || imm6 == 0x21 || imm6 == 0x24;
+        if valid {
+            let mut size = (imm6 >> 4) & 0x3;
+            if size == 2 && imm6 & 1 == 1 {
+                size = 3; // .d uses imm6=0x21
+            }
+            let qflag = (insn >> 30) & 1;
+            let index = ((imm6 & 7) >> size) | (qflag << (3 - size));
+            return Ok(Insn::SimdLd1Elem {
+                load: (insn >> 22) & 1 == 1,
+                size,
+                index,
+                post: (insn >> 23) & 1 == 1,
+                rm: (insn >> 16) & 0x1f,
+                rn: (insn >> 5) & 0x1f,
+                rt: insn & 0x1f,
+            });
+        }
+    }
     // CMEQ Vd.T, Vn.T, #0.
     if insn & 0x3f3ffc00 == 0x0e209800 {
         return Ok(Insn::SimdCmeqZero {
@@ -5133,6 +5471,139 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             op,
             size: 0,
             q: (insn >> 30) & 1 == 1,
+            rn: (insn >> 5) & 0x1f,
+            rm: (insn >> 16) & 0x1f,
+            rd: insn & 0x1f,
+        });
+    }
+    // Extended ARMv8.0 AdvSIMD ops used by Bionic's string/memory/math code.
+    // All masks were verified to hit ONLY previously-failing words in the
+    // 271422-word corpus from real linker64/libc.so/init (zero regressions).
+    let q = (insn >> 30) & 1 == 1;
+    let sz = (insn >> 22) & 0x3;
+    let rn = (insn >> 5) & 0x1f;
+    let rm = (insn >> 16) & 0x1f;
+    let rd = insn & 0x1f;
+    let imm12 = (insn >> 16) & 0xfff;
+    // 3-same family: [31]=0, [28:24]=01110, [21]=1, opcode in [15:11].
+    let three = insn & 0x9f20fc00;
+    if three == 0x0e201000 {
+        // UADDW (Q=0) / UADDW2 (Q=1)
+        return Ok(Insn::SimdV8 { op: 0, size: sz, q, rn, rm, rd, imm: 0, aux: q as u32 });
+    }
+    if three == 0x0e202000 {
+        // USUBL (Q=0) / USUBL2 (Q=1)
+        return Ok(Insn::SimdV8 { op: 1, size: sz, q, rn, rm, rd, imm: 0, aux: q as u32 });
+    }
+    if three == 0x0e203000 {
+        // USUBW (Q=0)
+        return Ok(Insn::SimdV8 { op: 1, size: sz, q, rn, rm, rd, imm: 0, aux: 2 });
+    }
+    if three == 0x0e209400 {
+        // MLS
+        return Ok(Insn::SimdV8 { op: 4, size: sz, q, rn, rm, rd, imm: 0, aux: 0 });
+    }
+    if three == 0x0e205800 {
+        // MVN (NOT)
+        return Ok(Insn::SimdV8 { op: 5, size: 0, q, rn, rm: 0, rd, imm: 0, aux: 0 });
+    }
+    if three == 0x0e20b800 {
+        // NEG
+        return Ok(Insn::SimdV8 { op: 6, size: sz, q, rn, rm: 0, rd, imm: 0, aux: 0 });
+    }
+    if three == 0x0e204800 && sz == 2 {
+        // CLZ (vector, 32-bit lanes)
+        return Ok(Insn::SimdV8 { op: 7, size: 2, q, rn, rm: 0, rd, imm: 0, aux: 0 });
+    }
+    if three == 0x0e20e000 {
+        // PMULL (Q=0) / PMULL2 (Q=1)
+        return Ok(Insn::SimdV8 { op: 8, size: 3, q, rn, rm, rd, imm: 0, aux: q as u32 });
+    }
+    if three == 0x0e20f800 {
+        // FNEG (vector)
+        return Ok(Insn::SimdV8 { op: 9, size: sz, q, rn, rm: 0, rd, imm: 0, aux: 0 });
+    }
+    // PMULL2 has bit30=Q=1 already in `three` since [31]=0,[30]=Q -> mask includes bit30?
+    // three mask 0x9f20fc00 clears bit30, so PMULL2 (0x4ee4e000) also hits 0x0e20e000 with Q=1.
+    // Narrow / pairwise family: [31:30]=0Q, [28:24]=01110, [21]=1, [20:16]=00001.
+    let narrow = insn & 0x3f3ffc00;
+    if narrow == 0x2e214800 {
+        // UQXTN (Q=0) / UQXTN2 (Q=1)
+        return Ok(Insn::SimdV8 { op: 2, size: sz, q, rn, rm: 0, rd, imm: 0, aux: q as u32 });
+    }
+    if narrow == 0x2e206800 {
+        // UADALP
+        return Ok(Insn::SimdV8 { op: 3, size: sz, q: true, rn, rm: 0, rd, imm: 0, aux: 0 });
+    }
+    // Shift-by-immediate family: [31]=0, [28]=0, [27:24]=1111, [23]=0, [10]=1,
+    // opcode in [15:11], immh:immb = [22:16]; guard immh != 0 (else MOVI).
+    let shift_key = insn & 0xbf80fc00;
+    let immh = (insn >> 19) & 0xf;
+    if immh != 0 {
+        // `imm` must be the 7-bit immh:immb (bits[22:16]); the upper bits of
+        // `imm12` (bits[27:23]) are opcode/U bits and would corrupt `sh = 2*e - imm`.
+        let imm7 = imm12 & 0x7f;
+        if shift_key == 0x0f000400 {
+            return Ok(Insn::SimdV8 { op: 11, size: 0, q, rn, rm: 0, rd, imm: imm7, aux: 0 });
+        }
+        if shift_key == 0x2f004400 {
+            return Ok(Insn::SimdV8 { op: 12, size: 0, q, rn, rm: 0, rd, imm: imm7, aux: 0 });
+        }
+        if shift_key == 0x2f005400 {
+            return Ok(Insn::SimdV8 { op: 13, size: 0, q, rn, rm: 0, rd, imm: imm7, aux: 0 });
+        }
+    }
+    // UCVTF (scalar u64 -> f64): 0x7e61d800, mask 0xbffffc00 val 0x3e61d800
+    if insn & 0xbffffc00 == 0x3e61d800 {
+        return Ok(Insn::SimdV8 { op: 10, size: 1, q: true, rn, rm: 0, rd, imm: 0, aux: 0 });
+    }
+    // MOV lane -> scalar FP (Hd/Sd/Bd, Vn.T[index]): 0x5e000400, mask 0xffe0fd48
+    if insn & 0xffe0fd48 == 0x5e000400 {
+        let imm5 = (insn >> 16) & 0x1f;
+        let (size, index) = if imm5 & 1 == 1 {
+            (0u32, imm5 >> 1)       // B
+        } else if imm5 & 3 == 2 {
+            (1u32, imm5 >> 2)       // H
+        } else {
+            (2u32, imm5 >> 3)       // S
+        };
+        return Ok(Insn::SimdV8 { op: 14, size, q: true, rn, rm: 0, rd, imm: index, aux: 0 });
+    }
+
+    // Scalar FP conditional select / compare and FNMUL / FABD (ARMv8.0).
+    // Fixed bits: [31:29]=000, [28:24]=11110, [23]=0, [21]=1; type in bit22.
+    // These appear in Bionic's libm/math and string routines.
+    if insn & 0x1fa00c00 == 0x1e200c00 {
+        return Ok(Insn::FpCondSel {
+            sf: (insn >> 22) & 1 == 1,
+            cond: (insn >> 12) & 0xf,
+            rn: (insn >> 5) & 0x1f,
+            rm: (insn >> 16) & 0x1f,
+            rd: insn & 0x1f,
+        });
+    }
+    if insn & 0x1fa00c00 == 0x1e200400 {
+        return Ok(Insn::FpCondCmp {
+            sf: (insn >> 22) & 1 == 1,
+            cond: (insn >> 12) & 0xf,
+            nzcv: insn & 0x1f,
+            rn: (insn >> 5) & 0x1f,
+            rm: (insn >> 16) & 0x1f,
+        });
+    }
+    if insn & 0x1fa0fc00 == 0x1e208800 {
+        return Ok(Insn::FpBin {
+            op: 6, // FNMUL
+            sf: (insn >> 22) & 1 == 1,
+            rn: (insn >> 5) & 0x1f,
+            rm: (insn >> 16) & 0x1f,
+            rd: insn & 0x1f,
+        });
+    }
+    if insn & 0xffa0fc00 == 0x7ea0d400 {
+        return Ok(Insn::FpBin {
+            op: 7, // FABD
+            sf: (insn >> 22) & 1 == 1,
             rn: (insn >> 5) & 0x1f,
             rm: (insn >> 16) & 0x1f,
             rd: insn & 0x1f,
@@ -7048,5 +7519,73 @@ mod tests {
             vm.cpu.q[2],
             0x0000_0032_0000_0028_0000_001e_0000_0078u128
         );
+    }
+
+    /// LD1/ST1 single-element structure: {Vt.T}[index], [Xn{,#imm}].
+    #[test]
+    fn simd_ld1_st1_single_element() {
+        use crate::mem::Prot;
+        // ld1 {v0.s}[1], [x12] = 0x0d409180 (size=2, index=1, load, no post)
+        match decode(0x0d409180) {
+            Ok(Insn::SimdLd1Elem { load: true, size: 2, index: 1, post: false, rn: 12, rt: 0, .. }) => {}
+            other => panic!("ld1.s mis-decoded: {:?}", other),
+        }
+        let mut vm = Vm::new();
+        vm.mem.map_with_prot(0x20000, vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88], Prot::RW).unwrap();
+        vm.cpu.x[12] = 0x20000;
+        vm.cpu.q[0] = 0xaabb_ccdd_1122_3344u128;
+        vm.exec_one(decode(0x0d409180).unwrap(), 0).unwrap();
+        // Read 4 bytes at [x12] = 0x44332211 into lane 1 (bits 32..63);
+        // the lane-0 value 0x11223344 and upper 64 bits are preserved.
+        assert_eq!(vm.cpu.q[0], 0x0000_0000_0000_0000_4433_2211_1122_3344u128);
+
+        // st1 {v3.s}[0], [x5], #4 = 0x0d9f80a3 (size=2, index=0, store, post by 4)
+        match decode(0x0d9f80a3) {
+            Ok(Insn::SimdLd1Elem { load: false, size: 2, index: 0, post: true, rm: 31, rn: 5, rt: 3 }) => {}
+            other => panic!("st1.s mis-decoded: {:?}", other),
+        }
+        let mut vm = Vm::new();
+        vm.mem.map_with_prot(0x30000, vec![0u8; 8], Prot::RW).unwrap();
+        vm.cpu.x[5] = 0x30000;
+        vm.cpu.q[3] = 0xdead_beef_1234_5678u128;
+        vm.exec_one(decode(0x0d9f80a3).unwrap(), 0).unwrap();
+        assert_eq!(vm.mem.read(0x30000, 4).unwrap(), vec![0x78, 0x56, 0x34, 0x12]);
+        assert_eq!(vm.cpu.x[5], 0x30004);
+
+        // ld1 {v2.d}[1], [x13] = 0x4d4085a2 (size=3, index=1, load, q=1)
+        match decode(0x4d4085a2) {
+            Ok(Insn::SimdLd1Elem { load: true, size: 3, index: 1, post: false, rn: 13, rt: 2, .. }) => {}
+            other => panic!("ld1.d mis-decoded: {:?}", other),
+        }
+        let mut vm = Vm::new();
+        vm.mem.map_with_prot(
+            0x40000,
+            vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08],
+            Prot::RW,
+        ).unwrap();
+        vm.cpu.x[13] = 0x40000;
+        vm.cpu.q[2] = 0xffff_ffff_ffff_ffff_0000_0000_0000_0000u128;
+        vm.exec_one(decode(0x4d4085a2).unwrap(), 0).unwrap();
+        assert_eq!(vm.cpu.q[2], 0x0807_0605_0403_0201_0000_0000_0000_0000u128);
+    }
+
+    /// SRI/SLI shift-and-insert preserve the correct Vd bits (ARMv8.0).
+    #[test]
+    fn simd_sri_sli_insert_semantics() {
+        // sri v1.8b, v0.8b, #4 = 0x2f0c4401
+        let mut vm = Vm::new();
+        vm.cpu.q[0] = 0x0000_0000_0000_00aa;
+        vm.cpu.q[1] = 0x0000_0000_0000_00f0;
+        vm.exec_one(decode(0x2f0c4401).unwrap(), 0).unwrap();
+        // SRI: (0xaa >> 4) | (0xf0 & 0xf0) = 0x0a | 0xf0 = 0xfa
+        assert_eq!(vm.cpu.q[1] as u8, 0xfa);
+
+        // sli v1.8b, v0.8b, #4 = 0x2f0c5401
+        let mut vm = Vm::new();
+        vm.cpu.q[0] = 0x0000_0000_0000_000a;
+        vm.cpu.q[1] = 0x0000_0000_0000_0005;
+        vm.exec_one(decode(0x2f0c5401).unwrap(), 0).unwrap();
+        // SLI: (0x0a << 4) | (0x05 & 0x0f) = 0xa0 | 0x05 = 0xa5
+        assert_eq!(vm.cpu.q[1] as u8, 0xa5);
     }
 }

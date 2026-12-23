@@ -2017,11 +2017,19 @@ pub extern "C" fn graft_kernel_boot(kernel_path: *const c_char, rootfs_path: *co
 mod tests {
     use super::*;
 
+    // GOT_RESCUE is a process-global map; these two tests both operate on the
+    // same page range and would otherwise race under parallel `cargo test`,
+    // poisoning each other's assertions (and the mutex on panic). Serialize
+    // them and clear the global before each.
+    static RELRO_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     // The rescue path must carry the linker-written bytes (notably a non-zero
     // GOT slot) across an unmap: snapshot -> unmap -> re-map restores them.
     #[test]
     fn relro_got_rescue_survives_unmap_remap() {
         use crate::mem::Memory;
+        let _g = RELRO_TEST_LOCK.lock().unwrap();
+        GOT_RESCUE.lock().unwrap().clear();
         let page_base = 0x7fff0000_0000u64;
         let slot_off = 0x8c8usize;
         let mut live = vec![0u8; GUEST_PAGE as usize];
@@ -2057,6 +2065,8 @@ mod tests {
     // the 3rd page recover its own relocated slot.
     #[test]
     fn relro_got_rescue_recovers_guest_page_inside_host_page() {
+        let _g = RELRO_TEST_LOCK.lock().unwrap();
+        GOT_RESCUE.lock().unwrap().clear();
         let host_base = 0x7fff0000_0000u64;
         let host_len = 16384u64; // 4 guest pages
         let target_page = host_base + 2 * GUEST_PAGE; // 3rd guest page
