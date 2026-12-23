@@ -17,7 +17,7 @@ use std::time::Duration;
 // When the guest stops taking timer interrupts the kernel cannot report where
 // it is, so sample the host CPU instead: walk this task's Mach threads and
 // read the arm64 register state of whichever one is executing kernel code.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
 mod mach_sample {
     #[repr(C)]
     pub struct ArmThreadState64 {
@@ -254,14 +254,20 @@ fn scan_guest_ram_for_erofs(base: u64, len: u64) {
 fn replay_ubd_read(sym: u64) {
     extern "C" {
         fn pread(fd: i32, buf: *mut u8, n: usize, off: i64) -> isize;
-        fn __error() -> *mut i32;
         fn dlsym(handle: *mut std::ffi::c_void, sym: *const i8) -> *mut std::ffi::c_void;
     }
+    #[cfg(target_vendor = "apple")]
+    extern "C" { fn __error() -> *mut i32; }
+    #[cfg(not(target_vendor = "apple"))]
+    extern "C" { fn __errno_location() -> *mut i32; }
     let mut buf = vec![0x5au8; 4096];
     let resolved = unsafe { dlsym(std::ptr::null_mut(), b"pread\0".as_ptr() as *const i8) };
     eprintln!("[wd] dlsym(\"pread\")={:#x}", resolved as usize);
     let n_libc = unsafe { pread(8, buf.as_mut_ptr(), buf.len(), 0) };
-    let err_libc = unsafe { *__error() };
+    let err_libc = unsafe {
+        #[cfg(target_vendor = "apple")] { *__error() }
+        #[cfg(not(target_vendor = "apple"))] { *__errno_location() }
+    };
     let magic_libc = u32::from_le_bytes([buf[1024], buf[1025], buf[1026], buf[1027]]);
     eprintln!("[wd] libc pread fd=8 n={} errno={} magic@1024={:#x}", n_libc, err_libc, magic_libc);
 
@@ -282,11 +288,19 @@ fn main() {
     // and left for that CPU's next checkpoint, which a kernel-side spin never
     // reaches. Keep the probe's own threads (and the ones it spawns) out of
     // the way; the carrier installs its own mask.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
     unsafe {
         extern "C" { fn pthread_sigmask(how: i32, set: *const u32, old: *mut u32) -> i32; }
         let mask: u32 = 1 << (14 - 1); // Darwin sigset_t is a u32; SIGALRM is 14
         pthread_sigmask(1 /* SIG_BLOCK */, &mask, std::ptr::null_mut());
+    }
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    unsafe {
+        extern "C" { fn pthread_sigmask(how: i32, set: *const u8, old: *mut u8) -> i32; }
+        // Linux sigset_t is 128 bytes; SIGALRM is 14 on both platforms.
+        let mut mask = [0u8; 128];
+        mask[(14 - 1) / 8] |= 1 << ((14 - 1) % 8);
+        pthread_sigmask(1 /* SIG_BLOCK */, mask.as_ptr(), std::ptr::null_mut());
     }
 
     // Locate the kernel: explicit arg > GRAFT_VMLINUX env > known CI paths.
@@ -389,6 +403,7 @@ fn main() {
                     if let (Some(fs), Ok(root)) = (os_file_size, std::env::var("GRAFT_ROOTFS")) {
                         probe_os_file_size(fs, &root);
                     }
+                    #[cfg(target_vendor = "apple")]
                     mach_sample::sample(0xc0000_0000, 0xc0200_0000);
                     if let Some(at) = log_buf {
                         let raw = unsafe { std::slice::from_raw_parts(at as *const u8, 0x20000) };
