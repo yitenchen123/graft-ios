@@ -1081,6 +1081,21 @@ fn store_regs(vm: &Vm, regs: &mut GuestRegisters, tls: *mut c_ulong, fp: *mut c_
     }
 }
 
+fn diag_cstr(mem: &crate::mem::Memory, addr: u64, max: usize) -> String {
+    let mut s = String::new();
+    for i in 0..max {
+        match mem.read(addr.wrapping_add(i as u64), 1) {
+            Ok(b) => {
+                let c = b[0];
+                if c == 0 { break }
+                if (0x20..0x7f).contains(&c) { s.push(c as char) } else { s.push('.') }
+            }
+            Err(_) => { s.push_str("<unmapped>"); break }
+        }
+    }
+    s
+}
+
 fn fault_event(regs: &mut GuestRegisters, addr: u64, write: bool, exec: bool) -> i32 {
     regs.fault.address = addr;
     regs.fault.error_code = if write { FAULT_WRITE } else if exec { FAULT_EXECUTE } else { 0 };
@@ -1295,10 +1310,25 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                         let n = N.fetch_add(1, Ordering::SeqCst);
                         if n < 400 {
                             let x = &state.vm.cpu.x;
+                            let nr = x[8] as i64;
+                            let extra = match nr {
+                                // openat/newfstatat/faccessat/readlinkat: path in a1
+                                56 | 79 | 48 | 78 => diag_cstr(&state.vm.mem, x[1], 200),
+                                // write: buffer description
+                                64 => diag_cstr(&state.vm.mem, x[1], (x[2] as usize).min(200)),
+                                // execve: path in a0
+                                221 => diag_cstr(&state.vm.mem, x[0], 200),
+                                _ => String::new(),
+                            };
                             SYSCALL_PENDING.store(n, Ordering::SeqCst);
                             SYSCALL_PENDING_NR.store(x[8], Ordering::SeqCst);
-                            eprintln!("[diag] SYSCALL n={} nr={} a0={:#x} a1={:#x} a2={:#x} a3={:#x} a4={:#x} a5={:#x} pc={:#x} lr={:#x}",
-                                      n, x[8] as i64, x[0], x[1], x[2], x[3], x[4], x[5], pc, x[30]);
+                            if extra.is_empty() {
+                                eprintln!("[diag] SYSCALL n={} nr={} a0={:#x} a1={:#x} a2={:#x} a3={:#x} pc={:#x} lr={:#x}",
+                                          n, nr, x[0], x[1], x[2], x[3], pc, x[30]);
+                            } else {
+                                eprintln!("[diag] SYSCALL n={} nr={} a0={:#x} a1={:#x} a2={:#x} a3={:#x} pc={:#x} lr={:#x} str=\"{}\"",
+                                          n, nr, x[0], x[1], x[2], x[3], pc, x[30], extra);
+                            }
                         }
                     }
                 }
