@@ -108,6 +108,13 @@ static KERNEL_LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 static GOT_RESCUE: Mutex<std::collections::BTreeMap<u64, Vec<u8>>> =
     Mutex::new(std::collections::BTreeMap::new());
 
+/// Host shadow VA (4 KiB quarter) -> guest physical offset it backs. Used by
+/// `darwin_uml_vm_drop` to publish dirty quarters written through kernel-space
+/// vmap/kmap aliases (EROFS decompression, io_uring/bvec copies) back into the
+/// authoritative guest-RAM direct map at UML_PHYSMEM_BASE + phys.
+static SHADOW_PHYS: Mutex<std::collections::BTreeMap<u64, u64>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
 // ---- Version-independent IRELATIVE rescue -------------------------------
 // Bionic's self-relocation of the bootstrap linker64 does not run in the
 // interpreter, so its IRELATIVE (IFUNC) GOT slots stay 0. When guest code
@@ -526,7 +533,32 @@ pub extern "C" fn darwin_uml_vm_flush_generation(_gen: c_ulong) -> c_int { 0 }
 #[no_mangle]
 pub extern "C" fn darwin_uml_vm_activate(_gen: c_ulong) -> c_int { 0 }
 #[no_mangle]
-pub extern "C" fn darwin_uml_vm_drop(_addr: *mut c_void, _len: c_ulong) -> c_int { 0 }
+pub extern "C" fn darwin_uml_vm_drop(addr: *mut c_void, len: c_ulong) -> c_int {
+    let start = addr as u64;
+    let end = start.saturating_add(len as u64);
+    let base = UML_PHYSMEM_BASE.load(Ordering::Relaxed);
+    if base == 0 || end <= start { return 0 }
+    let Ok(mut map) = SHADOW_PHYS.lock() else { return 0 };
+    let mut page = start & !0xfff;
+    while page < end {
+        if let Some(phys) = map.remove(&page) {
+            let dst = (base + phys) as *mut c_void;
+            let mut src_res = 0u8;
+            let mut dst_res = 0u8;
+            if unsafe { mincore(page as *mut c_void, 4096, &mut src_res) } == 0
+                && src_res & 1 != 0
+                && unsafe { mincore(dst, 4096, &mut dst_res) } == 0
+                && dst_res & 1 != 0
+            {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(page as *const u8, dst as *mut u8, 4096);
+                }
+            }
+        }
+        page = match page.checked_add(4096) { Some(p) => p, None => break };
+    }
+    0
+}
 #[no_mangle]
 pub extern "C" fn darwin_uml_vm_flush_generation_code(_gen: c_ulong, _addr: c_ulong, _len: c_ulong) -> c_int { 0 }
 #[no_mangle]
@@ -717,6 +749,20 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
     // pieces and MAP_FIXED each one; the result is one contiguous RWX range.
     // Guest RAM is anonymous (never MAP_SHARED) so there is no file EOF to
     // SIGBUS on when the kernel touches the iomem tail.
+    // Preserve the untouched quarters of a 16 KiB host page when the kernel
+    // re-maps a single 4 KiB init_mm PTE slot into it: MAP_FIXED|MAP_ANON
+    // otherwise wipes the other three live quarters.
+    let saved_host_page: Option<(usize, Vec<u8>)> =
+        if addr < 0x7000_0000_0000 && span <= page {
+            let mut res = 0u8;
+            if unsafe { mincore(aligned as *mut c_void, page, &mut res) } == 0 && res & 1 != 0 {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(aligned as *const u8, page).to_vec()
+                };
+                Some((aligned, bytes))
+            } else { None }
+        } else { None };
+
     const CHUNK: usize = 32 * 1024 * 1024;
     let mut off = 0usize;
     let mut all_ok = true;
@@ -743,6 +789,14 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
               aligned, span, page, off, all_ok);
     if !all_ok { return -1 }
 
+    if let Some((base_addr, saved)) = saved_host_page {
+        let lo = (addr as usize).saturating_sub(base_addr);
+        let hi = lo.saturating_add(len as usize).min(saved.len());
+        let dst = unsafe { std::slice::from_raw_parts_mut(base_addr as *mut u8, saved.len()) };
+        if lo > 0 { dst[..lo].copy_from_slice(&saved[..lo]); }
+        if hi < saved.len() { dst[hi..].copy_from_slice(&saved[hi..]); }
+    }
+
     // One-shot proof: paging_init() writes empty_zero_page at end-1page and
     // that exact access keeps faulting. Probe the tail page HERE, from Rust,
     // so the log states unambiguously whether the host mapping covers it.
@@ -759,9 +813,11 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
 
     // Fill from the backing mem_fd when it is small (boot data, stub pages).
     // Large guest-RAM maps are left zero-filled (macOS faults pages in lazily).
-    if fd >= 0 && len <= 16 * 1024 * 1024 {
+    if len <= 16 * 1024 * 1024 && (fd >= 0 || addr < 0x7000_0000_0000) {
         let mut buf = vec![0u8; len as usize];
-        let mut got = unsafe { pread(fd, buf.as_mut_ptr() as *mut c_void, buf.len(), offset as i64) };
+        let mut got = if fd >= 0 {
+            unsafe { pread(fd, buf.as_mut_ptr() as *mut c_void, buf.len(), offset as i64) }
+        } else { -1 };
 
         // ROOT CAUSE of the /init SIGILL (insn=0x0) and the later PLT/GOT
         // jump-to-zero: guest RAM is MAP_ANON, so demand-paged ELF pages
@@ -773,7 +829,7 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
         // (addr >= 0x7000_0000_0000); only adopt bytes that are non-zero so
         // a genuinely zero backing page never clobbers content already
         // written by sync_from_buffer (e.g. the initial stack).
-        if got <= 0 && addr >= 0x7000_0000_0000 {
+        if got <= 0 || buf.iter().all(|&b| b == 0) {
             let base = UML_PHYSMEM_BASE.load(Ordering::Relaxed);
             if base != 0 && offset < 0x8_0000_0000_0000 {
                 let host = (base + offset) as *const u8;
@@ -790,6 +846,20 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
                         buf.copy_from_slice(&mirror);
                         got = buf.len() as isize;
                     }
+                }
+            }
+        }
+        // Track kernel-space shadow quarters so darwin_uml_vm_drop can publish
+        // writes made through vmap/kmap aliases back to the direct physmap.
+        if addr < 0x7000_0000_0000 && UML_PHYSMEM_BASE.load(Ordering::Relaxed) != 0
+            && offset < 0x8_0000_0000_0000
+        {
+            if let Ok(mut map) = SHADOW_PHYS.lock() {
+                let mut q = addr & !0xfff;
+                let end = addr.saturating_add(len);
+                while q < end {
+                    map.insert(q, offset.saturating_add(q - addr));
+                    q = match q.checked_add(4096) { Some(p) => p, None => break };
                 }
             }
         }
