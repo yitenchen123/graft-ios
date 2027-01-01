@@ -17,6 +17,9 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 static SYSCALL_PENDING: AtomicI32 = AtomicI32::new(-1);
 static SYSCALL_PENDING_NR: AtomicU64 = AtomicU64::new(0);
 static SYSCALL_PENDING_A1: AtomicU64 = AtomicU64::new(0);
+// Ring of the most recent guest BL/BLR call sites and targets, dumped when
+// libc++abi terminates so the C++ exception throw site can be identified.
+static BL_RING: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 use std::sync::Mutex;
 
 // MAP_ANON is 0x1000 on Darwin (iOS/macOS) but 0x20 on Linux. Select by
@@ -1239,7 +1242,7 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
         static M: AtomicI32 = AtomicI32::new(0);
         if regs.is_user != 0 {
             let pending = SYSCALL_PENDING.swap(-1, Ordering::SeqCst);
-            if pending >= 0 && M.fetch_add(1, Ordering::SeqCst) < 2000 {
+            if pending >= 0 && M.fetch_add(1, Ordering::SeqCst) < 4000 {
                 let nr = SYSCALL_PENDING_NR.load(Ordering::SeqCst) as i64;
                 eprintln!("[diag] SYSRET n={} nr={} x0={:#x}",
                           pending, nr, regs.x[0]);
@@ -1274,7 +1277,23 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
         }
         let pc = state.vm.cpu.pc;
         let insn = match state.vm.mem.fetch_u32(pc) {
-            Ok(v) => v,
+            Ok(insn) => {
+                // Record direct/indirect calls to pinpoint the throw site of a
+                // C++ exception without instrumenting guest binaries.
+                let target = if insn & 0xfc000000 == 0x94000000 {
+                    let imm = ((insn as i32) << 6) >> 6;
+                    Some(pc.wrapping_add((imm as i64 * 4) as u64))
+                } else if insn & 0xfffffc1f == 0xd63f0000 {
+                    Some(state.vm.cpu.x[((insn >> 5) & 31) as usize])
+                } else { None };
+                if let Some(t) = target {
+                    if let Ok(mut ring) = BL_RING.lock() {
+                        if ring.len() >= 400 { ring.drain(..160); }
+                        ring.push((pc, t));
+                    }
+                }
+                insn
+            },
             Err(e) => {
                 let mut addr = match e { crate::mem::MemError::Unmapped(a) | crate::mem::MemError::PermissionDenied(a) | crate::mem::MemError::BadAlignment(a) => a, _ => pc };
                 {
@@ -1406,7 +1425,7 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                     static N: AtomicI32 = AtomicI32::new(0);
                     if regs.is_user != 0 {
                         let n = N.fetch_add(1, Ordering::SeqCst);
-                        if n < 2000 {
+                        if n < 4000 {
                             let x = &state.vm.cpu.x;
                             let nr = x[8] as i64;
                             let extra = match nr {
@@ -1415,7 +1434,7 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                                 // write: buffer description
                                 64 => diag_cstr(&state.vm.mem, x[1], (x[2] as usize).min(200)),
                                 // writev: concatenate iovec buffers
-                                66 => diag_iov(&state.vm.mem, x[1], x[2] as usize, 200),
+                                66 => diag_iov(&state.vm.mem, x[1], x[2] as usize, 400),
                                 // execve: path in a0
                                 221 => diag_cstr(&state.vm.mem, x[0], 200),
                                 _ => String::new(),
@@ -1429,6 +1448,15 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                             } else {
                                 eprintln!("[diag] SYSCALL n={} nr={} a0={:#x} a1={:#x} a2={:#x} a3={:#x} a4={:#x} a5={:#x} pc={:#x} lr={:#x} str=\"{}\"",
                                           n, nr, x[0], x[1], x[2], x[3], x[4], x[5], pc, x[30], extra);
+                                if extra.contains("libc++abi: terminating") || extra.contains("Fatal signal") {
+                                    if let Ok(ring) = BL_RING.lock() {
+                                        eprintln!("[diag] CALL-RING len={} (last {} BL/BLR before fatal)",
+                                                  ring.len(), ring.len());
+                                        for (i, &(from, to)) in ring.iter().enumerate() {
+                                            eprintln!("[diag] CALL {:03}: {:#x} -> {:#x}", i, from, to);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
