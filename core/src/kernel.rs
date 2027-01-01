@@ -575,8 +575,51 @@ pub extern "C" fn darwin_uml_vm_invalidate_code_frame(_gen: c_ulong, _addr: c_ul
 pub extern "C" fn darwin_uml_vm_invalidate_code_frames(_fd: c_int, _off: u64, _len: u64) -> c_int { 0 }
 #[no_mangle]
 pub extern "C" fn darwin_uml_vm_sync_from_backing(_addr: c_ulong) -> c_int { 0 }
+/// Publish the interpreter's user-space shadow page for `addr` into the guest
+/// physical page `off` before the kernel touches it through its own alias.
+///
+/// The interpreter executes guest EL0 code against `vm.mem` (4 KiB shadow
+/// pages), while the guest kernel's uaccess reads/writes the same user address
+/// through `page_address(page)` = `UML_PHYSMEM_BASE + phys`. A store from
+/// interpreted code only updates the shadow, so without this publish the
+/// kernel sees stale physical bytes: `copy_from_user()` of a pathname the
+/// linker just built on its stack read the old stack content and openat()
+/// returned -ENOENT for files that exist. uaccess.c calls this bridge function
+/// from maybe_map() with (user VA, physmem fd, guest phys offset) right before
+/// every copy_from_user/copy_to_user.
 #[no_mangle]
-pub extern "C" fn darwin_uml_vm_discard_if_stale(_addr: c_ulong, _fd: c_int, _off: u64) -> c_int { 0 }
+pub extern "C" fn darwin_uml_vm_discard_if_stale(addr: c_ulong, fd: c_int, off: u64) -> c_int {
+    if fd < 0 { return 0; }
+    let base = UML_PHYSMEM_BASE.load(Ordering::Relaxed);
+    if base == 0 || off >= 0x8_0000_0000 { return 0; }
+    let va = (addr as u64) & !0xfff;
+    if va < 0x7000_0000_0000 { return 0; }
+    let bytes = {
+        let Ok(st) = KERNEL_STATE.lock() else { return 0 };
+        let Some(state) = st.as_ref() else { return 0 };
+        match state.vm.mem.read(va, GUEST_PAGE as usize) {
+            Ok(b) => b,
+            Err(_) => return 0,
+        }
+    };
+    let dst = (base + off) as *mut u8;
+    let differs = unsafe {
+        let cur = std::slice::from_raw_parts(dst as *const u8, GUEST_PAGE as usize);
+        cur != &bytes[..]
+    };
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, GUEST_PAGE as usize);
+    }
+    if differs {
+        static P: AtomicI32 = AtomicI32::new(0);
+        if P.fetch_add(1, Ordering::SeqCst) < 16 {
+            let nz = bytes.iter().filter(|&&b| b != 0).count();
+            eprintln!("[diag] SHADOW-PUBLISH va={:#x} off={:#x} nonzero={} head={:02x?}",
+                      va, off, nz, &bytes[..8]);
+        }
+    }
+    0
+}
 /// Ensure every guest page covered by `[addr, addr+len)` is materialised in
 /// the software interpreter page table before a copy_in. The UML kernel's
 /// copy_to_user() writes guest ELF/code bytes into the *host* mapping and then
