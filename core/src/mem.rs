@@ -80,6 +80,11 @@ pub enum MemError {
 struct Page {
     data: Box<[u8]>,
     prot: Prot,
+    /// Set when interpreted guest code stores into this page, so the host can
+    /// publish the shadow back into guest physical RAM before the kernel reads
+    /// it through uaccess. Kernel-side writes (`sync_from_buffer`) clear it via
+    /// `take_dirty` instead of setting it.
+    dirty: bool,
 }
 
 impl Page {
@@ -87,6 +92,7 @@ impl Page {
         Self {
             data: vec![0u8; GUEST_PAGE as usize].into_boxed_slice(),
             prot,
+            dirty: false,
         }
     }
 }
@@ -140,7 +146,7 @@ impl Memory {
             return Ok(());
         }
         self.map_pages(base, data.len() as u64, prot)?;
-        self.copy_in_checked(base, &data, false)
+        self.copy_in_checked(base, &data, false, false)
     }
 
     /// Map `len` zero bytes at `base` with `prot`. Used for guest stacks,
@@ -530,7 +536,25 @@ impl Memory {
     }
 
     pub fn write(&mut self, addr: u64, bytes: &[u8]) -> Result<(), MemError> {
-        self.copy_in_checked(addr, bytes, true)
+        self.copy_in_checked(addr, bytes, true, true)
+    }
+
+    /// Write bytes produced by the kernel through uaccess. The kernel writes
+    /// the same bytes through its own alias, so the shadow page is not
+    /// "interpreter-dirty" and must not be published back over physical RAM.
+    pub fn write_from_kernel(&mut self, addr: u64, bytes: &[u8]) -> Result<(), MemError> {
+        self.copy_in_checked(addr, bytes, true, false)
+    }
+
+    /// Consume and report the interpreter-dirty bit of the page containing
+    /// `addr`. Returns false when the page is absent or was never stored to by
+    /// interpreted code since it was last published.
+    pub fn take_dirty(&mut self, addr: u64) -> bool {
+        let base = align_down(addr, GUEST_PAGE);
+        match self.pages.get_mut(&base) {
+            Some(p) => { let d = p.dirty; p.dirty = false; d }
+            None => false,
+        }
     }
 
     /// Copy bytes into mapped pages, optionally enforcing `Prot::WRITE`.
@@ -542,6 +566,7 @@ impl Memory {
         addr: u64,
         bytes: &[u8],
         check_prot: bool,
+        mark_dirty: bool,
     ) -> Result<(), MemError> {
         let addr = untag(addr);
         if WRITE_LOG.load(std::sync::atomic::Ordering::Relaxed) {
@@ -620,6 +645,7 @@ impl Memory {
                 return Err(MemError::PermissionDenied(cur));
             }
             page.data[off..off + take].copy_from_slice(&bytes[written..written + take]);
+            if mark_dirty { page.dirty = true; }
             cur += take as u64;
             written += take;
         }

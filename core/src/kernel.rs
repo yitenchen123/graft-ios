@@ -595,8 +595,13 @@ pub extern "C" fn darwin_uml_vm_discard_if_stale(addr: c_ulong, fd: c_int, off: 
     let va = (addr as u64) & !0xfff;
     if va < 0x7000_0000_0000 { return 0; }
     let bytes = {
-        let Ok(st) = KERNEL_STATE.lock() else { return 0 };
-        let Some(state) = st.as_ref() else { return 0 };
+        let Ok(mut st) = KERNEL_STATE.lock() else { return 0 };
+        let Some(state) = st.as_mut() else { return 0 };
+        // Only interpreter-written pages are authoritative over physical RAM.
+        // During exec the kernel fills the initial stack through its own
+        // mapping without a shadow sync; publishing such a partially synced
+        // shadow wipes that data (observed: newfstatat("/init") -ENOENT).
+        if !state.vm.mem.take_dirty(va) { return 0; }
         match state.vm.mem.read(va, GUEST_PAGE as usize) {
             Ok(b) => b,
             Err(_) => return 0,
@@ -702,7 +707,7 @@ pub extern "C" fn darwin_uml_vm_sync_from_buffer(addr: c_ulong, buffer: *const c
     if let Ok(mut st) = KERNEL_STATE.lock() {
         if let Some(state) = st.as_mut() {
             ensure_pages_for_write(&mut state.vm.mem, addr, len);
-            let _ = state.vm.mem.write(addr, bytes);
+            let _ = state.vm.mem.write_from_kernel(addr, bytes);
             return 0;
         }
     }
