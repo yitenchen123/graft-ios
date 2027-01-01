@@ -92,6 +92,7 @@ pub fn classify(word: u32) -> Option<PassthroughStop> {
         | Insn::SimdReduceMinMax { .. } | Insn::SimdLd1R { .. } | Insn::SimdLd1Elem { .. }
         | Insn::SimdAddpScalar { .. } | Insn::FpBin { .. } | Insn::FpCondSel { .. }
         | Insn::FpCondCmp { .. } | Insn::SimdV8 { .. } | Insn::FpUnary { .. }
+        | Insn::FpRound { .. } | Insn::SimdDupElem { .. } | Insn::SimdMovElem { .. } | Insn::Cas { .. }
         | Insn::FpCmp { .. } | Insn::FpCvtPrec { .. } | Insn::FpCvt { .. } | Insn::FpCvtRound { .. }
         | Insn::FpMovImm { .. } | Insn::FpMovReg { .. } | Insn::FpGp { .. } => None,
     }

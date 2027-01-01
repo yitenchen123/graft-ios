@@ -8,6 +8,9 @@ fn main() {
     let mut vm = Vm::new();
     // guest code page at 0x10000
     vm.mem.map_with_prot(0x10000, word.to_le_bytes().to_vec(), Prot::RWX).unwrap();
+    // Deterministic 64KiB data page for load/store golden tests.
+    let data: Vec<u8> = (0..65536u32).map(|i| ((i.wrapping_mul(37).wrapping_add(11)) & 0xff) as u8).collect();
+    vm.mem.map_with_prot(0x3000000, data, Prot::RW).unwrap();
     for i in 0..31 {
         let v: u64 = u64::from_str_radix(&it.next().unwrap(), 16).unwrap();
         vm.cpu.x[i] = v;

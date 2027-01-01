@@ -1023,6 +1023,25 @@ impl Vm {
                     }
                 }
             }
+            Insn::Cas { size, rs, rt, rn } => {
+                let n = 1usize << size;
+                let addr = if rn == 31 { self.cpu.sp } else { self.cpu.x[rn as usize] };
+                let b = self.mem.read(addr, n)?;
+                let mut buf = [0u8; 8];
+                buf[..n].copy_from_slice(&b);
+                let old = u64::from_le_bytes(buf);
+                let cmp = read_xzr(&self.cpu, rs as u8, size == 3);
+                let mask: u64 = if size == 3 {
+                    u64::MAX
+                } else {
+                    (1u64 << (8 << size)) - 1
+                };
+                if cmp & mask == old {
+                    let nv = read_xzr(&self.cpu, rt as u8, size == 3);
+                    self.mem.write(addr, &nv.to_le_bytes()[..n])?;
+                }
+                write_xzr(&mut self.cpu, rt as u8, old, size == 3);
+            }
             Insn::AcquireRelease { load, size, rt, rn } => {
                 let n = 1usize << size;
                 let addr = if rn == 31 { self.cpu.sp } else { self.cpu.x[rn as usize] };
@@ -1295,12 +1314,17 @@ impl Vm {
                 let a = self.cpu.q[rn as usize];
                 self.cpu.q[rd as usize] = simd_three(6, size, q, a, 0, 0);
             }
-            Insn::SimdMovi { q, rd, value } => {
+            Insn::SimdMovi { q, rd, value, merge } => {
+                let base = match merge {
+                    1 => self.cpu.q[rd as usize] | value,
+                    2 => self.cpu.q[rd as usize] & !value,
+                    _ => value,
+                };
                 // A 64-bit destination zeroes bits 127:64 of the SIMD register.
                 self.cpu.q[rd as usize] = if q {
-                    value
+                    base
                 } else {
-                    value & 0xffff_ffff_ffff_ffff
+                    base & 0xffff_ffff_ffff_ffff
                 };
             }
             Insn::SimdShiftImm { logical_right, size, q, imm, rn, rd } => {
@@ -1323,35 +1347,49 @@ impl Vm {
                 a = out;
                 self.cpu.q[rd as usize] = a;
             }
-            Insn::SimdRev { op, esize, q, rn, rd } => {
+            Insn::SimdRev { op, size, q, rn, rd } => {
+                // REV64/REV32/REV16 reverse the ORDER of esize-bit elements
+                // within each 64/32/16-bit lane (element bytes are unchanged).
+                // CNT counts set bits in each byte.
+                let esize = 8u32 << size;
                 let v = self.cpu.q[rn as usize];
-                let lanes = if q { 128 / esize } else { 64 / esize };
+                let total_bits = if q { 128 } else { 64 };
                 let mut out = 0u128;
-                for i in 0..lanes {
-                    let lane = q_lane(v, esize, i);
-                    let r = if op == 3 {
-                        lane.to_le_bytes().iter().map(|b| b.count_ones() as u64).sum::<u64>()
-                    } else {
-                        let bytes = (esize / 8) as usize;
-                        let src = lane.to_le_bytes();
-                        let mut rev = [0u8; 8];
-                        for j in 0..bytes {
-                            rev[j] = src[bytes - 1 - j];
-                        }
-                        u64::from_le_bytes(rev)
+                if op == 3 {
+                    for i in 0..(total_bits / 8) {
+                        let b = ((v >> (i * 8)) & 0xff) as u64;
+                        out |= (b.count_ones() as u128) << (i * 8);
+                    }
+                } else {
+                    let lane_bits = match op {
+                        0 => 64u32,
+                        1 => 32,
+                        _ => 16,
                     };
-                    out |= (r as u128) << (i * esize);
+                    let elems_per_lane = lane_bits / esize;
+                    let lanes = total_bits / lane_bits;
+                    for l in 0..lanes {
+                        let base = l * lane_bits;
+                        let mut lane_val = 0u128;
+                        for e in 0..elems_per_lane {
+                            let src = (v >> (base + e * esize)) & lane_mask(esize) as u128;
+                            lane_val |= src << ((elems_per_lane - 1 - e) * esize);
+                        }
+                        out |= lane_val << base;
+                    }
                 }
                 self.cpu.q[rd as usize] = out;
             }
             Insn::SimdExt { q, rn, rm, rd, imm } => {
+                // EXT Vd, Vn, Vm, #imm: bytes imm..15 come from Vn, and the
+                // remaining low bytes of Vm wrap into the top of the result.
                 let a = self.cpu.q[rn as usize];
                 let b = self.cpu.q[rm as usize];
                 let shift = imm * 8;
                 let out = if shift == 0 {
-                    b
+                    a
                 } else {
-                    (b >> shift) | (a << (128 - shift))
+                    (a >> shift) | (b << (128 - shift))
                 };
                 self.cpu.q[rd as usize] = if q { out } else { out & 0xffff_ffff_ffff_ffff };
             }
@@ -1505,12 +1543,10 @@ impl Vm {
                 let mut out = 0u128;
                 for i in 0..lanes {
                     let v = q_lane(a, esize, i);
-                    let amount = q_lane(b, esize, i) as i64;
-                    let signed_amount = if esize >= 64 {
-                        amount
-                    } else {
-                        sign_extend(amount as u64, esize)
-                    };
+                    // USHL/SSHL take the signed low 8 bits of the corresponding
+                    // shift element, not the full element width.
+                    let amount = (q_lane(b, esize, i) & 0xff) as i64;
+                    let signed_amount = if amount >= 128 { amount - 256 } else { amount };
                     let r = if signed_amount >= 0 {
                         let sh = signed_amount as u32;
                         if sh >= esize { 0 } else { (v << sh) & mask }
@@ -1573,6 +1609,25 @@ impl Vm {
                     out |= (r as u128) << (i * wide);
                 }
                 self.cpu.q[rd as usize] = out;
+            }
+            Insn::SimdDupElem { q, size, index, rn, rd } => {
+                let esize = 8u32 << size;
+                let elem = q_lane(self.cpu.q[rn as usize], esize, index);
+                let mut out = 0u128;
+                let lanes = if q { 128 / esize } else { 64 / esize };
+                for i in 0..lanes {
+                    out |= (elem as u128) << (i * esize);
+                }
+                self.cpu.q[rd as usize] = out;
+            }
+            Insn::SimdMovElem { size, dst, src, rn, rd } => {
+                let esize = 8u32 << size;
+                let elem = q_lane(self.cpu.q[rn as usize], esize, src);
+                let mask = lane_mask(esize) as u128;
+                let shift = dst * esize;
+                let hole = !(mask << shift);
+                self.cpu.q[rd as usize] =
+                    (self.cpu.q[rd as usize] & hole) | ((elem as u128) << shift);
             }
             Insn::SimdTbl { tbx, nregs, q, table, index, rd } => {
                 // TBL/TBX: each index byte selects a byte from the concatenation
@@ -1876,37 +1931,14 @@ impl Vm {
                 self.cpu.q[rd as usize] = sum as u128;
             }
             Insn::FpBin { op, sf, rn, rm, rd } => {
-                let a = self.cpu.q[rn as usize];
-                let b = self.cpu.q[rm as usize];
-                if sf {
-                    let x = f64::from_bits(a as u64);
-                    let y = f64::from_bits(b as u64);
-                    let z = match op {
-                        0 => x + y,
-                        1 => x - y,
-                        2 => x * y,
-                        3 => x / y,
-                        4 => x.max(y),
-                        5 => x.min(y),
-                        6 => -(x * y),          // FNMUL
-                        _ => (x - y).abs(),     // FABD
-                    };
-                    self.cpu.q[rd as usize] = z.to_bits() as u128;
+                let a = self.cpu.q[rn as usize] as u64;
+                let b = self.cpu.q[rm as usize] as u64;
+                let r = fp_bin_arm(op, a, b, sf);
+                self.cpu.q[rd as usize] = if sf {
+                    r as u128
                 } else {
-                    let x = f32::from_bits(a as u32);
-                    let y = f32::from_bits(b as u32);
-                    let z = match op {
-                        0 => x + y,
-                        1 => x - y,
-                        2 => x * y,
-                        3 => x / y,
-                        4 => x.max(y),
-                        5 => x.min(y),
-                        6 => -(x * y),          // FNMUL
-                        _ => (x - y).abs(),     // FABD
-                    };
-                    self.cpu.q[rd as usize] = z.to_bits() as u128;
-                }
+                    (r & 0xffff_ffff) as u128
+                };
             }
             Insn::FpCondSel { sf, cond, rn, rm, rd } => {
                 let a = self.cpu.q[rn as usize];
@@ -1964,9 +1996,45 @@ impl Vm {
                     self.cpu.q[rd as usize] = z.to_bits() as u128;
                 }
             }
-            Insn::FpCmp { sf, rn, rm } => {
+            Insn::FpRound { mode, sf, rn, rd } => {
+                let v = self.cpu.q[rn as usize];
+                let z = if sf {
+                    let x = f64::from_bits(v as u64);
+                    let r = match mode {
+                        1 => x.ceil(),
+                        2 => x.floor(),
+                        3 => x.trunc(),
+                        4 => {
+                            // Ties away from zero.
+                            let a = x.abs();
+                            let f = a.floor();
+                            let r = if a - f >= 0.5 { f + 1.0 } else { f };
+                            r.copysign(x)
+                        }
+                        _ => x.round_ties_even(),
+                    };
+                    r.to_bits() as u128
+                } else {
+                    let x = f32::from_bits(v as u32);
+                    let r = match mode {
+                        1 => x.ceil(),
+                        2 => x.floor(),
+                        3 => x.trunc(),
+                        4 => {
+                            let a = x.abs();
+                            let f = a.floor();
+                            let r = if a - f >= 0.5 { f + 1.0 } else { f };
+                            r.copysign(x)
+                        }
+                        _ => x.round_ties_even(),
+                    };
+                    r.to_bits() as u128
+                };
+                self.cpu.q[rd as usize] = z;
+            }
+            Insn::FpCmp { sf, zero, rn, rm } => {
                 let a = self.cpu.q[rn as usize];
-                let b = if rm == 0 { 0 } else { self.cpu.q[rm as usize] };
+                let b = if zero { 0 } else { self.cpu.q[rm as usize] };
                 let (x, y) = if sf {
                     (f64::from_bits(a as u64), f64::from_bits(b as u64))
                 } else {
@@ -1996,8 +2064,14 @@ impl Vm {
                 if op <= 1 {
                     let raw = read_xzr(&self.cpu, rn as u8, sf);
                     let scale = 2f64.powi(shift as i32);
+                    // For a 32-bit source (sf=false), sign-extend the low 32
+                    // bits before converting; `raw` is zero-extended by read_reg.
                     let value = if op == 0 {
-                        (raw as i64) as f64 / scale
+                        if sf {
+                            (raw as i64) as f64 / scale
+                        } else {
+                            (raw as i32) as f64 / scale
+                        }
                     } else {
                         raw as f64 / scale
                     };
@@ -2013,11 +2087,10 @@ impl Vm {
                     } else {
                         f32::from_bits(raw as u32) as f64 * 2f64.powi(shift as i32)
                     };
-                    let int = if op == 2 {
-                        value as i64 as u64
-                    } else {
-                        value as u64
-                    };
+                    // FCVTZS/FCVTZU saturate to the destination integer width,
+                    // and map NaN to 0. Reuse the exact same clamping as
+                    // FpCvtRound with mode 0 (toward zero).
+                    let int = fp_to_int_saturated(value.trunc(), op == 3, sf);
                     write_xzr(&mut self.cpu, rd as u8, int, sf);
                 }
             }
@@ -2035,29 +2108,7 @@ impl Vm {
                     3 => value.floor(),            // FCVTMx: toward -inf
                     _ => value.round_ties_even(),  // FCVTAx: nearest, ties even
                 };
-                // ARM FP->int saturates at the type bounds and maps NaN to 0.
-                let int = if rounded.is_nan() {
-                    0u64
-                } else if unsigned {
-                    let max = if sf { u64::MAX } else { u32::MAX as u64 };
-                    if rounded <= 0.0 {
-                        0
-                    } else if rounded >= max as f64 {
-                        max
-                    } else {
-                        rounded as u64
-                    }
-                } else {
-                    let min = if sf { i64::MIN as f64 } else { i32::MIN as f64 };
-                    let max = if sf { i64::MAX as f64 } else { i32::MAX as f64 };
-                    if rounded <= min {
-                        if sf { i64::MIN as u64 } else { (i32::MIN as u32) as u64 }
-                    } else if rounded >= max {
-                        if sf { i64::MAX as u64 } else { i32::MAX as u64 }
-                    } else {
-                        (rounded as i64) as u64
-                    }
-                };
+                let int = fp_to_int_saturated(rounded, unsigned, sf);
                 write_xzr(&mut self.cpu, rd as u8, int, sf);
             }
             Insn::FpMovImm { sf, imm8, rd } => {
@@ -3915,11 +3966,15 @@ pub enum Insn {
     /// CMEQ Vd.T, Vn.T, #0.
     SimdCmeqZero { size: u32, q: bool, rn: u32, rd: u32 },
     /// AdvSIMD modified immediate (`movi`/`mvni`), already expanded to 128 bits.
-    SimdMovi { q: bool, rd: u32, value: u128 },
+    /// AdvSIMD modified immediate. merge: 0 = overwrite (MOVI/MVNI/FMOV),
+    /// 1 = ORR (Vd | value), 2 = BIC (Vd & !value).
+    SimdMovi { q: bool, rd: u32, value: u128, merge: u8 },
     /// SHL/USHR (vector, immediate).
     SimdShiftImm { logical_right: bool, size: u32, q: bool, imm: u32, rn: u32, rd: u32 },
     /// REV64/REV32/REV16, CNT (vector).
-    SimdRev { op: u32, esize: u32, q: bool, rn: u32, rd: u32 },
+    /// REV64/REV32/REV16/CNT. `op`: 0=REV64, 1=REV32, 2=REV16, 3=CNT.
+    /// `size` is the element width index (esize = 8 << size).
+    SimdRev { op: u32, size: u32, q: bool, rn: u32, rd: u32 },
     /// EXT: byte-wise extract from the concatenation Vn:Vm.
     SimdExt { q: bool, rn: u32, rm: u32, rd: u32, imm: u32 },
     /// ZIP1/UZP1/TRN1.
@@ -3975,6 +4030,9 @@ pub enum Insn {
     /// Load/store exclusive (`ldxr`/`stxr` and acquire/release forms).
     /// A single guest thread means every store-exclusive succeeds.
     Exclusive { load: bool, size: u32, rs: u32, rt: u32, rn: u32 },
+    /// CAS/CASA/CASL/CASAL: compare-and-swap. Rs holds the compare value,
+    /// Rt supplies the new value and receives the old memory value.
+    Cas { size: u32, rs: u32, rt: u32, rn: u32 },
     /// `ldar`/`stlr` (and the `ldlar`/`stllr` pair): acquire/release access
     /// with no exclusive monitor. They share the exclusive encoding's shape but
     /// set o2 (bit 23) and o0 (bit 15), which makes them *unconditional* --
@@ -4001,8 +4059,16 @@ pub enum Insn {
     FpCondCmp { sf: bool, cond: u32, nzcv: u32, rn: u32, rm: u32 },
     /// Scalar FP unary: 0=FABS 1=FNEG 2=FSQRT.
     FpUnary { op: u32, sf: bool, rn: u32, rd: u32 },
-    /// FCMP/FCMPE (Rm==0 compares against +0.0).
-    FpCmp { sf: bool, rn: u32, rm: u32 },
+    /// DUP Vd.T, Vn.T[index]: replicate one element across all lanes.
+    SimdDupElem { q: bool, size: u32, index: u32, rn: u32, rd: u32 },
+    /// MOV Vd.Ts[dst], Vn.Ts[src]: copy one element between vectors,
+    /// preserving the remaining lanes of Vd.
+    SimdMovElem { size: u32, dst: u32, src: u32, rn: u32, rd: u32 },
+    /// FRINT* scalar FP rounding. mode: 0=N (ties even), 1=P (+inf),
+    /// 2=M (-inf), 3=Z (toward zero), 4=A (ties away), 5=X/I (ties even).
+    FpRound { mode: u32, sf: bool, rn: u32, rd: u32 },
+    /// FCMP/FCMPE (zero: compare against +0.0; rm ignored then).
+    FpCmp { sf: bool, zero: bool, rn: u32, rm: u32 },
     /// FCVT between single and double.
     FpCvtPrec { to_double: bool, rn: u32, rd: u32 },
     /// Int <-> FP conversion. op: 0=SCVTF 1=UCVTF 2=FCVTZS 3=FCVTZU.
@@ -4087,6 +4153,13 @@ fn simd_three(op: u32, size: u32, q: bool, a: u128, b: u128, d: u128) -> u128 {
             15 => (x & !y & m) | (c & y),
             6 => {
                 if x == y {
+                    m
+                } else {
+                    0
+                }
+            }
+            21 => {
+                if x & y != 0 {
                     m
                 } else {
                     0
@@ -4293,6 +4366,19 @@ fn exec_simdv8(
             for i in 0..lanes {
                 let x = q_lane(a, esize, i);
                 out |= ((0u64.wrapping_sub(x) & m) as u128) << (i * esize);
+            }
+            out
+        }
+        // 15 = ABS (vector): Vd = abs(Vn), where INT_MIN maps to INT_MIN
+        // (negating only negative lanes with wrapping negation).
+        15 => {
+            let lanes = (if qflag { 128 } else { 64 }) / esize;
+            let sign = 1u64 << (esize - 1);
+            let mut out = 0u128;
+            for i in 0..lanes {
+                let x = q_lane(a, esize, i);
+                let r = if x & sign != 0 { 0u64.wrapping_sub(x) & m } else { x };
+                out |= (r as u128) << (i * esize);
             }
             out
         }
@@ -4565,6 +4651,14 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
     if insn & 0x3b000000 == 0x39000000 && (insn >> 26) & 1 == 0 {
         let opc = (insn >> 22) & 0x3;
         let size = (insn >> 30) & 0x3;
+        // size=11/opc=10 is PRFM (prefetch); size=11/opc=11 and
+        // size=10/opc=11 are unallocated.
+        if size == 3 && opc == 2 {
+            return Ok(Insn::Nop);
+        }
+        if opc == 3 && size >= 2 {
+            return Err(InterpError::InvalidInstruction(insn));
+        }
         return Ok(Insn::LoadStore {
             store: opc == 0,
             signed: opc >= 2,
@@ -4610,10 +4704,18 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
     if insn & 0x3f200c00 == 0x38200800 {
         let opc = (insn >> 22) & 0x3;
         let size = (insn >> 30) & 0x3;
+        if size == 3 && opc == 2 {
+            return Ok(Insn::Nop); // PRFM (register)
+        }
+        if opc == 3 && size >= 2 {
+            return Err(InterpError::InvalidInstruction(insn));
+        }
         return Ok(Insn::LoadStoreReg {
             store: opc == 0,
-            signed: opc == 2,
-            dest64: opc == 2 || opc == 3 || size == 3,
+            // opc=10: X-destination signed loads (ldrsb/ldrsh/ldrsw x).
+            // opc=11: W-destination signed loads (ldrsb/ldrsh w).
+            signed: opc >= 2,
+            dest64: opc == 2 || (opc == 1 && size == 3),
             size,
             rn: (insn >> 5) & 0x1f,
             rt: insn & 0x1f,
@@ -4672,15 +4774,21 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
     // LDUR/STUR and pre/post-index single load/store (imm9).
     if (insn >> 26) & 1 == 0 && insn & 0x3b200000 == 0x38000000 {
         let opc = (insn >> 22) & 0x3;
-        if opc != 3 {
+        let size = (insn >> 30) & 0x3;
+        if size == 3 && opc == 2 {
+            return Ok(Insn::Nop); // PRFUM (unscaled prefetch)
+        }
+        if opc == 3 && size >= 2 {
+            return Err(InterpError::InvalidInstruction(insn));
+        }
+        {
             let mode = (insn >> 10) & 0x3;
-            let size = (insn >> 30) & 0x3;
             return Ok(Insn::LoadStoreUnscaled {
                 store: opc == 0,
                 signed: opc >= 2,
-                // opc=10 is the 64-bit destination form (`ldrsw`); opc=11 is
-                // the 32-bit one (`ldrsb`/`ldrsh` without a W/X choice).
-                dest64: opc == 2 || size == 3,
+                // opc=10 is the 64-bit destination form (`ldrsw`, `ldrsb x`);
+                // opc=11 is the 32-bit one (`ldrsb w` / `ldrsh w`).
+                dest64: opc == 2 || (opc == 1 && size == 3),
                 size,
                 pre: mode == 3,
                 post: mode == 1,
@@ -4776,28 +4884,36 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
     //   exclusive: size 001000 o2 L o1 Rs o0 Rn Rt  (bits[29:24] = 001000)
     //   LSE:       size 111000 o2 L o1 Rs o0 Rn Rt  (bits[29:24] = 111000)
     let at_low = insn & 0x3f00_0000;
-    if at_low == 0x0800_0000 || at_low == 0x3800_0000 {
+    if at_low == 0x0800_0000 {
         let size = (insn >> 30) & 0x3;
         let load = (insn >> 22) & 1 == 1;
         let rs = (insn >> 16) & 0x1f;
         let rn = (insn >> 5) & 0x1f;
         let rt = insn & 0x1f;
-        if at_low == 0x0800_0000 {
-            // `ldar`/`stlr` carry o2 (bit 23) and o0 (bit 15); every
-            // exclusive form (ldxr/stxr and their a/l variants) leaves at
-            // least one of them clear. They have no status register, so
-            // treating them as stxr turns each release store into a no-op.
-            if (insn >> 23) & 1 == 1 && (insn >> 15) & 1 == 1 {
-                return Ok(Insn::AcquireRelease { load, size, rt, rn });
-            }
-            return Ok(Insn::Exclusive { load, size, rs, rt, rn });
+        // CAS shares this group with the exclusive accesses but sets bit21
+        // and fixes bits[14:10] to 11111 (exclusive ops have bit21 clear).
+        if (insn >> 21) & 1 == 1 && (insn >> 10) & 0x1f == 0x1f {
+            return Ok(Insn::Cas { size, rs, rt, rn });
         }
+        // `ldar`/`stlr` carry o2 (bit 23) and o0 (bit 15); every
+        // exclusive form (ldxr/stxr and their a/l variants) leaves at
+        // least one of them clear. They have no status register, so
+        // treating them as stxr turns each release store into a no-op.
+        if (insn >> 23) & 1 == 1 && (insn >> 15) & 1 == 1 {
+            return Ok(Insn::AcquireRelease { load, size, rt, rn });
+        }
+        return Ok(Insn::Exclusive { load, size, rs, rt, rn });
+    }
+    // LSE atomics: same 111000 prefix as ordinary load/store register, but
+    // bit21 is set. Without that guard every post-index `ldrsb`/`ldursb`
+    // (which has bit21 clear) was mis-executed as an atomic RMW.
+    if at_low == 0x3800_0000 && (insn >> 21) & 1 == 1 {
         return Ok(Insn::AtomicRmw {
             op: (insn >> 12) & 0xf,
-            size,
-            rs,
-            rt,
-            rn,
+            size: (insn >> 30) & 0x3,
+            rs: (insn >> 16) & 0x1f,
+            rt: insn & 0x1f,
+            rn: (insn >> 5) & 0x1f,
         });
     }
 
@@ -4812,8 +4928,8 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
         let imm5 = (insn >> 5) & 0x1f;
         let imm8 = ((immb << 5) | imm5) as u8;
         let rd = insn & 0x1f;
-        if let Some(v) = advsimd_expand_imm(imm8, cmode, op) {
-            return Ok(Insn::SimdMovi { q, rd, value: v });
+        if let Some((v, merge)) = advsimd_expand_imm(imm8, cmode, op, q) {
+            return Ok(Insn::SimdMovi { q, rd, value: v, merge });
         }
     }
 
@@ -4937,8 +5053,9 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             rd: insn & 0x1f,
         });
     }
-    // EXT.
-    if insn & 0x3fe00000 == 0x2e000000 {
+    // EXT: `0 Q 101110000 Rm 0 imm4 0 Rn Rd`. Fixed bits are 31, 29..21,
+    // 15 (=0) and 10 (=0); imm4 sits at bits[14:11].
+    if insn & 0xbfe08400 == 0x2e000000 {
         return Ok(Insn::SimdExt {
             q: (insn >> 30) & 1 == 1,
             rn: (insn >> 5) & 0x1f,
@@ -4947,19 +5064,19 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             imm: (insn >> 11) & 0xf,
         });
     }
-    // REV64 / REV32 / REV16 / CNT.
+    // REV64 / REV32 / REV16 / CNT. size = bits[23:22] (element width index).
     let rev_key = insn & 0x3f20fc00;
-    let (rev_op, rev_esize) = match rev_key {
-        0x0e200800 => (0u32, 64u32),
-        0x2e200800 => (1, 32),
-        0x0e201800 => (2, 16),
-        0x0e205800 => (3, 8),
-        _ => (99, 0),
+    let rev_op = match rev_key {
+        0x0e200800 => Some(0u32), // REV64
+        0x2e200800 => Some(1),    // REV32
+        0x0e201800 => Some(2),    // REV16
+        0x0e205800 => Some(3),    // CNT
+        _ => None,
     };
-    if rev_op != 99 {
+    if let Some(op) = rev_op {
         return Ok(Insn::SimdRev {
-            op: rev_op,
-            esize: rev_esize,
+            op,
+            size: (insn >> 22) & 0x3,
             q: (insn >> 30) & 1 == 1,
             rn: (insn >> 5) & 0x1f,
             rd: insn & 0x1f,
@@ -5287,19 +5404,23 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             });
         }
         0x0e20b800 => {
-            return Ok(Insn::SimdAddv {
-                q: (insn >> 30) & 1 == 1,
-                size: (insn >> 22) & 0x3,
-                rn: (insn >> 5) & 0x1f,
-                rd: insn & 0x1f,
-            });
+            // ADDV has bit20=1 and bits[19:16]=0001; ABS (three-same) shares
+            // the loose key but has bit20=0, so exclude it here.
+            if (insn >> 20) & 1 == 1 && ((insn >> 16) & 0xf) == 1 {
+                return Ok(Insn::SimdAddv {
+                    q: (insn >> 30) & 1 == 1,
+                    size: (insn >> 22) & 0x3,
+                    rn: (insn >> 5) & 0x1f,
+                    rd: insn & 0x1f,
+                });
+            }
         }
         _ => {}
     }
     // TBL/TBX: table vector lookup. bits[31:21]=0e0, bit12 selects TBX,
     // bits[15:13]=number-of-tables-1, Rm is the first table register, Rn holds
     // the byte indices. Top pattern 0x0e000000 with bit21 clear.
-    if insn & 0x3fe01000 == 0x0e000000 || insn & 0x3fe01000 == 0x0e001000 {
+    if insn & 0x3fe01400 == 0x0e000000 || insn & 0x3fe01400 == 0x0e001000 {
         return Ok(Insn::SimdTbl {
             tbx: (insn >> 12) & 1 == 1,
             nregs: ((insn >> 13) & 0x7) + 1,
@@ -5311,6 +5432,49 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             index: (insn >> 16) & 0x1f,
             rd: insn & 0x1f,
         });
+    }
+    // MOV Vd.Ts[dst], Vn.Ts[src]: bits[31:21] = 0 Q 1011100000 (Q=1),
+    // bit15=0, bit10=1. imm5 (bits[20:16]) encodes (size, dst index);
+    // bits[14:11] encode (src index << size).
+    if insn & 0xFFE08400 == 0x6E000400 {
+        let imm5 = (insn >> 16) & 0x1f;
+        let imm4 = (insn >> 11) & 0xf;
+        if imm5 != 0 {
+            let size = imm5.trailing_zeros();
+            if size <= 3 {
+                let dst = imm5 >> (size + 1);
+                let src = imm4 >> size;
+                let max_lane = 16 >> size;
+                if dst < max_lane && src < max_lane {
+                    return Ok(Insn::SimdMovElem {
+                        size,
+                        dst,
+                        src,
+                        rn: (insn >> 5) & 0x1f,
+                        rd: insn & 0x1f,
+                    });
+                }
+            }
+        }
+    }
+    // DUP Vd.T, Vn.T[index]: bits[15:10]=000001, imm5 in bits[20:16]
+    // encodes (element size, index).
+    if insn & 0x3fe0fc00 == 0x0e000400 {
+        let imm5 = (insn >> 16) & 0x1f;
+        if imm5 != 0 {
+            let size = imm5.trailing_zeros();
+            let q = (insn >> 30) & 1 == 1;
+            // size 11 (64-bit lane) exists only for the Q=1 (2D) form.
+            if size <= 2 || (size == 3 && q) {
+                return Ok(Insn::SimdDupElem {
+                    q,
+                    size,
+                    index: imm5 >> (size + 1),
+                    rn: (insn >> 5) & 0x1f,
+                    rd: insn & 0x1f,
+                });
+            }
+        }
     }
     // SIMD load/store with a scaled register offset:
     //   size 111 1 00 opc 1 Rm option S 10 Rn Rt
@@ -5423,7 +5587,8 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
     let three_op = match three_key {
         0x0e208400 => 0u32,
         0x2e208400 => 1,
-        0x2e208c00 => 6,
+        0x2e208c00 => 6,  // CMEQ (register)
+        0x0e208c00 => 21, // CMTST: lane = (Vn & Vm) != 0 ? all ones : 0
         0x0e209c00 => 9,
         0x0e209400 => 20, // MLA (multiply-add): Vd = Vd + Vn*Vm, e.g. 0x4ea39482
         0x0e203c00 => 10, // CMGE
@@ -5508,8 +5673,18 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
         return Ok(Insn::SimdV8 { op: 5, size: 0, q, rn, rm: 0, rd, imm: 0, aux: 0 });
     }
     if three == 0x0e20b800 {
-        // NEG
-        return Ok(Insn::SimdV8 { op: 6, size: sz, q, rn, rm: 0, rd, imm: 0, aux: 0 });
+        // bit29 selects ABS (0, `0x4e_...`) vs NEG (1, `0x6e_...`).
+        let is_abs = (insn >> 29) & 1 == 0;
+        return Ok(Insn::SimdV8 {
+            op: if is_abs { 15 } else { 6 },
+            size: sz,
+            q,
+            rn,
+            rm: 0,
+            rd,
+            imm: 0,
+            aux: 0,
+        });
     }
     if three == 0x0e204800 && sz == 2 {
         // CLZ (vector, 32-bit lanes)
@@ -5610,7 +5785,10 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
         });
     }
     // Scalar FP: FMOV (GP), FMOV (imm), FMOV (reg), conversions.
-    let fp_key = insn & 0xffe0fc00;
+    // FP data-processing (1 source) uses bits[31:21] and bits[15:10] for the
+    // opcode, while bits[20:16] distinguish FMOV/FABS/FNEG/FSQRT/FRINT*.
+    // Keep bits[31:16] + bits[15:10] to separate all of them exactly.
+    let fp_key = insn & 0xfffffc00;
     let fp2_key = insn & 0xff60fc00;
     if fp2_key == 0x1e202800 || fp2_key == 0x1e602800
         || fp2_key == 0x1e203800 || fp2_key == 0x1e603800
@@ -5662,9 +5840,11 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
             rd: insn & 0x1f,
         });
     }
-    if fp_key == 0x1e202000 || fp_key == 0x1e602000 {
+    // FCMP/FCMPE: bit22 = double, bit4 = E, bit3 = compare-with-zero.
+    if insn & 0xffa0fc07 == 0x1e202000 {
         return Ok(Insn::FpCmp {
-            sf: fp_key == 0x1e602000,
+            sf: (insn >> 22) & 1 == 1,
+            zero: (insn >> 3) & 1 == 1,
             rn: (insn >> 5) & 0x1f,
             rm: (insn >> 16) & 0x1f,
         });
@@ -5687,6 +5867,26 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
         return Ok(Insn::FpUnary {
             op,
             sf: fp_key == 0x1e60c000 || fp_key == 0x1e614000 || fp_key == 0x1e61c000,
+            rn: (insn >> 5) & 0x1f,
+            rd: insn & 0x1f,
+        });
+    }
+    // FRINT* scalar FP rounding: mode encoded in bits[23:16] with the
+    // 0x1e_4xxx(S) / 0x1e_6xxx(D) prefixes.
+    let round_mode = match fp_key {
+        0x1e244000 | 0x1e644000 => Some(0u32), // FRINTN (ties even)
+        0x1e24c000 | 0x1e64c000 => Some(1),    // FRINTP (+inf)
+        0x1e254000 | 0x1e654000 => Some(2),    // FRINTM (-inf)
+        0x1e25c000 | 0x1e65c000 => Some(3),    // FRINTZ (toward zero)
+        0x1e264000 | 0x1e664000 => Some(4),    // FRINTA (ties away)
+        0x1e274000 | 0x1e674000 => Some(5),    // FRINTX
+        0x1e27c000 | 0x1e67c000 => Some(5),    // FRINTI
+        _ => None,
+    };
+    if let Some(mode) = round_mode {
+        return Ok(Insn::FpRound {
+            mode,
+            sf: (fp_key >> 22) & 1 == 1,
             rn: (insn >> 5) & 0x1f,
             rd: insn & 0x1f,
         });
@@ -5736,7 +5936,8 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
     // 0b100000 in bits[20:15] (bits[15:10] are zero). Without this, SIMD
     // multiply-long instructions such as UMLAL (0x2e6580e0, bits[15:10]=0x20)
     // were mis-decoded as FCVTAU and silently corrupted Bionic's SIMD loops.
-    if matches!(lo, 0x20 | 0x21 | 0x24 | 0x25 | 0x28 | 0x29 | 0x30 | 0x31)
+    if insn & 0x7fa2_fc00 == 0x1e20_0000
+        && matches!(lo, 0x20 | 0x21 | 0x24 | 0x25 | 0x28 | 0x29 | 0x30 | 0x31)
         && (insn >> 10) & 0x3f == 0
     {
         let (mode, unsigned) = match lo {
@@ -5904,7 +6105,7 @@ fn bitfield_value(sf: bool, opc: u32, immr: u32, imms: u32, src: u64, dst: u64) 
 /// and `op` complements the result (`mvni`). Getting this wrong is silent —
 /// `movi v0.2s, #1` decodes through `cmode = 0` and must produce
 /// `0x0000_0001_0000_0001`, not a byte-replicated pattern.
-fn advsimd_expand_imm(imm8: u8, cmode: u32, op: u32) -> Option<u128> {
+fn advsimd_expand_imm(imm8: u8, cmode: u32, op: u32, q: bool) -> Option<(u128, u8)> {
     let imm = imm8 as u128;
 
     // Repeat a `bits`-wide pattern until the register is full.
@@ -5918,45 +6119,88 @@ fn advsimd_expand_imm(imm8: u8, cmode: u32, op: u32) -> Option<u128> {
         out
     }
 
-    let value = match cmode >> 1 {
-        // 32-bit element, LSL #0/#8/#16/#24.
-        0..=3 => replicate((imm << ((cmode >> 1) * 8)) & 0xffff_ffff, 32),
-        // 16-bit element, LSL #0.
-        4 => replicate(imm & 0xffff, 16),
-        // 16-bit element, LSL #8.
-        5 => replicate((imm << 8) & 0xffff, 16),
-        // 32-bit element, LSL #0 (cmode 1100) or #8 (cmode 1101).
-        6 => replicate((imm << ((cmode & 1) * 8)) & 0xffff_ffff, 32),
-        // cmode 1110/op=0: byte replication. cmode 1110/op=1: `movi Vd.2D`,
-        // which places imm8 in bits 15:8 of each 64-bit lane. cmode 1111/op=1:
-        // eight-bit bitmask, each output byte 0xff when its input bit is set.
-        _ => {
-            if cmode == 0b1110 {
-                if op == 0 {
-                    replicate(imm & 0xff, 8)
-                } else {
-                    let lane = (imm & 0xff) << 8;
-                    lane | (lane << 64)
-                }
-            } else if cmode == 0b1111 && op == 1 {
-                let mut out = 0u128;
+    // VFPExpandImm for the FMOV (vector, immediate) forms.
+    fn vfp_f32(imm8: u8) -> u32 {
+        let sign = ((imm8 >> 7) & 1) as u32;
+        let b6 = ((imm8 >> 6) & 1) as u32;
+        let exp = if b6 == 1 { 0x7c } else { 0x80 } | ((imm8 as u32 >> 4) & 0x3);
+        let frac = ((imm8 as u32) & 0xf) << 19;
+        (sign << 31) | (exp << 23) | frac
+    }
+    fn vfp_f64(imm8: u8) -> u64 {
+        let sign = ((imm8 >> 7) & 1) as u64;
+        let b6 = ((imm8 >> 6) & 1) as u64;
+        let exp = if b6 == 1 { 0x3fc } else { 0x400 } | ((imm8 as u64 >> 4) & 0x3);
+        let frac = ((imm8 as u64) & 0xf) << 48;
+        (sign << 63) | (exp << 52) | frac
+    }
+
+    let (value, merge): (u128, u8) = match cmode {
+        // 0000..0111: 32-bit lanes, LSL #0/#8/#16/#24. Even cmode is
+        // MOVI/MVNI, odd cmode is ORR/BIC (op selects the direction).
+        0..=7 => {
+            let shift = (cmode >> 1) * 8;
+            let pattern = (imm << shift) & 0xffff_ffff;
+            let pattern = replicate(pattern, 32);
+            if cmode & 1 == 0 {
+                if op == 0 { (pattern, 0) } else { (!pattern, 0) }
+            } else if op == 0 {
+                (pattern, 1)
+            } else {
+                (pattern, 2)
+            }
+        }
+        // 1000/1001: 16-bit lanes, LSL #0; 1010/1011: 16-bit lanes, LSL #8.
+        8..=11 => {
+            let shift = if cmode >= 10 { 8 } else { 0 };
+            let pattern = (imm << shift) & 0xffff;
+            let pattern = replicate(pattern, 16);
+            if cmode & 1 == 0 {
+                if op == 0 { (pattern, 0) } else { (!pattern, 0) }
+            } else if op == 0 {
+                (pattern, 1)
+            } else {
+                (pattern, 2)
+            }
+        }
+        // 1100/1101: MOVI/MVNI 32-bit with "modified shift left" (MSL):
+        // the bits shifted in are ones, i.e. `(imm8 << shift) | (2^shift - 1)`.
+        12 | 13 => {
+            let shift = if cmode == 12 { 8 } else { 16 };
+            let pattern = ((imm << shift) | ((1u128 << shift) - 1)) & 0xffff_ffff;
+            let pattern = replicate(pattern, 32);
+            if op == 0 { (pattern, 0) } else { (!pattern, 0) }
+        }
+        // 1110: op=0 MOVI 16B byte broadcast; op=1 MOVI 2D with an 8-bit
+        // pattern expanded so each bit becomes a full 0x00/0xff byte.
+        14 => {
+            if op == 0 {
+                (replicate(imm & 0xff, 8), 0)
+            } else {
+                let mut byte_pattern = 0u128;
                 for i in 0..8 {
-                    if imm8 >> i & 1 == 1 {
-                        out |= 0xffu128 << (i * 8);
+                    if (imm8 >> i) & 1 == 1 {
+                        byte_pattern |= 0xffu128 << (i * 8);
                     }
                 }
-                out
+                let full = byte_pattern | (byte_pattern << 64);
+                (full, 0)
+            }
+        }
+        // 1111: FMOV (vector, immediate). op=0 is 4S, op=1 is 2D.
+        _ => {
+            if op == 0 {
+                (replicate(vfp_f32(imm8) as u128, 32), 0)
             } else {
-                return None;
+                if !q {
+                    return None;
+                }
+                let lane = vfp_f64(imm8) as u128;
+                (lane | (lane << 64), 0)
             }
         }
     };
-
-    // `op = 1` below cmode 1110 is `mvni`: the same expansion, ones-complemented.
-    if op == 1 && cmode < 0b1110 {
-        return Some(!value);
-    }
-    Some(value)
+    Some((value, merge))
 }
 
 fn decode_bitmask_immediate(sf: bool, n: u32, imms: u32, immr: u32) -> u64 {
@@ -6019,6 +6263,219 @@ fn write_reg(cpu: &mut Cpu, reg: u8, val: u64, sf: bool) {
 /// shifted-register data processing, multiply, bitfield, conditional select,
 /// load/store data and index registers — encoding 31 is the zero register, so
 /// `NEG Xd, Xm` (`SUB Xd, XZR, Xm`) and `MOV Xd, XZR` must read 0, not SP.
+/// ARM FP->integer conversion saturates at the destination type bounds and maps
+/// NaN to 0. `value` is already rounded to an integer.
+fn fp_to_int_saturated(value: f64, unsigned: bool, sf: bool) -> u64 {
+    if value.is_nan() {
+        return 0;
+    }
+    if unsigned {
+        let max = if sf { u64::MAX } else { u32::MAX as u64 };
+        if value <= 0.0 {
+            0
+        } else if value >= max as f64 {
+            max
+        } else {
+            value as u64
+        }
+    } else {
+        let min = if sf { i64::MIN as f64 } else { i32::MIN as f64 };
+        // For sf=false the upper bound is i32::MAX; fp_to_int_saturated is
+        // applied before write_xzr(sf=false), so clamp to 32-bit signed here.
+        let max = if sf { i64::MAX as f64 } else { i32::MAX as f64 };
+        if value <= min {
+            if sf { i64::MIN as u64 } else { (i32::MIN as u32) as u64 }
+        } else if value >= max {
+            if sf { i64::MAX as u64 } else { i32::MAX as u64 }
+        } else {
+            (value as i64) as u64
+        }
+    }
+}
+
+
+/// Scalar floating-point NaN predicates. `double` selects f64 (else f32 in
+/// the low 32 bits).
+fn fp_nan_info(bits: u64, double: bool) -> (bool, bool) {
+    let (exp_mask, frac_mask, qbit) = if double {
+        (0x7ff0_0000_0000_0000u64, 0x000f_ffff_ffff_ffffu64, 0x0008_0000_0000_0000u64)
+    } else {
+        (0x7f80_0000u64, 0x007f_ffffu64, 0x0040_0000u64)
+    };
+    let b = if double { bits } else { bits & 0xffff_ffff };
+    let is_nan = (b & exp_mask) == exp_mask && (b & frac_mask) != 0;
+    (is_nan, is_nan && (b & qbit) == 0)
+}
+
+fn fp_quiet(bits: u64, double: bool) -> u64 {
+    let qbit = if double { 0x0008_0000_0000_0000u64 } else { 0x0040_0000u64 };
+    bits | qbit
+}
+
+fn fp_default_nan(double: bool) -> u64 {
+    if double { 0x7ff8_0000_0000_0000 } else { 0x7fc0_0000 }
+}
+
+/// ARM FPProcessNaNs: a signalling NaN takes priority over a quiet one, and
+/// operand order breaks ties. Returns the quieted NaN result.
+fn fp_process_nans(a: u64, b: u64, double: bool) -> Option<u64> {
+    let (an, asn) = fp_nan_info(a, double);
+    let (bn, bsn) = fp_nan_info(b, double);
+    if asn {
+        return Some(fp_quiet(a, double));
+    }
+    if bsn {
+        return Some(fp_quiet(b, double));
+    }
+    if an {
+        return Some(fp_quiet(a, double));
+    }
+    if bn {
+        return Some(fp_quiet(b, double));
+    }
+    None
+}
+
+/// Scalar FP binary op with ARM-specified NaN / invalid-operation semantics
+/// (host x86 differs from AArch64 on default-NaN sign and sNaN priority).
+fn fp_bin_arm(op: u32, a: u64, b: u64, double: bool) -> u64 {
+    let sign_bit: u64 = if double { 1u64 << 63 } else { 1u64 << 31 };
+    let mask: u64 = if double { u64::MAX } else { 0xffff_ffff };
+    let a = a & mask;
+    let b = b & mask;
+    if let Some(nan) = fp_process_nans(a, b, double) {
+        return match op {
+            6 => nan ^ sign_bit, // FNMUL negates its NaN result too
+            7 => nan & !sign_bit, // FABD takes the absolute value
+            _ => nan,
+        };
+    }
+    let raw: u64;
+    if double {
+        let x = f64::from_bits(a);
+        let y = f64::from_bits(b);
+        raw = match op {
+            0 => {
+                if x.is_infinite() && y.is_infinite() && x.is_sign_positive() != y.is_sign_positive() {
+                    fp_default_nan(true)
+                } else {
+                    (x + y).to_bits()
+                }
+            }
+            1 => {
+                if x.is_infinite() && y.is_infinite() && x.is_sign_positive() == y.is_sign_positive() {
+                    fp_default_nan(true)
+                } else {
+                    (x - y).to_bits()
+                }
+            }
+            2 | 6 => {
+                if (x == 0.0 && y.is_infinite()) || (y == 0.0 && x.is_infinite()) {
+                    fp_default_nan(true)
+                } else {
+                    (x * y).to_bits()
+                }
+            }
+            3 => {
+                if (x == 0.0 && y == 0.0) || (x.is_infinite() && y.is_infinite()) {
+                    fp_default_nan(true)
+                } else {
+                    (x / y).to_bits()
+                }
+            }
+            4 | 5 => {
+                if x == 0.0 && y == 0.0 {
+                    let sx = a & sign_bit;
+                    let sy = b & sign_bit;
+                    if op == 4 {
+                        if sx == 0 || sy == 0 { 0 } else { sign_bit }
+                    } else if sx != 0 || sy != 0 {
+                        sign_bit
+                    } else {
+                        0
+                    }
+                } else if x == y || (op == 4) == (x > y) {
+                    a
+                } else {
+                    b
+                }
+            }
+            _ => {
+                if x.is_infinite() && y.is_infinite() && x.is_sign_positive() == y.is_sign_positive() {
+                    fp_default_nan(true)
+                } else {
+                    (x - y).abs().to_bits()
+                }
+            }
+        };
+    } else {
+        let x = f32::from_bits(a as u32);
+        let y = f32::from_bits(b as u32);
+        raw = match op {
+            0 => {
+                if x.is_infinite() && y.is_infinite() && x.is_sign_positive() != y.is_sign_positive() {
+                    fp_default_nan(false)
+                } else {
+                    (x + y).to_bits() as u64
+                }
+            }
+            1 => {
+                if x.is_infinite() && y.is_infinite() && x.is_sign_positive() == y.is_sign_positive() {
+                    fp_default_nan(false)
+                } else {
+                    (x - y).to_bits() as u64
+                }
+            }
+            2 | 6 => {
+                if (x == 0.0 && y.is_infinite()) || (y == 0.0 && x.is_infinite()) {
+                    fp_default_nan(false)
+                } else {
+                    (x * y).to_bits() as u64
+                }
+            }
+            3 => {
+                if (x == 0.0 && y == 0.0) || (x.is_infinite() && y.is_infinite()) {
+                    fp_default_nan(false)
+                } else {
+                    (x / y).to_bits() as u64
+                }
+            }
+            4 | 5 => {
+                if x == 0.0 && y == 0.0 {
+                    let sx = a & sign_bit;
+                    let sy = b & sign_bit;
+                    if op == 4 {
+                        if sx == 0 || sy == 0 { 0 } else { sign_bit }
+                    } else if sx != 0 || sy != 0 {
+                        sign_bit
+                    } else {
+                        0
+                    }
+                } else if x == y || (op == 4) == (x > y) {
+                    a
+                } else {
+                    b
+                }
+            }
+            _ => {
+                if x.is_infinite() && y.is_infinite() && x.is_sign_positive() == y.is_sign_positive() {
+                    fp_default_nan(false)
+                } else {
+                    (x - y).abs().to_bits() as u64
+                }
+            }
+        };
+    }
+    let mut r = raw & mask;
+    if fp_nan_info(r, double).0 {
+        r = fp_default_nan(double);
+    }
+    if op == 6 {
+        r ^= sign_bit;
+    }
+    r
+}
+
 fn read_xzr(cpu: &Cpu, reg: u8, sf: bool) -> u64 {
     if reg == 31 {
         return 0;
