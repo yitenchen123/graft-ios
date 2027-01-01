@@ -1040,7 +1040,9 @@ impl Vm {
                     let nv = read_xzr(&self.cpu, rt as u8, size == 3);
                     self.mem.write(addr, &nv.to_le_bytes()[..n])?;
                 }
-                write_xzr(&mut self.cpu, rt as u8, old, size == 3);
+                // CAS returns the old memory value in Rs (the first operand),
+                // not Rt: Rt is the value conditionally stored to memory.
+                write_xzr(&mut self.cpu, rs as u8, old, size == 3);
             }
             Insn::AcquireRelease { load, size, rt, rn } => {
                 let n = 1usize << size;
@@ -1751,7 +1753,7 @@ impl Vm {
                 }
                 self.cpu.q[rd as usize] = out;
             }
-            Insn::SimdLdN { n, q, size, store, post, rm, rn, rt } => {
+            Insn::SimdLdN { n, q, size, store, post, rm, rn, rt, interleave } => {
                 let esize = 8u32 << size;
                 let eb = (esize / 8) as usize;
                 let count = (if q { 128 } else { 64 }) / esize;
@@ -1775,7 +1777,7 @@ impl Vm {
                         let idx = (rt + k) % 32;
                         let reg = self.cpu.q[idx as usize].to_le_bytes();
                         for i in 0..count {
-                            let off = ((i * n + k) as usize) * eb;
+                            let off = (if interleave { i * n + k } else { k * count + i }) as usize * eb;
                             let src = i as usize * eb;
                             raw[off..off + eb].copy_from_slice(&reg[src..src + eb]);
                         }
@@ -1786,7 +1788,7 @@ impl Vm {
                     for k in 0..n {
                         let mut reg = 0u128;
                         for i in 0..count {
-                            let off = ((i * n + k) as usize) * eb;
+                            let off = (if interleave { i * n + k } else { k * count + i }) as usize * eb;
                             let mut v = 0u64;
                             for byte in 0..eb {
                                 v |= (raw[off + byte] as u64) << (byte * 8);
@@ -4015,7 +4017,7 @@ pub enum Insn {
     /// ADDP (vector, three-source): pairwise add of Vn and Vm.
     SimdAddpVec { q: bool, size: u32, rn: u32, rm: u32, rd: u32 },
     /// LD1/LD2/LD3/LD4 (single structure, no post-index): de-interleave.
-    SimdLdN { n: u32, q: bool, size: u32, store: bool, post: bool, rm: u32, rn: u32, rt: u32 },
+    SimdLdN { n: u32, q: bool, size: u32, store: bool, post: bool, rm: u32, rn: u32, rt: u32, interleave: bool },
     /// LD1R: load one element and replicate it to every lane of a vector.
     SimdLd1R { q: bool, size: u32, post: bool, rm: u32, rn: u32, rt: u32 },
     /// LD1/ST1 single-element structure: load/store one element of Vt[index]
@@ -5491,7 +5493,7 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
                 bytes: if opc >= 2 { 16 } else { 1u32 << size },
                 // S selects "shift by the access size"; without it the register
                 // is used unscaled, and `option` only says how to extend it.
-                shift: if scaled { size } else { 0 },
+                shift: if scaled { if opc >= 2 { 4 } else { size } } else { 0 },
                 extend: option,
                 rn: (insn >> 5) & 0x1f,
                 rm: (insn >> 16) & 0x1f,
@@ -5532,6 +5534,9 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
                 rm: (insn >> 16) & 0x1f,
                 rn: (insn >> 5) & 0x1f,
                 rt: insn & 0x1f,
+                // LD2/LD3/LD4 interleave elements across the n registers;
+                // LD1 with 2..4 registers fills them contiguously.
+                interleave: matches!(opcode, 0b1000 | 0b0100 | 0b0000),
             });
         }
     }
