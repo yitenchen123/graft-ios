@@ -551,11 +551,29 @@ pub extern "C" fn darwin_uml_vm_drop(addr: *mut c_void, len: c_ulong) -> c_int {
             let dst = (base + phys) as *mut c_void;
             let mut src_res = 0u8;
             let mut dst_res = 0u8;
-            if unsafe { mincore(page as *mut c_void, 4096, &mut src_res) } == 0
-                && src_res & 1 != 0
-                && unsafe { mincore(dst, 4096, &mut dst_res) } == 0
-                && dst_res & 1 != 0
-            {
+            // Publish whenever the kernel-space alias quarter has been touched.
+            // Requiring the direct physmap quarter to be resident first is wrong
+            // for freshly allocated pages: guest RAM is MAP_ANON, so a page that
+            // EROFS LZ4 just decompressed through a vmap/kmap alias is NOT
+            // resident at base+phys yet, and mincore(dst) == 0 skips the copy
+            // entirely. That leaves the file's PT_DYNAMIC page all zeros
+            // (observed as "empty/missing DT_HASH/DT_GNU_HASH" in libdl.so).
+            // Writing to the anonymous destination below demands it in safely.
+            // When dst is already resident, only overwrite it with non-zero
+            // shadow data so an untouched 4 KiB quarter of a resident 16 KiB
+            // host page cannot clobber live physical data with zeros.
+            let src_resident =
+                unsafe { mincore(page as *mut c_void, 4096, &mut src_res) } == 0
+                && src_res & 1 != 0;
+            let dst_resident =
+                unsafe { mincore(dst, 4096, &mut dst_res) } == 0
+                && dst_res & 1 != 0;
+            let src_nonzero = src_resident && unsafe {
+                std::slice::from_raw_parts(page as *const u8, 4096)
+                    .iter()
+                    .any(|&b| b != 0)
+            };
+            if src_resident && (!dst_resident || src_nonzero) {
                 unsafe {
                     std::ptr::copy_nonoverlapping(page as *const u8, dst as *mut u8, 4096);
                 }
