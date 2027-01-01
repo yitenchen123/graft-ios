@@ -1144,6 +1144,25 @@ fn diag_cstr(mem: &crate::mem::Memory, addr: u64, max: usize) -> String {
     s
 }
 
+/// Decode a writev() iovec array from guest memory into one printable string.
+fn diag_iov(mem: &crate::mem::Memory, iov: u64, count: usize, max: usize) -> String {
+    let mut out = String::new();
+    for i in 0..count.min(8) {
+        let base = match mem.read_u64(iov.wrapping_add((i * 16) as u64)) {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        let len = match mem.read_u64(iov.wrapping_add((i * 16 + 8) as u64)) {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        let take = (len as usize).min(max.saturating_sub(out.len()));
+        if take == 0 { continue; }
+        out.push_str(&diag_cstr(mem, base, take));
+    }
+    out
+}
+
 fn fault_event(regs: &mut GuestRegisters, addr: u64, write: bool, exec: bool) -> i32 {
     regs.fault.address = addr;
     regs.fault.error_code = if write { FAULT_WRITE } else if exec { FAULT_EXECUTE } else { 0 };
@@ -1201,7 +1220,7 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
         static M: AtomicI32 = AtomicI32::new(0);
         if regs.is_user != 0 {
             let pending = SYSCALL_PENDING.swap(-1, Ordering::SeqCst);
-            if pending >= 0 && M.fetch_add(1, Ordering::SeqCst) < 400 {
+            if pending >= 0 && M.fetch_add(1, Ordering::SeqCst) < 2000 {
                 eprintln!("[diag] SYSRET n={} nr={} x0={:#x}",
                           pending, SYSCALL_PENDING_NR.load(Ordering::SeqCst) as i64, regs.x[0]);
             }
@@ -1356,7 +1375,7 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                     static N: AtomicI32 = AtomicI32::new(0);
                     if regs.is_user != 0 {
                         let n = N.fetch_add(1, Ordering::SeqCst);
-                        if n < 400 {
+                        if n < 2000 {
                             let x = &state.vm.cpu.x;
                             let nr = x[8] as i64;
                             let extra = match nr {
@@ -1364,6 +1383,8 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                                 56 | 79 | 48 | 78 => diag_cstr(&state.vm.mem, x[1], 200),
                                 // write: buffer description
                                 64 => diag_cstr(&state.vm.mem, x[1], (x[2] as usize).min(200)),
+                                // writev: concatenate iovec buffers
+                                66 => diag_iov(&state.vm.mem, x[1], x[2] as usize, 200),
                                 // execve: path in a0
                                 221 => diag_cstr(&state.vm.mem, x[0], 200),
                                 _ => String::new(),
