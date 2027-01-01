@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 // the syscall awaiting its return value, and that syscall's number.
 static SYSCALL_PENDING: AtomicI32 = AtomicI32::new(-1);
 static SYSCALL_PENDING_NR: AtomicU64 = AtomicU64::new(0);
+static SYSCALL_PENDING_A1: AtomicU64 = AtomicU64::new(0);
 use std::sync::Mutex;
 
 // MAP_ANON is 0x1000 on Darwin (iOS/macOS) but 0x20 on Linux. Select by
@@ -727,7 +728,7 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
     // interpreter faults on the first fetch.
     if addr >= 0x7000_0000_0000 {
         static U: AtomicI32 = AtomicI32::new(0);
-        if U.fetch_add(1, Ordering::SeqCst) < 80 {
+        if U.fetch_add(1, Ordering::SeqCst) < 1200 {
             eprintln!("[diag] vm_map USER addr={:#x} len={:#x} fd={} off={:#x} prot={:#x} guest_code={} guest_writable={}",
                       addr, len, fd, offset, protection, _guest_code, _guest_writable);
         }
@@ -918,7 +919,7 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
         }
         {
             static G: AtomicI32 = AtomicI32::new(0);
-            if addr >= 0x7000_0000_0000 && G.fetch_add(1, Ordering::SeqCst) < 60 {
+            if addr >= 0x7000_0000_0000 && G.fetch_add(1, Ordering::SeqCst) < 1200 {
                 let head = &buf[..buf.len().min(8)];
                 eprintln!("[diag] vm_map USER-FILL addr={:#x} fd={} off={:#x} len={:#x} got={} code={} head={:02x?} base={:#x}",
                           addr, fd, offset, len, got, _guest_code, head, UML_PHYSMEM_BASE.load(Ordering::Relaxed));
@@ -1221,8 +1222,20 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
         if regs.is_user != 0 {
             let pending = SYSCALL_PENDING.swap(-1, Ordering::SeqCst);
             if pending >= 0 && M.fetch_add(1, Ordering::SeqCst) < 2000 {
+                let nr = SYSCALL_PENDING_NR.load(Ordering::SeqCst) as i64;
                 eprintln!("[diag] SYSRET n={} nr={} x0={:#x}",
-                          pending, SYSCALL_PENDING_NR.load(Ordering::SeqCst) as i64, regs.x[0]);
+                          pending, nr, regs.x[0]);
+                // mmap preview: show exactly what bytes the guest linker sees
+                // in a file-backed ELF fragment right after the syscall.
+                if nr == 222 && regs.x[0] >= 0x7000_0000_0000 && regs.x[0] < 0x8000_0000_0000 {
+                    static MP: AtomicI32 = AtomicI32::new(0);
+                    if MP.fetch_add(1, Ordering::SeqCst) < 260 {
+                        if let Ok(head) = state.vm.mem.read(regs.x[0], 48) {
+                            eprintln!("[diag] MMAP-HEAD n={} addr={:#x} len={:#x} head={:02x?}",
+                                      pending, regs.x[0], SYSCALL_PENDING_A1.load(Ordering::SeqCst), &head);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1391,12 +1404,13 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                             };
                             SYSCALL_PENDING.store(n, Ordering::SeqCst);
                             SYSCALL_PENDING_NR.store(x[8], Ordering::SeqCst);
+                            SYSCALL_PENDING_A1.store(x[1], Ordering::SeqCst);
                             if extra.is_empty() {
-                                eprintln!("[diag] SYSCALL n={} nr={} a0={:#x} a1={:#x} a2={:#x} a3={:#x} pc={:#x} lr={:#x}",
-                                          n, nr, x[0], x[1], x[2], x[3], pc, x[30]);
+                                eprintln!("[diag] SYSCALL n={} nr={} a0={:#x} a1={:#x} a2={:#x} a3={:#x} a4={:#x} a5={:#x} pc={:#x} lr={:#x}",
+                                          n, nr, x[0], x[1], x[2], x[3], x[4], x[5], pc, x[30]);
                             } else {
-                                eprintln!("[diag] SYSCALL n={} nr={} a0={:#x} a1={:#x} a2={:#x} a3={:#x} pc={:#x} lr={:#x} str=\"{}\"",
-                                          n, nr, x[0], x[1], x[2], x[3], pc, x[30], extra);
+                                eprintln!("[diag] SYSCALL n={} nr={} a0={:#x} a1={:#x} a2={:#x} a3={:#x} a4={:#x} a5={:#x} pc={:#x} lr={:#x} str=\"{}\"",
+                                          n, nr, x[0], x[1], x[2], x[3], x[4], x[5], pc, x[30], extra);
                             }
                         }
                     }
