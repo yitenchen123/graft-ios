@@ -11,6 +11,11 @@ use crate::interp::{decode, Insn, Vm};
 use crate::mem::{Prot, GUEST_PAGE};
 use std::ffi::{c_char, c_int, c_ulong, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+
+// Syscall trace for the very first user process (Android init): the index of
+// the syscall awaiting its return value, and that syscall's number.
+static SYSCALL_PENDING: AtomicI32 = AtomicI32::new(-1);
+static SYSCALL_PENDING_NR: AtomicU64 = AtomicU64::new(0);
 use std::sync::Mutex;
 
 // MAP_ANON is 0x1000 on Darwin (iOS/macOS) but 0x20 on Linux. Select by
@@ -1130,6 +1135,16 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
     let state = match st.as_mut() { Some(s) => s, None => return EVENT_FATAL };
     load_regs(&mut state.vm, regs, tls, fp_registers);
     {
+        static M: AtomicI32 = AtomicI32::new(0);
+        if regs.is_user != 0 {
+            let pending = SYSCALL_PENDING.swap(-1, Ordering::SeqCst);
+            if pending >= 0 && M.fetch_add(1, Ordering::SeqCst) < 400 {
+                eprintln!("[diag] SYSRET n={} nr={} x0={:#x}",
+                          pending, SYSCALL_PENDING_NR.load(Ordering::SeqCst) as i64, regs.x[0]);
+            }
+        }
+    }
+    {
         static N: AtomicI32 = AtomicI32::new(0);
         if N.fetch_add(1, Ordering::SeqCst) < 12 {
             let pc = state.vm.cpu.pc;
@@ -1274,6 +1289,19 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
         };
         if let Ok(Insn::Svc(imm)) = decode(insn) {
             if imm == 0 {
+                {
+                    static N: AtomicI32 = AtomicI32::new(0);
+                    if regs.is_user != 0 {
+                        let n = N.fetch_add(1, Ordering::SeqCst);
+                        if n < 400 {
+                            let x = &state.vm.cpu.x;
+                            SYSCALL_PENDING.store(n, Ordering::SeqCst);
+                            SYSCALL_PENDING_NR.store(x[8], Ordering::SeqCst);
+                            eprintln!("[diag] SYSCALL n={} nr={} a0={:#x} a1={:#x} a2={:#x} a3={:#x} a4={:#x} a5={:#x} pc={:#x} lr={:#x}",
+                                      n, x[8] as i64, x[0], x[1], x[2], x[3], x[4], x[5], pc, x[30]);
+                        }
+                    }
+                }
                 state.vm.cpu.pc = pc.wrapping_add(4);
                 regs.syscall = state.vm.cpu.x[8] as i64;
                 regs.original_x0 = state.vm.cpu.x[0];
