@@ -1338,13 +1338,17 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                     if pc.wrapping_sub(t) == 0x2b7b8 {
                         let c = &state.vm.cpu;
                         let rd = |a: u64| state.vm.mem.read_u64(a).unwrap_or(u64::MAX);
-                        let imp = rd(c.x[0]);
-                        let fb = rd(imp.wrapping_add(16));
-                        let fe = rd(imp.wrapping_add(24));
-                        eprintln!("[diag] BADCAST-TRACE seq={} pc={:#x} locale={:#x} id={:#x} imp={:#x} facets=[{:#x}..{:#x}] n={} id_state={} id_idx={} facet0={:#x} tpidr={:#x}",
-                                  SYSCALL_SEQ.load(Ordering::SeqCst), pc, c.x[0], c.x[1], imp,
-                                  fb, fe, fe.wrapping_sub(fb) / 8,
-                                  rd(c.x[1]), rd(c.x[1].wrapping_add(8)), rd(fb), c.tls);
+                        let x23 = c.x[23];
+                        let fb = rd(x23.wrapping_add(16));
+                        let fe = rd(x23.wrapping_add(24));
+                        let idx = rd(c.x[1].wrapping_add(8));
+                        let slot = if idx > 0 && idx < 4096 {
+                            rd(fb.wrapping_add((idx - 1) * 8))
+                        } else { u64::MAX };
+                        eprintln!("[diag] BADCAST-TRACE seq={} pc={:#x} x0={:#x} x19(id)={:#x} x22(tpidr)={:#x} x23(imp)={:#x} imp0={:#x} facets=[{:#x}..{:#x}] n={} id_state={} id_idx={} slot={:#x}",
+                                  SYSCALL_SEQ.load(Ordering::SeqCst), pc, c.x[0], c.x[19], c.x[22],
+                                  x23, rd(x23), fb, fe, fe.wrapping_sub(fb) / 8,
+                                  rd(c.x[1]), idx, slot);
                     }
                     if let Ok(mut ring) = BL_RING.lock() {
                         if ring.len() >= 200000 { ring.drain(..100000); }
