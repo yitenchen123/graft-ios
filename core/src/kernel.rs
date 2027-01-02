@@ -140,6 +140,14 @@ static KERNEL_LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 static GOT_RESCUE: Mutex<std::collections::BTreeMap<u64, Vec<u8>>> =
     Mutex::new(std::collections::BTreeMap::new());
 
+/// Set when the guest first calls fork-style clone (no CLONE_VM). Before that,
+/// linker64's program-name/auxv setup is sensitive to shadow preservation on
+/// MAP_FIXED re-maps; after fork, each child's COW pages have fresh phys
+/// offsets whose host backing is zero while the authoritative EL0 data lives
+/// only in `vm.mem`, so aggressive preservation is required to keep the TLS
+/// canary alive (klog30/32 vs klog33).
+static FORK_SEEN: AtomicBool = AtomicBool::new(false);
+
 /// Host shadow VA (4 KiB quarter) -> guest physical offset it backs. Used by
 /// `darwin_uml_vm_drop` to publish dirty quarters written through kernel-space
 /// vmap/kmap aliases (EROFS decompression, io_uring/bvec copies) back into the
@@ -1064,7 +1072,8 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
                 let doff = (lo - addr) as usize;
                 let dlen = (hi - lo) as usize;
                 let backing_zero = dlen == 0 || buf[doff..doff + dlen].iter().all(|&b| b == 0);
-                if _guest_writable == 0 || offset == 0x7ffff000 || backing_zero {
+                if _guest_writable == 0 || offset == 0x7ffff000 || backing_zero
+                    || FORK_SEEN.load(Ordering::Relaxed) {
                     let snap = match KERNEL_STATE.lock() {
                         Ok(st) => st.as_ref().and_then(|s| {
                             s.vm.mem.read(page, GUEST_PAGE as usize).ok()
@@ -1091,7 +1100,9 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
                 live = Some(merged);
             }
         }
-        if live.is_none() && is_guest_user_addr(addr) {
+        if live.is_none() && is_guest_user_addr(addr)
+            && (_guest_writable == 0 || offset == 0x7ffff000
+                || FORK_SEEN.load(Ordering::Relaxed)) {
             // Per-guest-page restore: the re-map comes in 4096-byte guest pages
             // while the preceding unmap was 16384-byte host-page aligned, so a
             // single exact-address lookup misses pages after the first in the
@@ -1134,7 +1145,9 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
         // down without going through darwin_uml_vm_unmap (e.g. a MAP_FIXED host
         // re-map) leaves prot_at()==None even though the data is still legible,
         // and gating here is exactly what missed the second GOT page.
-        if live.is_none() && is_guest_user_addr(addr) {
+        if live.is_none() && is_guest_user_addr(addr)
+            && (_guest_writable == 0 || offset == 0x7ffff000
+                || FORK_SEEN.load(Ordering::Relaxed)) {
             if let Ok(st) = KERNEL_STATE.lock() {
                 if let Some(state) = st.as_ref() {
                     if let Ok(bytes) = state.vm.mem.read(addr, len as usize) {
@@ -1755,6 +1768,14 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                             }
                         }
                     }
+                }
+                if regs.is_user != 0 && state.vm.cpu.x[8] == 220
+                    && (state.vm.cpu.x[0] & 0x100) == 0
+                    && !FORK_SEEN.load(Ordering::Relaxed) {
+                    FORK_SEEN.store(true, Ordering::SeqCst);
+                    if let Ok(mut r) = GOT_RESCUE.lock() { r.clear(); }
+                    eprintln!("[diag] FORK-SEEN flags={:#x} steps={}",
+                              state.vm.cpu.x[0], KERNEL_STEPS.load(Ordering::Relaxed));
                 }
                 state.vm.cpu.pc = pc.wrapping_add(4);
                 regs.syscall = state.vm.cpu.x[8] as i64;
