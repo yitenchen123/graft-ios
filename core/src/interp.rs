@@ -1383,17 +1383,27 @@ impl Vm {
                 self.cpu.q[rd as usize] = out;
             }
             Insn::SimdExt { q, rn, rm, rd, imm } => {
-                // EXT Vd, Vn, Vm, #imm: bytes imm..15 come from Vn, and the
+                // EXT Vd, Vn, Vm, #imm: bytes imm.. come from Vn, and the
                 // remaining low bytes of Vm wrap into the top of the result.
                 let a = self.cpu.q[rn as usize];
                 let b = self.cpu.q[rm as usize];
                 let shift = imm * 8;
-                let out = if shift == 0 {
-                    a
+                let out = if q {
+                    if shift == 0 {
+                        a
+                    } else {
+                        (a >> shift) | (b << (128 - shift))
+                    }
                 } else {
-                    (a >> shift) | (b << (128 - shift))
+                    // The 8B form concatenates only the low 64 bits of each
+                    // source, so Vm sits at bit 64 — not bit 128. Shifting a
+                    // 128-bit concat and keeping the low 64 bits makes the
+                    // wrap-around byte survive.
+                    let concat = (a & 0xffff_ffff_ffff_ffff)
+                        | ((b & 0xffff_ffff_ffff_ffff) << 64);
+                    (concat >> shift) & 0xffff_ffff_ffff_ffff
                 };
-                self.cpu.q[rd as usize] = if q { out } else { out & 0xffff_ffff_ffff_ffff };
+                self.cpu.q[rd as usize] = out;
             }
             Insn::SimdPerm { op, size, q, rn, rm, rd } => {
                 let a = self.cpu.q[rn as usize];
@@ -7420,6 +7430,29 @@ mod tests {
         vm.cpu.q[15] = 2;
         vm.exec_one(decode(0x0eefe08b).unwrap(), 0).unwrap();
         assert_eq!(vm.cpu.q[11], 0x1_0000_0000_0000_0000u128);
+    }
+
+    #[test]
+    fn ext_8b_concatenates_only_low_halves() {
+        // Real GHASH instruction `ext v16.8b, v5.8b, v5.8b, #1` (0x2e0508b0):
+        // the 8B form concatenates the low 64 bits of each source, so the
+        // wrap-around byte from Vm must land in result byte 7.
+        match decode(0x2e0508b0).unwrap() {
+            Insn::SimdExt { q, rn, rm, rd, imm } => {
+                assert_eq!((q, rn, rm, rd, imm), (false, 5, 5, 16, 1));
+            }
+            other => panic!("expected ext.8b, got {other:?}"),
+        }
+        let mut vm = Vm::new();
+        vm.cpu.q[5] = 0xefcd_ab89_6745_2301;
+        vm.exec_one(decode(0x2e0508b0).unwrap(), 0).unwrap();
+        assert_eq!(vm.cpu.q[16], 0x01ef_cdab_8967_4523);
+
+        // 16B form `ext v3.16b, v1.16b, v2.16b, #8` keeps using 128-bit halves.
+        vm.cpu.q[1] = 0x1111_1111_1111_1111_0706_0504_0302_0100;
+        vm.cpu.q[2] = 0xffff_ffff_ffff_ffff_0f0e_0d0c_0b0a_0908;
+        vm.exec_one(decode(0x6e024023).unwrap(), 0).unwrap();
+        assert_eq!(vm.cpu.q[3], 0x0f0e_0d0c_0b0a_0908_1111_1111_1111_1111);
     }
 
     #[test]
