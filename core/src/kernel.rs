@@ -1040,14 +1040,18 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
         //   (2) in-place shadow snapshot: covers kernels that re-map WITHOUT a
         //       preceding unmap.
         let mut live: Option<Vec<u8>> = None;
-        // Preserve interpreter-dirty EL0 writes across ANY user re-map.
-        // `uaccess` only publishes dirty shadow pages on copy_from_user; a
-        // demand fault, MAP_FIXED or mprotect re-map rebuilds the shadow from
-        // the guest-physical backing and would otherwise silently discard
-        // un-published EL0 writes (observed as an empty std::locale facet
-        // table in libc++.so .bss -> use_facet() throws std::bad_cast and
-        // Android init aborts in phase 2). Merge the live dirty shadow bytes
-        // into buf before the shadow is torn down below.
+        // Preserve ALL live user shadow content across ANY user re-map.
+        // Guest RAM is MAP_ANON on the host, so the guest-physical backing at
+        // UML_PHYSMEM_BASE + offset is frequently still zero even for a mapped
+        // file/anon VMA: EL0 writes only live in `vm.mem`, and an earlier
+        // uaccess publish clears the dirty bit without guaranteeing the host
+        // mirror is populated (fork/dup_mmap re-maps the child's VMA with a
+        // fresh physical offset whose backing is zero). Gating preservation on
+        // `dirty_page_bytes` or `_guest_writable == 0` therefore WIPES live
+        // TLS/canary/stack/.bss bytes — observed in klog30 as fork's child
+        // losing `tpidr+40` canary 0x61b806579f617d63 -> 0 and aborting with
+        // "stack corruption detected (-fstack-protector)". Any non-zero live
+        // shadow page at the same VA is authoritative for a re-map of that VA.
         if is_guest_user_addr(addr) {
             let end = addr.saturating_add(len);
             let mut merged = vec![0u8; len as usize];
@@ -1056,15 +1060,8 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
             while page < end {
                 let snap = match KERNEL_STATE.lock() {
                     Ok(st) => st.as_ref().and_then(|s| {
-                        if offset == 0x7ffff000 {
-                            // Anonymous VMA: shadow is authoritative; preserve
-                            // any non-zero live content even if the dirty bit
-                            // was cleared by an earlier uaccess publish.
-                            s.vm.mem.read(page, GUEST_PAGE as usize).ok()
-                                .filter(|b| b.iter().any(|&x| x != 0))
-                        } else {
-                            s.vm.mem.dirty_page_bytes(page)
-                        }
+                        s.vm.mem.read(page, GUEST_PAGE as usize).ok()
+                            .filter(|b| b.iter().any(|&x| x != 0))
                     }),
                     Err(_) => None,
                 };
@@ -1091,8 +1088,7 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
                 live = Some(merged);
             }
         }
-        if live.is_none() && is_guest_user_addr(addr)
-            && (_guest_writable == 0 || offset == 0x7ffff000) {
+        if live.is_none() && is_guest_user_addr(addr) {
             // Per-guest-page restore: the re-map comes in 4096-byte guest pages
             // while the preceding unmap was 16384-byte host-page aligned, so a
             // single exact-address lookup misses pages after the first in the
@@ -1126,8 +1122,7 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
         // down without going through darwin_uml_vm_unmap (e.g. a MAP_FIXED host
         // re-map) leaves prot_at()==None even though the data is still legible,
         // and gating here is exactly what missed the second GOT page.
-        if live.is_none() && is_guest_user_addr(addr)
-            && (_guest_writable == 0 || offset == 0x7ffff000) {
+        if live.is_none() && is_guest_user_addr(addr) {
             if let Ok(st) = KERNEL_STATE.lock() {
                 if let Some(state) = st.as_ref() {
                     if let Ok(bytes) = state.vm.mem.read(addr, len as usize) {
