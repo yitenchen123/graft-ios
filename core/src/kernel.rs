@@ -1663,9 +1663,14 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                                 221 => diag_cstr(&state.vm.mem, x[0], 200),
                                 // clone: decode TLS / SETTLS so thread-local
                                 // initialization can be verified offline
-                                220 => format!("CLONE flags={:#x} newsp={:#x} parent_tid={:#x} tls={:#x} child_tid={:#x} settls={} x28={:#x} tpidr={:#x}",
-                                               x[0], x[1], x[2], x[3], x[4], (x[0] & 0x80000) != 0,
-                                               state.vm.cpu.x[28], state.vm.cpu.tls),
+                                220 => {
+                                    let tp = state.vm.cpu.tls;
+                                    let tinfo = state.vm.mem.read_u64(tp.wrapping_add(8)).unwrap_or(u64::MAX);
+                                    let canary = state.vm.mem.read_u64(tinfo.wrapping_add(40)).unwrap_or(u64::MAX);
+                                    format!("CLONE flags={:#x} newsp={:#x} parent_tid={:#x} tls={:#x} child_tid={:#x} settls={} x28={:#x} tpidr={:#x} tinfo={:#x} canary={:#x}",
+                                            x[0], x[1], x[2], x[3], x[4], (x[0] & 0x80000) != 0,
+                                            state.vm.cpu.x[28], tp, tinfo, canary)
+                                }
                                 _ => String::new(),
                             };
                             SYSCALL_PENDING.store(n, Ordering::SeqCst);
@@ -1699,6 +1704,16 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                             } else {
                                 eprintln!("[diag] SYSCALL n={} nr={} a0={:#x} a1={:#x} a2={:#x} a3={:#x} a4={:#x} a5={:#x} pc={:#x} lr={:#x} str=\"{}\"",
                                           n, nr, x[0], x[1], x[2], x[3], x[4], x[5], pc, x[30], extra);
+                                if extra.contains("stack corruption detected") {
+                                    let c = &state.vm.cpu;
+                                    let rd = |a: u64| state.vm.mem.read_u64(a).unwrap_or(u64::MAX);
+                                    let tp = c.tls;
+                                    let tinfo = rd(tp.wrapping_add(8));
+                                    let canary = rd(tinfo.wrapping_add(40));
+                                    let stack: Vec<u64> = (0..8).map(|i| rd(c.sp.wrapping_add(i * 8))).collect();
+                                    eprintln!("[diag] CANARY-FAIL n={} pc={:#x} lr={:#x} sp={:#x} fp={:#x} x28={:#x} tpidr={:#x} tinfo={:#x} canary={:#x} stack={:016x?}",
+                                              n, pc, c.x[30], c.sp, c.x[29], c.x[28], tp, tinfo, canary, stack);
+                                }
                                 if extra.contains("libc++abi: terminating") || extra.contains("Fatal signal") {
                                     static DUMPED: AtomicBool = AtomicBool::new(false);
                                     if !DUMPED.swap(true, Ordering::SeqCst) {
