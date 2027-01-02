@@ -22,6 +22,10 @@ static SYSCALL_PENDING_A2: AtomicU64 = AtomicU64::new(0);
 // Sequence number of the most recent user syscall, used to correlate call
 // ring entries with the exact point where a C++ exception is thrown.
 static SYSCALL_SEQ: AtomicU32 = AtomicU32::new(0);
+// Unique guest PCs executed around the BoringSSL FIPS AES-GCM KAT, dumped on
+// fatal signal so the exact GHASH instruction stream can be cross-checked
+// against qemu-aarch64-static.
+static KAT_PCS: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
 // Long call history (BL/BLR) tagged with the syscall sequence, dumped when
 // libc++abi terminates so the ORIGINAL throw site is not pushed out by the
 // thousands of BLs executed while unwinding through personality routines.
@@ -1417,6 +1421,15 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
         let pc = state.vm.cpu.pc;
         let insn = match state.vm.mem.fetch_u32(pc) {
             Ok(insn) => {
+                let seq = SYSCALL_SEQ.load(Ordering::SeqCst);
+                if (990..=1007).contains(&seq) {
+                    if let Ok(mut pcs) = KAT_PCS.lock() {
+                        let set = pcs.get_or_insert_with(std::collections::HashSet::new);
+                        if set.len() < 30000 {
+                            set.insert(pc);
+                        }
+                    }
+                }
                 // Record direct/indirect calls to pinpoint the throw site of a
                 // C++ exception without instrumenting guest binaries.
                 let target = if insn & 0xfc000000 == 0x94000000 {
@@ -1653,6 +1666,14 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                                             let win: Vec<_> = ring.iter()
                                                 .filter(|&&(_, _, s)| s >= 900 && s <= 1060)
                                                 .collect();
+                                            if let Ok(pcs) = KAT_PCS.lock() {
+                                                if let Some(set) = pcs.as_ref() {
+                                                    let mut v: Vec<u64> = set.iter().copied().collect();
+                                                    v.sort_unstable();
+                                                    let s: Vec<String> = v.iter().map(|p| format!("{:x}", p)).collect();
+                                                    eprintln!("[diag] KAT-PC count={} pcs={}", v.len(), s.join(","));
+                                                }
+                                            }
                                             eprintln!("[diag] CALL-RING total={} window={} (syscall seq 900..1060)",
                                                       ring.len(), win.len());
                                             for (i, &(from, to, s)) in win.iter().take(2000).enumerate() {
