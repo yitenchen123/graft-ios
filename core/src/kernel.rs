@@ -620,20 +620,40 @@ pub extern "C" fn darwin_uml_vm_discard_if_stale(addr: c_ulong, fd: c_int, off: 
     if base == 0 || off >= 0x8_0000_0000 { return 0; }
     let va = (addr as u64) & !0xfff;
     if va < 0x7000_0000_0000 { return 0; }
+
+    // UML passes UMM_ANON (0x7ffff000) as the phys offset for EVERY anonymous
+    // user mapping; it is a sentinel, not a distinct physical page. Writing
+    // the shadow to UML_PHYSMEM_BASE + 0x7ffff000 aliases all anonymous pages
+    // onto one physical page: a later remap of libc++.so's .bss reads whatever
+    // anonymous page was published last and zeroes earlier writes (observed in
+    // klog20: std::locale __imp_->facets[1..19] all NULL while [20..29] were
+    // intact -> std::bad_cast -> Android init SIGABRT). For anonymous pages the
+    // interpreter shadow stays authoritative (dirty bit kept so re-maps can
+    // restore it) and we mirror the bytes to the host VA itself, which is what
+    // copy_from_user() actually reads.
+    let anon = off == 0x7ffff000;
     let bytes = {
-        let Ok(mut st) = KERNEL_STATE.lock() else { return 0 };
-        let Some(state) = st.as_mut() else { return 0 };
+        let Ok(st) = KERNEL_STATE.lock() else { return 0 };
+        let Some(state) = st.as_ref() else { return 0 };
         // Only interpreter-written pages are authoritative over physical RAM.
         // During exec the kernel fills the initial stack through its own
         // mapping without a shadow sync; publishing such a partially synced
         // shadow wipes that data (observed: newfstatat("/init") -ENOENT).
-        if !state.vm.mem.take_dirty(va) { return 0; }
+        if !anon && !state.vm.mem.is_dirty(va) { return 0; }
         match state.vm.mem.read(va, GUEST_PAGE as usize) {
             Ok(b) => b,
             Err(_) => return 0,
         }
     };
-    let dst = (base + off) as *mut u8;
+    if !anon {
+        // Clear dirty only after publishing to the real guest-physical page.
+        if let Ok(mut st) = KERNEL_STATE.lock() {
+            if let Some(state) = st.as_mut() {
+                let _ = state.vm.mem.take_dirty(va);
+            }
+        }
+    }
+    let dst = if anon { va as *mut u8 } else { (base + off) as *mut u8 };
     let differs = unsafe {
         let cur = std::slice::from_raw_parts(dst as *const u8, GUEST_PAGE as usize);
         cur != &bytes[..]
@@ -894,7 +914,9 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
     // Large guest-RAM maps are left zero-filled (macOS faults pages in lazily).
     if len <= 16 * 1024 * 1024 && (fd >= 0 || addr < 0x7000_0000_0000) {
         let mut buf = vec![0u8; len as usize];
-        let mut got = if fd >= 0 {
+        // UMM_ANON (0x7ffff000) is a shared sentinel offset used for EVERY
+        // anonymous user mapping, never a real file/physmap offset.
+        let mut got = if fd >= 0 && offset != 0x7ffff000 {
             unsafe { pread(fd, buf.as_mut_ptr() as *mut c_void, buf.len(), offset as i64) }
         } else { -1 };
 
@@ -910,7 +932,7 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
         // written by sync_from_buffer (e.g. the initial stack).
         if got <= 0 || buf.iter().all(|&b| b == 0) {
             let base = UML_PHYSMEM_BASE.load(Ordering::Relaxed);
-            if base != 0 && offset < 0x8_0000_0000_0000 {
+            if base != 0 && offset != 0x7ffff000 && offset < 0x8_0000_0000_0000 {
                 let host = (base + offset) as *const u8;
                 let page = { let v = unsafe { getpagesize() }; if v > 0 { v as usize } else { 4096 } };
                 let mut residency = 0u8;
@@ -984,7 +1006,17 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
             let mut page = addr & !0xfff;
             while page < end {
                 let snap = match KERNEL_STATE.lock() {
-                    Ok(st) => st.as_ref().and_then(|s| s.vm.mem.dirty_page_bytes(page)),
+                    Ok(st) => st.as_ref().and_then(|s| {
+                        if offset == 0x7ffff000 {
+                            // Anonymous VMA: shadow is authoritative; preserve
+                            // any non-zero live content even if the dirty bit
+                            // was cleared by an earlier uaccess publish.
+                            s.vm.mem.read(page, GUEST_PAGE as usize).ok()
+                                .filter(|b| b.iter().any(|&x| x != 0))
+                        } else {
+                            s.vm.mem.dirty_page_bytes(page)
+                        }
+                    }),
                     Err(_) => None,
                 };
                 if let Some(bytes) = snap {
@@ -1010,7 +1042,8 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
                 live = Some(merged);
             }
         }
-        if live.is_none() && addr >= 0x7000_0000_0000 && _guest_writable == 0 {
+        if live.is_none() && addr >= 0x7000_0000_0000
+            && (_guest_writable == 0 || offset == 0x7ffff000) {
             // Per-guest-page restore: the re-map comes in 4096-byte guest pages
             // while the preceding unmap was 16384-byte host-page aligned, so a
             // single exact-address lookup misses pages after the first in the
@@ -1044,7 +1077,8 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
         // down without going through darwin_uml_vm_unmap (e.g. a MAP_FIXED host
         // re-map) leaves prot_at()==None even though the data is still legible,
         // and gating here is exactly what missed the second GOT page.
-        if live.is_none() && addr >= 0x7000_0000_0000 && _guest_writable == 0 {
+        if live.is_none() && addr >= 0x7000_0000_0000
+            && (_guest_writable == 0 || offset == 0x7ffff000) {
             if let Ok(st) = KERNEL_STATE.lock() {
                 if let Some(state) = st.as_ref() {
                     if let Ok(bytes) = state.vm.mem.read(addr, len as usize) {

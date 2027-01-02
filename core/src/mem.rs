@@ -546,6 +546,14 @@ impl Memory {
         self.copy_in_checked(addr, bytes, true, false)
     }
 
+    /// Report the interpreter-dirty bit of the page containing `addr` without
+    /// clearing it. Anonymous VMA pages keep their dirty bit set because their
+    /// authoritative contents live in the shadow, not at a physmap offset.
+    pub fn is_dirty(&self, addr: u64) -> bool {
+        let base = align_down(addr, GUEST_PAGE);
+        self.pages.get(&base).map(|p| p.dirty).unwrap_or(false)
+    }
+
     /// Consume and report the interpreter-dirty bit of the page containing
     /// `addr`. Returns false when the page is absent or was never stored to by
     /// interpreted code since it was last published.
@@ -929,8 +937,11 @@ mod tests {
         mem.map_with_prot(0x1000, vec![0u8; GUEST_PAGE as usize], Prot::RWX)
             .unwrap();
         assert!(mem.dirty_page_bytes(0x1000).is_none());
+        assert!(!mem.is_dirty(0x1000));
         mem.write(0x1020, &[0xde, 0xad, 0xbe, 0xef]).unwrap();
+        assert!(mem.is_dirty(0x1000));
         let snap = mem.dirty_page_bytes(0x1000).unwrap();
+        assert!(mem.is_dirty(0x1000));
         assert_eq!(&snap[0x20..0x24], &[0xde, 0xad, 0xbe, 0xef]);
         // Snapshotting must not clear the dirty bit: uaccess still needs to
         // publish the page if no re-map happens.
