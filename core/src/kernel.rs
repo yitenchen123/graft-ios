@@ -849,10 +849,13 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
     // Guest RAM is anonymous (never MAP_SHARED) so there is no file EOF to
     // SIGBUS on when the kernel touches the iomem tail.
     // Preserve the untouched quarters of a 16 KiB host page when the kernel
-    // re-maps a single 4 KiB init_mm PTE slot into it: MAP_FIXED|MAP_ANON
-    // otherwise wipes the other three live quarters.
+    // re-maps a single 4 KiB slot into it: MAP_FIXED|MAP_ANON otherwise wipes
+    // the other three live quarters. This applies to USER mappings too —
+    // mprotect/COW on a single 4 KiB guest page re-enters here with a 16 KiB
+    // host-aligned span, and wiping the adjacent three quarters silently
+    // zeroed live .data/.bss bytes (suspected in the libcrypto AES-GCM KAT).
     let saved_host_page: Option<(usize, Vec<u8>)> =
-        if addr < 0x7000_0000_0000 && span <= page {
+        if span <= page {
             let mut res = 0u8;
             if unsafe { mincore(aligned as *mut c_void, page, &mut res) } == 0 && res & 1 != 0 {
                 let bytes = unsafe {
@@ -1264,6 +1267,36 @@ fn diag_iov(mem: &crate::mem::Memory, iov: u64, count: usize, max: usize) -> Str
     out
 }
 
+/// Raw hex dump of a write()/writev() payload, used to compare the expected
+/// and calculated AES-GCM KAT bytes without string truncation.
+fn diag_buf_hex(mem: &crate::mem::Memory, addr: u64, len: usize) -> String {
+    let mut out = String::new();
+    if let Ok(b) = mem.read(addr, len.min(160)) {
+        for byte in b {
+            out.push_str(&format!("{:02x}", byte));
+        }
+    }
+    out
+}
+
+fn diag_iov_hex(mem: &crate::mem::Memory, iov: u64, count: usize, max: usize) -> String {
+    let mut out = String::new();
+    for i in 0..count.min(8) {
+        let base = match mem.read_u64(iov.wrapping_add((i * 16) as u64)) {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        let len = match mem.read_u64(iov.wrapping_add((i * 16 + 8) as u64)) {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        let take = (len as usize).min(max.saturating_sub(out.len() / 2));
+        if take == 0 { continue; }
+        out.push_str(&format!("[{}]", diag_buf_hex(mem, base, take)));
+    }
+    out
+}
+
 fn fault_event(regs: &mut GuestRegisters, addr: u64, write: bool, exec: bool) -> i32 {
     regs.fault.address = addr;
     regs.fault.error_code = if write { FAULT_WRITE } else if exec { FAULT_EXECUTE } else { 0 };
@@ -1558,6 +1591,26 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                             SYSCALL_PENDING.store(n, Ordering::SeqCst);
                             SYSCALL_PENDING_NR.store(x[8], Ordering::SeqCst);
                             SYSCALL_PENDING_A1.store(x[1], Ordering::SeqCst);
+                            // BoringSSL FIPS KAT prints expected/calculated
+                            // ciphertext as raw hex; dump it verbatim so a
+                            // mismatch can be classified (zeroed vs corrupted).
+                            if nr == 64 || nr == 66 {
+                                static KAT_HEX: AtomicI32 = AtomicI32::new(0);
+                                if extra.contains("AES-GCM-encrypt KAT failed") {
+                                    KAT_HEX.store(10, Ordering::SeqCst);
+                                }
+                                if KAT_HEX.load(Ordering::SeqCst) > 0 {
+                                    KAT_HEX.fetch_sub(1, Ordering::SeqCst);
+                                    let hex = if nr == 66 {
+                                        diag_iov_hex(&state.vm.mem, x[1], x[2] as usize, 160)
+                                    } else {
+                                        diag_buf_hex(&state.vm.mem, x[1], (x[2] as usize).min(160))
+                                    };
+                                    if !hex.is_empty() {
+                                        eprintln!("[diag] KAT-HEX n={} nr={} {}", n, nr, hex);
+                                    }
+                                }
+                            }
                             if extra.is_empty() {
                                 eprintln!("[diag] SYSCALL n={} nr={} a0={:#x} a1={:#x} a2={:#x} a3={:#x} a4={:#x} a5={:#x} pc={:#x} lr={:#x}",
                                           n, nr, x[0], x[1], x[2], x[3], x[4], x[5], pc, x[30]);
@@ -1569,9 +1622,9 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                                     if !DUMPED.swap(true, Ordering::SeqCst) {
                                         if let Ok(ring) = BL_RING.lock() {
                                             let win: Vec<_> = ring.iter()
-                                                .filter(|&&(_, _, s)| s >= 955 && s <= 1005)
+                                                .filter(|&&(_, _, s)| s >= 900 && s <= 1060)
                                                 .collect();
-                                            eprintln!("[diag] CALL-RING total={} window={} (syscall seq 955..1005)",
+                                            eprintln!("[diag] CALL-RING total={} window={} (syscall seq 900..1060)",
                                                       ring.len(), win.len());
                                             for (i, &(from, to, s)) in win.iter().take(2000).enumerate() {
                                                 eprintln!("[diag] CALL {:03} seq={}: {:#x} -> {:#x}", i, s, from, to);
