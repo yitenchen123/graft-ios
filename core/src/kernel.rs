@@ -1206,14 +1206,14 @@ pub extern "C" fn darwin_uml_vm_unmap(address: *mut c_void, length: c_ulong) -> 
                 while page < end {
                     if let Ok(bytes) = state.vm.mem.read(page, GUEST_PAGE as usize) {
                         if bytes.iter().any(|&b| b != 0) {
-                            if let Ok(mut r) = GOT_RESCUE.lock() {
-                                r.insert(page, bytes);
-                            }
                             static U: AtomicI32 = AtomicI32::new(0);
                             if U.fetch_add(1, Ordering::SeqCst) < 16 {
                                 eprintln!("[diag] UNMAP-RESCUE page={:#x} nonzero={} head={:02x?}",
                                           page, bytes.iter().filter(|&&b| b != 0).count(),
                                           &bytes[..bytes.len().min(8)]);
+                            }
+                            if let Ok(mut r) = GOT_RESCUE.lock() {
+                                r.insert(page, bytes);
                             }
                         }
                     }
