@@ -1332,6 +1332,18 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                     Some(state.vm.cpu.x[((insn >> 5) & 31) as usize])
                 } else { None };
                 if let Some(t) = target {
+                    // libc++.so std::locale::use_facet (0xf138c) calls
+                    // __cxa_bad_cast (0xc5bd4): the distance is ASLR-invariant.
+                    // Dump the live locale/facet state at the exact throw site.
+                    if pc.wrapping_sub(t) == 0x2b758 {
+                        let c = &state.vm.cpu;
+                        let rd = |a: u64| state.vm.mem.read_u64(a).unwrap_or(u64::MAX);
+                        let imp = rd(c.x[0]);
+                        eprintln!("[diag] BADCAST-TRACE pc={:#x} locale={:#x} id={:#x} imp={:#x} facets=[{:#x}..{:#x}] id_idx={} tpidr={:#x} x19={:#x} x23={:#x}",
+                                  pc, c.x[0], c.x[1], imp,
+                                  rd(imp.wrapping_add(16)), rd(imp.wrapping_add(24)),
+                                  rd(c.x[1].wrapping_add(8)), c.tls, c.x[19], c.x[23]);
+                    }
                     if let Ok(mut ring) = BL_RING.lock() {
                         if ring.len() >= 200000 { ring.drain(..100000); }
                         ring.push((pc, t, SYSCALL_SEQ.load(Ordering::SeqCst)));
