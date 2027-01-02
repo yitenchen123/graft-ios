@@ -1040,38 +1040,41 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
         //   (2) in-place shadow snapshot: covers kernels that re-map WITHOUT a
         //       preceding unmap.
         let mut live: Option<Vec<u8>> = None;
-        // Preserve ALL live user shadow content across ANY user re-map.
-        // Guest RAM is MAP_ANON on the host, so the guest-physical backing at
-        // UML_PHYSMEM_BASE + offset is frequently still zero even for a mapped
-        // file/anon VMA: EL0 writes only live in `vm.mem`, and an earlier
-        // uaccess publish clears the dirty bit without guaranteeing the host
-        // mirror is populated (fork/dup_mmap re-maps the child's VMA with a
-        // fresh physical offset whose backing is zero). Gating preservation on
-        // `dirty_page_bytes` or `_guest_writable == 0` therefore WIPES live
-        // TLS/canary/stack/.bss bytes — observed in klog30 as fork's child
-        // losing `tpidr+40` canary 0x61b806579f617d63 -> 0 and aborting with
-        // "stack corruption detected (-fstack-protector)". Any non-zero live
-        // shadow page at the same VA is authoritative for a re-map of that VA.
+        // Preserve live EL0 shadow bytes across user re-maps when the backing
+        // supplies nothing. Guest RAM is MAP_ANON on the host, so the backing
+        // at UML_PHYSMEM_BASE + offset is frequently still zero: EL0 writes
+        // only live in `vm.mem`, and an earlier uaccess publish clears the
+        // dirty bit without guaranteeing the host mirror was populated (fork
+        // re-maps the child's TLS VMA with a fresh physical offset whose
+        // backing is zero). Gating preservation on dirty alone WIPES live
+        // TLS/canary bytes — observed in klog30 as fork's child losing
+        // `tpidr+40` canary 0x61b806579f617d63 -> 0 and aborting with
+        // "stack corruption detected (-fstack-protector)". But unconditionally
+        // preferring stale shadow over a populated backing corrupts fresh
+        // MAP_FIXED / exec mappings (klog31), so only fall back to live shadow
+        // for anonymous pages, read-only RELRO re-maps, or zero-backed pages.
         if is_guest_user_addr(addr) {
             let end = addr.saturating_add(len);
-            let mut merged = vec![0u8; len as usize];
+            let mut merged = buf.clone();
             let mut any = false;
             let mut page = addr & !0xfff;
             while page < end {
-                let snap = match KERNEL_STATE.lock() {
-                    Ok(st) => st.as_ref().and_then(|s| {
-                        s.vm.mem.read(page, GUEST_PAGE as usize).ok()
-                            .filter(|b| b.iter().any(|&x| x != 0))
-                    }),
-                    Err(_) => None,
-                };
-                if let Some(bytes) = snap {
-                    let lo = page.max(addr);
-                    let hi = (page + GUEST_PAGE as u64).min(end);
-                    if lo < hi {
+                let lo = page.max(addr);
+                let hi = (page + GUEST_PAGE as u64).min(end);
+                let doff = (lo - addr) as usize;
+                let dlen = (hi - lo) as usize;
+                let backing_zero = dlen == 0 || buf[doff..doff + dlen].iter().all(|&b| b == 0);
+                if _guest_writable == 0 || offset == 0x7ffff000 || backing_zero {
+                    let snap = match KERNEL_STATE.lock() {
+                        Ok(st) => st.as_ref().and_then(|s| {
+                            s.vm.mem.read(page, GUEST_PAGE as usize).ok()
+                                .filter(|b| b.iter().any(|&x| x != 0))
+                        }),
+                        Err(_) => None,
+                    };
+                    if let Some(bytes) = snap {
                         let so = (lo - page) as usize;
                         let eo = (hi - page) as usize;
-                        let doff = (lo - addr) as usize;
                         let n = (eo - so).min(bytes.len().saturating_sub(so));
                         if n > 0 {
                             merged[doff..doff + n].copy_from_slice(&bytes[so..so + n]);
@@ -1088,7 +1091,8 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
                 live = Some(merged);
             }
         }
-        if live.is_none() && is_guest_user_addr(addr) {
+        if live.is_none() && is_guest_user_addr(addr)
+            && (_guest_writable == 0 || offset == 0x7ffff000) {
             // Per-guest-page restore: the re-map comes in 4096-byte guest pages
             // while the preceding unmap was 16384-byte host-page aligned, so a
             // single exact-address lookup misses pages after the first in the
@@ -1122,7 +1126,8 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
         // down without going through darwin_uml_vm_unmap (e.g. a MAP_FIXED host
         // re-map) leaves prot_at()==None even though the data is still legible,
         // and gating here is exactly what missed the second GOT page.
-        if live.is_none() && is_guest_user_addr(addr) {
+        if live.is_none() && is_guest_user_addr(addr)
+            && (_guest_writable == 0 || offset == 0x7ffff000) {
             if let Ok(st) = KERNEL_STATE.lock() {
                 if let Some(state) = st.as_ref() {
                     if let Ok(bytes) = state.vm.mem.read(addr, len as usize) {
