@@ -557,6 +557,14 @@ impl Memory {
         }
     }
 
+    /// Snapshot an interpreter-dirty guest page without clearing the dirty
+    /// bit. Used before a re-map rebuilds the shadow, so EL0 writes that have
+    /// not yet been published to the direct physmap are never lost.
+    pub fn dirty_page_bytes(&self, addr: u64) -> Option<Vec<u8>> {
+        let base = align_down(addr, GUEST_PAGE);
+        self.pages.get(&base).filter(|p| p.dirty).map(|p| p.data.to_vec())
+    }
+
     /// Copy bytes into mapped pages, optionally enforcing `Prot::WRITE`.
     ///
     /// `check_prot = false` is used only while mapping a segment: the loader
@@ -913,6 +921,21 @@ mod tests {
         );
         mem.protect(0xb00000, 4, Prot::RX).unwrap();
         assert_eq!(mem.fetch_u32(0xb00000).unwrap(), 0);
+    }
+
+    #[test]
+    fn dirty_page_bytes_survives_remap_without_clearing_dirty() {
+        let mut mem = Memory::new();
+        mem.map_with_prot(0x1000, vec![0u8; GUEST_PAGE as usize], Prot::RWX)
+            .unwrap();
+        assert!(mem.dirty_page_bytes(0x1000).is_none());
+        mem.write(0x1020, &[0xde, 0xad, 0xbe, 0xef]).unwrap();
+        let snap = mem.dirty_page_bytes(0x1000).unwrap();
+        assert_eq!(&snap[0x20..0x24], &[0xde, 0xad, 0xbe, 0xef]);
+        // Snapshotting must not clear the dirty bit: uaccess still needs to
+        // publish the page if no re-map happens.
+        assert!(mem.take_dirty(0x1000));
+        assert!(!mem.take_dirty(0x1000));
     }
 
     #[test]

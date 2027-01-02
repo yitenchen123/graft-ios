@@ -969,7 +969,48 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
         //   (2) in-place shadow snapshot: covers kernels that re-map WITHOUT a
         //       preceding unmap.
         let mut live: Option<Vec<u8>> = None;
-        if addr >= 0x7000_0000_0000 && _guest_writable == 0 {
+        // Preserve interpreter-dirty EL0 writes across ANY user re-map.
+        // `uaccess` only publishes dirty shadow pages on copy_from_user; a
+        // demand fault, MAP_FIXED or mprotect re-map rebuilds the shadow from
+        // the guest-physical backing and would otherwise silently discard
+        // un-published EL0 writes (observed as an empty std::locale facet
+        // table in libc++.so .bss -> use_facet() throws std::bad_cast and
+        // Android init aborts in phase 2). Merge the live dirty shadow bytes
+        // into buf before the shadow is torn down below.
+        if addr >= 0x7000_0000_0000 {
+            let end = addr.saturating_add(len);
+            let mut merged = vec![0u8; len as usize];
+            let mut any = false;
+            let mut page = addr & !0xfff;
+            while page < end {
+                let snap = match KERNEL_STATE.lock() {
+                    Ok(st) => st.as_ref().and_then(|s| s.vm.mem.dirty_page_bytes(page)),
+                    Err(_) => None,
+                };
+                if let Some(bytes) = snap {
+                    let lo = page.max(addr);
+                    let hi = (page + GUEST_PAGE as u64).min(end);
+                    if lo < hi {
+                        let so = (lo - page) as usize;
+                        let eo = (hi - page) as usize;
+                        let doff = (lo - addr) as usize;
+                        let n = (eo - so).min(bytes.len().saturating_sub(so));
+                        if n > 0 {
+                            merged[doff..doff + n].copy_from_slice(&bytes[so..so + n]);
+                            any = true;
+                        }
+                    }
+                }
+                page = match page.checked_add(GUEST_PAGE as u64) {
+                    Some(p) => p,
+                    None => break,
+                };
+            }
+            if any {
+                live = Some(merged);
+            }
+        }
+        if live.is_none() && addr >= 0x7000_0000_0000 && _guest_writable == 0 {
             // Per-guest-page restore: the re-map comes in 4096-byte guest pages
             // while the preceding unmap was 16384-byte host-page aligned, so a
             // single exact-address lookup misses pages after the first in the
