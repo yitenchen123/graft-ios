@@ -147,6 +147,14 @@ static GOT_RESCUE: Mutex<std::collections::BTreeMap<u64, Vec<u8>>> =
 /// only in `vm.mem`, so aggressive preservation is required to keep the TLS
 /// canary alive (klog30/32 vs klog33).
 static FORK_SEEN: AtomicBool = AtomicBool::new(false);
+/// Non-zero interpreter shadow pages snapshotted from the parent at fork().
+/// Linux COW gives the child fresh physical offsets whose host backing is zero
+/// while the authoritative EL0 bytes live only in `vm.mem`; the fork
+/// unmap/remap sequence can drop individual pages (e.g. pthread_internal_t at
+/// 0x...128 in klog35, whose fields were all zeroed after fork), so re-maps
+/// of zero-backed user pages fall back to this snapshot.
+static FORK_SHADOW: Mutex<std::collections::BTreeMap<u64, Vec<u8>>> =
+    Mutex::new(std::collections::BTreeMap::new());
 
 /// Host shadow VA (4 KiB quarter) -> guest physical offset it backs. Used by
 /// `darwin_uml_vm_drop` to publish dirty quarters written through kernel-space
@@ -1074,13 +1082,22 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
                 let backing_zero = dlen == 0 || buf[doff..doff + dlen].iter().all(|&b| b == 0);
                 if _guest_writable == 0 || offset == 0x7ffff000 || backing_zero
                     || FORK_SEEN.load(Ordering::Relaxed) {
-                    let snap = match KERNEL_STATE.lock() {
+                    let mut snap = match KERNEL_STATE.lock() {
                         Ok(st) => st.as_ref().and_then(|s| {
                             s.vm.mem.read(page, GUEST_PAGE as usize).ok()
                                 .filter(|b| b.iter().any(|&x| x != 0))
                         }),
                         Err(_) => None,
                     };
+                    if snap.is_none() && backing_zero && FORK_SEEN.load(Ordering::Relaxed) {
+                        snap = FORK_SHADOW.lock().ok().and_then(|f| f.get(&page).cloned());
+                        if snap.is_some() {
+                            static F: AtomicI32 = AtomicI32::new(0);
+                            if F.fetch_add(1, Ordering::SeqCst) < 16 {
+                                eprintln!("[diag] FORK-RESTORE page={:#x}", page);
+                            }
+                        }
+                    }
                     if let Some(bytes) = snap {
                         let so = (lo - page) as usize;
                         let eo = (hi - page) as usize;
@@ -1773,8 +1790,11 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                     }
                 }
                 if regs.is_user != 0 && state.vm.cpu.x[8] == 220
-                    && (state.vm.cpu.x[0] & 0x100) == 0
-                    && !FORK_SEEN.load(Ordering::Relaxed) {
+                    && (state.vm.cpu.x[0] & 0x100) == 0 {
+                    let pages = state.vm.mem.snapshot_nonzero_pages();
+                    if let Ok(mut f) = FORK_SHADOW.lock() {
+                        *f = pages.into_iter().collect();
+                    }
                     FORK_SEEN.store(true, Ordering::SeqCst);
                     if let Ok(mut r) = GOT_RESCUE.lock() { r.clear(); }
                     eprintln!("[diag] FORK-SEEN flags={:#x} steps={}",

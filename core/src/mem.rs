@@ -483,6 +483,18 @@ impl Memory {
         self.exec_anywhere = on;
     }
 
+    /// Snapshot all mapped pages that contain non-zero bytes. Used at fork()
+    /// time so a child's zero-backed COW re-maps can recover the parent's
+    /// authoritative EL0 data (TLS, pthread_internal_t, stack, .bss) even when
+    /// the intermediate unmap/remap sequence loses the live shadow page.
+    pub fn snapshot_nonzero_pages(&self) -> Vec<(u64, Vec<u8>)> {
+        self.pages
+            .iter()
+            .filter(|(_, p)| p.data.iter().any(|&b| b != 0))
+            .map(|(&addr, p)| (addr, p.data.to_vec()))
+            .collect()
+    }
+
     pub fn read(&self, addr: u64, len: usize) -> Result<Vec<u8>, MemError> {
         self.read_with_prot(addr, len, Prot::READ)
     }
@@ -947,6 +959,17 @@ mod tests {
         // publish the page if no re-map happens.
         assert!(mem.take_dirty(0x1000));
         assert!(!mem.take_dirty(0x1000));
+    }
+
+    #[test]
+    fn snapshot_nonzero_pages_captures_only_populated_pages() {
+        let mut mem = Memory::new();
+        mem.map_zeroed(0x1000, GUEST_PAGE * 3, Prot::RW).unwrap();
+        mem.write(0x1020, &[0xde, 0xad, 0xbe, 0xef]).unwrap();
+        let snap = mem.snapshot_nonzero_pages();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].0, 0x1000);
+        assert_eq!(&snap[0].1[0x20..0x24], &[0xde, 0xad, 0xbe, 0xef]);
     }
 
     #[test]
