@@ -10,16 +10,20 @@
 use crate::interp::{decode, Insn, Vm};
 use crate::mem::{Prot, GUEST_PAGE};
 use std::ffi::{c_char, c_int, c_ulong, c_void, CStr, CString};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 // Syscall trace for the very first user process (Android init): the index of
 // the syscall awaiting its return value, and that syscall's number.
 static SYSCALL_PENDING: AtomicI32 = AtomicI32::new(-1);
 static SYSCALL_PENDING_NR: AtomicU64 = AtomicU64::new(0);
 static SYSCALL_PENDING_A1: AtomicU64 = AtomicU64::new(0);
-// Ring of the most recent guest BL/BLR call sites and targets, dumped when
-// libc++abi terminates so the C++ exception throw site can be identified.
-static BL_RING: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+// Sequence number of the most recent user syscall, used to correlate call
+// ring entries with the exact point where a C++ exception is thrown.
+static SYSCALL_SEQ: AtomicU32 = AtomicU32::new(0);
+// Long call history (BL/BLR) tagged with the syscall sequence, dumped when
+// libc++abi terminates so the ORIGINAL throw site is not pushed out by the
+// thousands of BLs executed while unwinding through personality routines.
+static BL_RING: Mutex<Vec<(u64, u64, u32)>> = Mutex::new(Vec::new());
 use std::sync::Mutex;
 
 // MAP_ANON is 0x1000 on Darwin (iOS/macOS) but 0x20 on Linux. Select by
@@ -1288,8 +1292,8 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                 } else { None };
                 if let Some(t) = target {
                     if let Ok(mut ring) = BL_RING.lock() {
-                        if ring.len() >= 1200 { ring.drain(..800); }
-                        ring.push((pc, t));
+                        if ring.len() >= 200000 { ring.drain(..100000); }
+                        ring.push((pc, t, SYSCALL_SEQ.load(Ordering::SeqCst)));
                     }
                 }
                 insn
@@ -1425,6 +1429,7 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                     static N: AtomicI32 = AtomicI32::new(0);
                     if regs.is_user != 0 {
                         let n = N.fetch_add(1, Ordering::SeqCst);
+                        SYSCALL_SEQ.store(n as u32, Ordering::SeqCst);
                         if n < 4000 {
                             let x = &state.vm.cpu.x;
                             let nr = x[8] as i64;
@@ -1454,11 +1459,17 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                                 eprintln!("[diag] SYSCALL n={} nr={} a0={:#x} a1={:#x} a2={:#x} a3={:#x} a4={:#x} a5={:#x} pc={:#x} lr={:#x} str=\"{}\"",
                                           n, nr, x[0], x[1], x[2], x[3], x[4], x[5], pc, x[30], extra);
                                 if extra.contains("libc++abi: terminating") || extra.contains("Fatal signal") {
-                                    if let Ok(ring) = BL_RING.lock() {
-                                        eprintln!("[diag] CALL-RING len={} (last {} BL/BLR before fatal)",
-                                                  ring.len(), ring.len());
-                                        for (i, &(from, to)) in ring.iter().enumerate() {
-                                            eprintln!("[diag] CALL {:03}: {:#x} -> {:#x}", i, from, to);
+                                    static DUMPED: AtomicBool = AtomicBool::new(false);
+                                    if !DUMPED.swap(true, Ordering::SeqCst) {
+                                        if let Ok(ring) = BL_RING.lock() {
+                                            let win: Vec<_> = ring.iter()
+                                                .filter(|&&(_, _, s)| s >= 955 && s <= 1005)
+                                                .collect();
+                                            eprintln!("[diag] CALL-RING total={} window={} (syscall seq 955..1005)",
+                                                      ring.len(), win.len());
+                                            for (i, &(from, to, s)) in win.iter().take(2000).enumerate() {
+                                                eprintln!("[diag] CALL {:03} seq={}: {:#x} -> {:#x}", i, s, from, to);
+                                            }
                                         }
                                     }
                                 }
