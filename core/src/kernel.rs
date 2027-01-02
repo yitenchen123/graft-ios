@@ -1739,8 +1739,11 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                                     let canary = rd(tp.wrapping_add(40));
                                     let pcanary = rd(tinfo.wrapping_add(40));
                                     let stack: Vec<u64> = (0..8).map(|i| rd(c.sp.wrapping_add(i * 8))).collect();
-                                    eprintln!("[diag] CANARY-FAIL n={} pc={:#x} lr={:#x} sp={:#x} fp={:#x} x28={:#x} tpidr={:#x} tinfo={:#x} canary={:#x} pcanary={:#x} stack={:016x?}",
-                                              n, pc, c.x[30], c.sp, c.x[29], c.x[28], tp, tinfo, canary, pcanary, stack);
+                                    let fp = c.x[29];
+                                    let fp_words: Vec<u64> = (0..4).map(|i| rd(fp.wrapping_sub((i + 1) * 8))).collect();
+                                    let tinfo_words: Vec<u64> = (0..8).map(|i| rd(tinfo.wrapping_add(i * 8))).collect();
+                                    eprintln!("[diag] CANARY-FAIL n={} pc={:#x} lr={:#x} sp={:#x} fp={:#x} x28={:#x} tpidr={:#x} tinfo={:#x} canary={:#x} pcanary={:#x} stack={:016x?} fp_words={:016x?} tinfo_words={:016x?}",
+                                              n, pc, c.x[30], c.sp, fp, c.x[28], tp, tinfo, canary, pcanary, stack, fp_words, tinfo_words);
                                 }
                                 if extra.contains("libc++abi: terminating") || extra.contains("Fatal signal") {
                                     static DUMPED: AtomicBool = AtomicBool::new(false);
