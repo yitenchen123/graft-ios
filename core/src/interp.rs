@@ -4395,18 +4395,37 @@ fn exec_simdv8(
             }
             out
         }
-        // 8 = PMULL/PMULL2: 64x64 -> 128 carry-less (polynomial) multiply
+        // 8 = PMULL/PMULL2: size=3 is the 1D->1Q form (64x64->128 carry-less),
+        // size=0 is the 8B->8H form (eight independent 8x8->16 carry-less
+        // products packed into 16-bit lanes). Both share the same decode key
+        // once size is masked out, so size must be honoured here.
         8 => {
             let src_off = if high { 64 } else { 0 };
-            let x = (a >> src_off) as u64;
-            let y = (b >> src_off) as u64;
-            let mut prod = 0u128;
-            for bit in 0..64 {
-                if (y >> bit) & 1 != 0 {
-                    prod ^= (x as u128) << bit;
+            if size == 0 {
+                let mut out = 0u128;
+                for i in 0..8u32 {
+                    let x = ((a >> (src_off + i * 8)) & 0xff) as u64;
+                    let y = ((b >> (src_off + i * 8)) & 0xff) as u64;
+                    let mut prod = 0u64;
+                    for bit in 0..8 {
+                        if (y >> bit) & 1 != 0 {
+                            prod ^= x << bit;
+                        }
+                    }
+                    out |= ((prod & 0xffff) as u128) << (i * 16);
                 }
+                out
+            } else {
+                let x = (a >> src_off) as u64;
+                let y = (b >> src_off) as u64;
+                let mut prod = 0u128;
+                for bit in 0..64 {
+                    if (y >> bit) & 1 != 0 {
+                        prod ^= (x as u128) << bit;
+                    }
+                }
+                prod
             }
-            prod
         }
         // 9 = FNEG (vector): flip sign bit of each FP lane
         9 => {
@@ -5696,8 +5715,18 @@ pub fn decode(insn: u32) -> Result<Insn, InterpError> {
         return Ok(Insn::SimdV8 { op: 7, size: 2, q, rn, rm: 0, rd, imm: 0, aux: 0 });
     }
     if three == 0x0e20e000 {
-        // PMULL (Q=0) / PMULL2 (Q=1)
-        return Ok(Insn::SimdV8 { op: 8, size: 3, q, rn, rm, rd, imm: 0, aux: q as u32 });
+        // PMULL (Q=0) / PMULL2 (Q=1). The size field selects the lane form:
+        // 0 => 8B->8H (eight 8x8->16 products), 3 => 1D->1Q (64x64->128).
+        return Ok(Insn::SimdV8 {
+            op: 8,
+            size: (insn >> 22) & 3,
+            q,
+            rn,
+            rm,
+            rd,
+            imm: 0,
+            aux: q as u32,
+        });
     }
     if three == 0x0e20f800 {
         // FNEG (vector)
@@ -7346,6 +7375,51 @@ mod tests {
                 assert_eq!(lane, (i as u16 + 1) >> 1, "ushl right lane {i}");
             }
         }
+    }
+
+    #[test]
+    fn pmull_8h_is_distinct_from_1q() {
+        // Real libcrypto GHASH code uses `pmull v0.8h, v5.8b, v0.8b`
+        // (0x0e20e0a0). The decode key masks out the size field, so the
+        // executor must use the real size bits: 0 = eight 8x8->16 carry-less
+        // products, 3 = one 64x64->128 product.
+        match decode(0x0e20e0a0).unwrap() {
+            Insn::SimdV8 { op: 8, size: 0, q, rn, rm, rd, .. } => {
+                assert_eq!((q, rn, rm, rd), (false, 5, 0, 0));
+            }
+            other => panic!("expected pmull.8h, got {other:?}"),
+        }
+        match decode(0x0eefe08b).unwrap() {
+            Insn::SimdV8 { op: 8, size: 3, q, rn, rm, rd, .. } => {
+                assert_eq!((q, rn, rm, rd), (false, 4, 15, 11));
+            }
+            other => panic!("expected pmull.1q, got {other:?}"),
+        }
+
+        let mut vm = Vm::new();
+        // v5.8b = [0x02, 0x80, 0,0,0,0,0,0], v0.8b = [0x03, 0x02, 0,0,0,0,0,0]
+        vm.cpu.q[5] = 0x0080_02;
+        vm.cpu.q[0] = 0x0002_03;
+        vm.exec_one(decode(0x0e20e0a0).unwrap(), 0).unwrap();
+        // lane0: clmul(0x02,0x03) = 0x02 ^ 0x04 = 0x06
+        // lane1: clmul(0x80,0x02) = 0x100
+        assert_eq!(vm.cpu.q[0], 0x0100_0006, "8H pmull lanes");
+
+        // PMULL2 .8H reads the upper 8 bytes of both sources.
+        match decode(0x4e20e0a0).unwrap() {
+            Insn::SimdV8 { op: 8, size: 0, q, .. } => assert!(q),
+            other => panic!("expected pmull2.8h, got {other:?}"),
+        }
+        vm.cpu.q[5] = 0x02u128 << 64;
+        vm.cpu.q[0] = 0x03u128 << 64;
+        vm.exec_one(decode(0x4e20e0a0).unwrap(), 0).unwrap();
+        assert_eq!(vm.cpu.q[0], 0x06, "pmull2 high bytes");
+
+        // 1D->1Q: 0x8000000000000000 * 0x2 clmul = 0x1_0000000000000000.
+        vm.cpu.q[4] = 0x8000_0000_0000_0000u128;
+        vm.cpu.q[15] = 2;
+        vm.exec_one(decode(0x0eefe08b).unwrap(), 0).unwrap();
+        assert_eq!(vm.cpu.q[11], 0x1_0000_0000_0000_0000u128);
     }
 
     #[test]
