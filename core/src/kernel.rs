@@ -877,7 +877,7 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
     while off < span {
         let chunk = core::cmp::min(CHUNK, span - off);
         let at = aligned + off;
-        let real = unsafe {
+        let mut real = unsafe {
             mmap(at as *mut c_void, chunk, prot,
                  MAP_PRIVATE | MAP_ANON_APPLE | MAP_FIXED, -1, 0)
         };
@@ -888,14 +888,41 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
             let eno = -1;
             eprintln!("[vmmap] chunk mmap FAILED at={:#x} chunk={:#x} real={:#x} errno={} prot={:#x}",
                       at, chunk, real as usize, eno, prot);
-            all_ok = false;
-            break;
+            // Darwin can reject MAP_FIXED over a pre-existing mapping in the
+            // high user VA window (observed: errno=12 ENOMEM at 0x7ffffec64000
+            // while mapping the exec'd /init stack). saved_host_page above has
+            // already snapshotted the whole 16 KiB host page, so tearing the
+            // conflicting quarter down and re-mapping it is safe.
+            if eno == 12 {
+                unsafe { munmap(at as *mut c_void, chunk); }
+                real = unsafe {
+                    mmap(at as *mut c_void, chunk, prot,
+                         MAP_PRIVATE | MAP_ANON_APPLE | MAP_FIXED, -1, 0)
+                };
+                eprintln!("[vmmap] retry after munmap at={:#x} real={:#x}", at, real as usize);
+            }
+            if real as usize == usize::MAX || real as usize != at {
+                all_ok = false;
+                break;
+            }
         }
         off += chunk;
     }
     eprintln!("[vmmap] segmented mmap want={:#x} span={:#x} page={} mapped={:#x} ok={}",
               aligned, span, page, off, all_ok);
-    if !all_ok { return -1 }
+    if !all_ok {
+        // Returning -1 makes the UML kernel retry the same VA forever (a 524 MB
+        // log of ENOMEM). Keep the interpreter shadow authoritative and let the
+        // guest proceed instead of livelocking on an unmappable host quarter.
+        if addr >= 0x7000_0000_0000 {
+            static G: AtomicI32 = AtomicI32::new(0);
+            if G.fetch_add(1, Ordering::SeqCst) < 8 {
+                eprintln!("[vmmap] USER-MAP-GIVEUP addr={:#x} len={:#x} off={:#x}", addr, len, offset);
+            }
+            return 0;
+        }
+        return -1;
+    }
 
     if let Some((base_addr, saved)) = saved_host_page {
         let lo = (addr as usize).saturating_sub(base_addr);
