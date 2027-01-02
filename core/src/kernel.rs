@@ -1288,7 +1288,7 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                 } else { None };
                 if let Some(t) = target {
                     if let Ok(mut ring) = BL_RING.lock() {
-                        if ring.len() >= 400 { ring.drain(..160); }
+                        if ring.len() >= 1200 { ring.drain(..800); }
                         ring.push((pc, t));
                     }
                 }
@@ -1437,6 +1437,11 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                                 66 => diag_iov(&state.vm.mem, x[1], x[2] as usize, 400),
                                 // execve: path in a0
                                 221 => diag_cstr(&state.vm.mem, x[0], 200),
+                                // clone: decode TLS / SETTLS so thread-local
+                                // initialization can be verified offline
+                                220 => format!("CLONE flags={:#x} newsp={:#x} parent_tid={:#x} tls={:#x} child_tid={:#x} settls={} x28={:#x} tpidr={:#x}",
+                                               x[0], x[1], x[2], x[3], x[4], (x[0] & 0x80000) != 0,
+                                               state.vm.cpu.x[28], state.vm.cpu.tls),
                                 _ => String::new(),
                             };
                             SYSCALL_PENDING.store(n, Ordering::SeqCst);
@@ -1475,7 +1480,10 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                     static N: AtomicI32 = AtomicI32::new(0);
                     let n = N.fetch_add(1, Ordering::SeqCst);
                     if n < 12 {
-                        eprintln!("[diag] ILLEGAL pc={:#x} insn={:#010x} is_user={}", pc, word, regs.is_user);
+                        eprintln!("[diag] ILLEGAL pc={:#x} insn={:#010x} is_user={} sp={:#x} lr={:#x} tpidr={:#x} x28={:#x} x0={:#x} x1={:#x}",
+                                  pc, word, regs.is_user, regs.sp, state.vm.cpu.x[30],
+                                  state.vm.cpu.tls, state.vm.cpu.x[28],
+                                  state.vm.cpu.x[0], state.vm.cpu.x[1]);
                         // Dump the surrounding code words so an offline capstone
                         // pass can identify the whole loop and implement every
                         // missing SIMD instruction in one shot instead of one
