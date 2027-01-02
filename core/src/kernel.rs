@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 static SYSCALL_PENDING: AtomicI32 = AtomicI32::new(-1);
 static SYSCALL_PENDING_NR: AtomicU64 = AtomicU64::new(0);
 static SYSCALL_PENDING_A1: AtomicU64 = AtomicU64::new(0);
+static SYSCALL_PENDING_FD: AtomicU64 = AtomicU64::new(0);
+static SYSCALL_PENDING_A2: AtomicU64 = AtomicU64::new(0);
 // Sequence number of the most recent user syscall, used to correlate call
 // ring entries with the exact point where a C++ exception is thrown.
 static SYSCALL_SEQ: AtomicU32 = AtomicU32::new(0);
@@ -1354,8 +1356,33 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
         static M: AtomicI32 = AtomicI32::new(0);
         if regs.is_user != 0 {
             let pending = SYSCALL_PENDING.swap(-1, Ordering::SeqCst);
+            let pending_nr = SYSCALL_PENDING_NR.load(Ordering::SeqCst) as i64;
+            // The guest kernel starts init with fds 0/1/2 closed, so every
+            // fprintf(stderr, ...) returns -EBADF and Android's own logs
+            // (including BoringSSL's AES-GCM KAT expected/calculated hex) are
+            // silently dropped. Bridge fd 2 writes by reporting the requested
+            // length; the payload is already emitted by the syscall trace.
+            if pending >= 0 && (pending_nr == 64 || pending_nr == 66)
+                && SYSCALL_PENDING_FD.load(Ordering::SeqCst) == 2
+                && (state.vm.cpu.x[0] as i64) == -9
+            {
+                let len = if pending_nr == 64 {
+                    SYSCALL_PENDING_A2.load(Ordering::SeqCst)
+                } else {
+                    let mut sum = 0u64;
+                    let iov = SYSCALL_PENDING_A1.load(Ordering::SeqCst);
+                    let cnt = SYSCALL_PENDING_A2.load(Ordering::SeqCst).min(16);
+                    for i in 0..cnt {
+                        if let Ok(v) = state.vm.mem.read_u64(iov.wrapping_add(i * 16 + 8)) {
+                            sum = sum.saturating_add(v);
+                        }
+                    }
+                    sum
+                };
+                state.vm.cpu.x[0] = len;
+            }
             if pending >= 0 && M.fetch_add(1, Ordering::SeqCst) < 4000 {
-                let nr = SYSCALL_PENDING_NR.load(Ordering::SeqCst) as i64;
+                let nr = pending_nr;
                 eprintln!("[diag] SYSRET n={} nr={} x0={:#x}",
                           pending, nr, regs.x[0]);
                 // mmap preview: show exactly what bytes the guest linker sees
@@ -1591,6 +1618,8 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                             SYSCALL_PENDING.store(n, Ordering::SeqCst);
                             SYSCALL_PENDING_NR.store(x[8], Ordering::SeqCst);
                             SYSCALL_PENDING_A1.store(x[1], Ordering::SeqCst);
+                            SYSCALL_PENDING_FD.store(x[0], Ordering::SeqCst);
+                            SYSCALL_PENDING_A2.store(x[2], Ordering::SeqCst);
                             // BoringSSL FIPS KAT prints expected/calculated
                             // ciphertext as raw hex; dump it verbatim so a
                             // mismatch can be classified (zeroed vs corrupted).
