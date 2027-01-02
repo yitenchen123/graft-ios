@@ -1091,17 +1091,19 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
                 live = Some(merged);
             }
         }
-        if live.is_none() && is_guest_user_addr(addr)
-            && (_guest_writable == 0 || offset == 0x7ffff000) {
+        if live.is_none() && is_guest_user_addr(addr) {
             // Per-guest-page restore: the re-map comes in 4096-byte guest pages
             // while the preceding unmap was 16384-byte host-page aligned, so a
             // single exact-address lookup misses pages after the first in the
             // host page. Reassemble buf from every GUEST_PAGE snapshot in
-            // [addr, addr+len), consuming each one-shot entry.
+            // [addr, addr+len), consuming each one-shot entry. Fork's child
+            // unmap+remap of its TLS VMA takes exactly this path with
+            // guest_writable=1 (klog30/32), so the rescue must not be gated on
+            // read-only/anonymous re-maps.
             if let Ok(mut r) = GOT_RESCUE.lock() {
                 let mut page = addr;
                 let end = addr.saturating_add(len);
-                let mut merged = vec![0u8; len as usize];
+                let mut merged = buf.clone();
                 let mut any = false;
                 while page < end {
                     if let Some(bytes) = r.remove(&page) {
@@ -1116,6 +1118,12 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
                     };
                 }
                 if any {
+                    static R: AtomicI32 = AtomicI32::new(0);
+                    if R.fetch_add(1, Ordering::SeqCst) < 16 {
+                        eprintln!("[diag] GOT-RESCUE addr={:#x} len={:#x} nonzero={} head={:02x?}",
+                                  addr, len, merged.iter().filter(|&&b| b != 0).count(),
+                                  &merged[..merged.len().min(8)]);
+                    }
                     live = Some(merged);
                 }
             }
@@ -1126,8 +1134,7 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
         // down without going through darwin_uml_vm_unmap (e.g. a MAP_FIXED host
         // re-map) leaves prot_at()==None even though the data is still legible,
         // and gating here is exactly what missed the second GOT page.
-        if live.is_none() && is_guest_user_addr(addr)
-            && (_guest_writable == 0 || offset == 0x7ffff000) {
+        if live.is_none() && is_guest_user_addr(addr) {
             if let Ok(st) = KERNEL_STATE.lock() {
                 if let Some(state) = st.as_ref() {
                     if let Ok(bytes) = state.vm.mem.read(addr, len as usize) {
@@ -1201,6 +1208,12 @@ pub extern "C" fn darwin_uml_vm_unmap(address: *mut c_void, length: c_ulong) -> 
                         if bytes.iter().any(|&b| b != 0) {
                             if let Ok(mut r) = GOT_RESCUE.lock() {
                                 r.insert(page, bytes);
+                            }
+                            static U: AtomicI32 = AtomicI32::new(0);
+                            if U.fetch_add(1, Ordering::SeqCst) < 16 {
+                                eprintln!("[diag] UNMAP-RESCUE page={:#x} nonzero={} head={:02x?}",
+                                          page, bytes.iter().filter(|&&b| b != 0).count(),
+                                          &bytes[..bytes.len().min(8)]);
                             }
                         }
                     }
