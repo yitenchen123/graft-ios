@@ -1338,17 +1338,30 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                     if pc.wrapping_sub(t) == 0x2b7b8 {
                         let c = &state.vm.cpu;
                         let rd = |a: u64| state.vm.mem.read_u64(a).unwrap_or(u64::MAX);
-                        let x23 = c.x[23];
-                        let fb = rd(x23.wrapping_add(16));
-                        let fe = rd(x23.wrapping_add(24));
+                        // At f138c, use_facet has already overwritten x0 with
+                        // the NULL facet slot (f1348: ldr x0, [x8, x9, lsl #3]).
+                        // x23 still holds locale::__imp_ loaded at f1268.
+                        let imp = c.x[23];
+                        let fb = rd(imp.wrapping_add(16));
+                        let fe = rd(imp.wrapping_add(24));
+                        let n = fe.wrapping_sub(fb) / 8;
                         let idx = rd(c.x[1].wrapping_add(8));
                         let slot = if idx > 0 && idx < 4096 {
                             rd(fb.wrapping_add((idx - 1) * 8))
                         } else { u64::MAX };
-                        eprintln!("[diag] BADCAST-TRACE seq={} pc={:#x} x0={:#x} x19(id)={:#x} x22(tpidr)={:#x} x23(imp)={:#x} imp0={:#x} facets=[{:#x}..{:#x}] n={} id_state={} id_idx={} slot={:#x}",
-                                  SYSCALL_SEQ.load(Ordering::SeqCst), pc, c.x[0], c.x[19], c.x[22],
-                                  x23, rd(x23), fb, fe, fe.wrapping_sub(fb) / 8,
-                                  rd(c.x[1]), idx, slot);
+                        // use_facet: sub sp,#0x60; stp x29,x30,[sp,#32]
+                        // -> saved caller return address lives at sp+40.
+                        let caller = rd(c.sp.wrapping_add(40));
+                        eprintln!("[diag] BADCAST-TRACE seq={} pc={:#x} caller={:#x} imp={:#x} imp0={:#x} imp8={:#x} facets=[{:#x}..{:#x}] n={} id={:#x} id_state={:#x} id_idx={} slot={:#x}",
+                                  SYSCALL_SEQ.load(Ordering::SeqCst), pc, caller, imp,
+                                  rd(imp), rd(imp.wrapping_add(8)), fb, fe, n,
+                                  c.x[1], rd(c.x[1]), idx, slot);
+                        // Full facet table: a single NULL means one uninstalled
+                        // facet; a contiguous zero run means lost .bss writes.
+                        for i in 0..n.min(48) {
+                            eprintln!("[diag] FACET[{}]={:#x}", i + 1,
+                                      rd(fb.wrapping_add(i * 8)));
+                        }
                     }
                     if let Ok(mut ring) = BL_RING.lock() {
                         if ring.len() >= 200000 { ring.drain(..100000); }
