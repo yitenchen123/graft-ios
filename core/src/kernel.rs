@@ -56,9 +56,22 @@ const EVENT_FATAL: i32 = -1;
 const FAULT_WRITE: i32 = 2;
 const FAULT_EXECUTE: i32 = 16;
 // A guest user-space pc below this bound is not a legitimate mmap address
-// on Android (all ET_DYN images load at 0x7fff...). Such a value is a
-// link-time VA that missed its load base; see LINKVA-RESCUE below.
+// on Android (ET_DYN images load at 0x5555... or 0x7fff...). Such a value is
+// a link-time VA that missed its load base; see LINKVA-RESCUE below.
 const LINKVA_MAX: u64 = 0x1_0000_0000;
+// Separate the native UML kernel's host address space from guest TTBR0 user
+// VAs. The guest physmem window starts at UML_PHYSMEM_BASE=0xc00000000 (48 GB)
+// and the kernel image/vmalloc slots sit below 1 TB, while Linux ASLR puts
+// user ELF/stack/mmap mappings at 0x5555... (93 TB) or 0x7fff... (140 TB).
+// Using 0x7000_0000_0000 (112 TB) as the cutoff silently excluded 0x5555...
+// mappings from uaccess shadow publishing, GOT/RELRO preservation, unmap
+// rescue and anonymous-page handling; /init then lost its re-linked
+// .init_array on mprotect and jumped to the unrelocated VA 0x7b2c4.
+const GUEST_USER_MIN: u64 = 0x0000_0100_0000_0000;
+#[inline]
+fn is_guest_user_addr(addr: u64) -> bool {
+    addr >= GUEST_USER_MIN && addr < 0xffff_8000_0000_0000
+}
 // UML_ARM64_FAULT_PAGE (arch/arm64/um/shared/sysdep/faultinfo.h). UML's segv()
 // only demand-pages a fault when SEGV_IS_FIXABLE(fi) is true, i.e.
 // fi.trap_no == 14. The interpreter's fault_event must set trap_number to
@@ -625,7 +638,7 @@ pub extern "C" fn darwin_uml_vm_discard_if_stale(addr: c_ulong, fd: c_int, off: 
     let base = UML_PHYSMEM_BASE.load(Ordering::Relaxed);
     if base == 0 || off >= 0x8_0000_0000 { return 0; }
     let va = (addr as u64) & !0xfff;
-    if va < 0x7000_0000_0000 { return 0; }
+    if !is_guest_user_addr(va) { return 0; }
 
     // UML passes UMM_ANON (0x7ffff000) as the phys offset for EVERY anonymous
     // user mapping; it is a sentinel, not a distinct physical page. Writing
@@ -777,7 +790,7 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
     // Guest user-space mappings live at high VAs (0x7fff...). Trace those
     // specifically: exec'd ELF segments must be mirrored into vm.mem or the
     // interpreter faults on the first fetch.
-    if addr >= 0x7000_0000_0000 {
+    if is_guest_user_addr(addr) {
         static U: AtomicI32 = AtomicI32::new(0);
         if U.fetch_add(1, Ordering::SeqCst) < 1200 {
             eprintln!("[diag] vm_map USER addr={:#x} len={:#x} fd={} off={:#x} prot={:#x} guest_code={} guest_writable={}",
@@ -914,7 +927,7 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
         // Returning -1 makes the UML kernel retry the same VA forever (a 524 MB
         // log of ENOMEM). Keep the interpreter shadow authoritative and let the
         // guest proceed instead of livelocking on an unmappable host quarter.
-        if addr >= 0x7000_0000_0000 {
+        if is_guest_user_addr(addr) {
             static G: AtomicI32 = AtomicI32::new(0);
             if G.fetch_add(1, Ordering::SeqCst) < 8 {
                 eprintln!("[vmmap] USER-MAP-GIVEUP addr={:#x} len={:#x} off={:#x}", addr, len, offset);
@@ -948,7 +961,7 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
 
     // Fill from the backing mem_fd when it is small (boot data, stub pages).
     // Large guest-RAM maps are left zero-filled (macOS faults pages in lazily).
-    if len <= 16 * 1024 * 1024 && (fd >= 0 || addr < 0x7000_0000_0000) {
+    if len <= 16 * 1024 * 1024 && (fd >= 0 || !is_guest_user_addr(addr)) {
         let mut buf = vec![0u8; len as usize];
         // UMM_ANON (0x7ffff000) is a shared sentinel offset used for EVERY
         // anonymous user mapping, never a real file/physmap offset.
@@ -963,7 +976,7 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
         // on that fd returns 0, leaving the shadow page all zeros. When the
         // fd yielded nothing, read the bytes straight from the host mirror
         // of that physical page. Apply to all guest user-space mappings
-        // (addr >= 0x7000_0000_0000); only adopt bytes that are non-zero so
+        // (is_guest_user_addr(addr)); only adopt bytes that are non-zero so
         // a genuinely zero backing page never clobbers content already
         // written by sync_from_buffer (e.g. the initial stack).
         if got <= 0 || buf.iter().all(|&b| b == 0) {
@@ -988,7 +1001,7 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
         }
         // Track kernel-space shadow quarters so darwin_uml_vm_drop can publish
         // writes made through vmap/kmap aliases back to the direct physmap.
-        if addr < 0x7000_0000_0000 && UML_PHYSMEM_BASE.load(Ordering::Relaxed) != 0
+        if !is_guest_user_addr(addr) && UML_PHYSMEM_BASE.load(Ordering::Relaxed) != 0
             && offset < 0x8_0000_0000_0000
         {
             if let Ok(mut map) = SHADOW_PHYS.lock() {
@@ -1002,7 +1015,7 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
         }
         {
             static G: AtomicI32 = AtomicI32::new(0);
-            if addr >= 0x7000_0000_0000 && G.fetch_add(1, Ordering::SeqCst) < 1200 {
+            if is_guest_user_addr(addr) && G.fetch_add(1, Ordering::SeqCst) < 1200 {
                 let head = &buf[..buf.len().min(8)];
                 eprintln!("[diag] vm_map USER-FILL addr={:#x} fd={} off={:#x} len={:#x} got={} code={} head={:02x?} base={:#x}",
                           addr, fd, offset, len, got, _guest_code, head, UML_PHYSMEM_BASE.load(Ordering::Relaxed));
@@ -1035,7 +1048,7 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
         // table in libc++.so .bss -> use_facet() throws std::bad_cast and
         // Android init aborts in phase 2). Merge the live dirty shadow bytes
         // into buf before the shadow is torn down below.
-        if addr >= 0x7000_0000_0000 {
+        if is_guest_user_addr(addr) {
             let end = addr.saturating_add(len);
             let mut merged = vec![0u8; len as usize];
             let mut any = false;
@@ -1078,7 +1091,7 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
                 live = Some(merged);
             }
         }
-        if live.is_none() && addr >= 0x7000_0000_0000
+        if live.is_none() && is_guest_user_addr(addr)
             && (_guest_writable == 0 || offset == 0x7ffff000) {
             // Per-guest-page restore: the re-map comes in 4096-byte guest pages
             // while the preceding unmap was 16384-byte host-page aligned, so a
@@ -1113,7 +1126,7 @@ pub extern "C" fn darwin_uml_vm_map(address: *mut c_void, fd: c_int, offset: u64
         // down without going through darwin_uml_vm_unmap (e.g. a MAP_FIXED host
         // re-map) leaves prot_at()==None even though the data is still legible,
         // and gating here is exactly what missed the second GOT page.
-        if live.is_none() && addr >= 0x7000_0000_0000
+        if live.is_none() && is_guest_user_addr(addr)
             && (_guest_writable == 0 || offset == 0x7ffff000) {
             if let Ok(st) = KERNEL_STATE.lock() {
                 if let Some(state) = st.as_ref() {
@@ -1174,7 +1187,7 @@ pub extern "C" fn darwin_uml_vm_unmap(address: *mut c_void, length: c_ulong) -> 
     // linker-written GOT. Only small user pages (<= 64 KiB) are snapshotted to
     // avoid capturing large mmap/unmap teardowns (stack/heap reservation) and
     // to keep the B-tree bounded.
-    if addr >= 0x7000_0000_0000 && len > 0 && len <= 64 * 1024 {
+    if is_guest_user_addr(addr) && len > 0 && len <= 64 * 1024 {
         if let Ok(st) = KERNEL_STATE.lock() {
             if let Some(state) = st.as_ref() {
                 // Snapshot per GUEST_PAGE (4096) keyed by page base, matching
@@ -1418,7 +1431,7 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                           pending, nr, regs.x[0]);
                 // mmap preview: show exactly what bytes the guest linker sees
                 // in a file-backed ELF fragment right after the syscall.
-                if nr == 222 && regs.x[0] >= 0x7000_0000_0000 && regs.x[0] < 0x8000_0000_0000 {
+                if nr == 222 && is_guest_user_addr(regs.x[0]) {
                     static MP: AtomicI32 = AtomicI32::new(0);
                     if MP.fetch_add(1, Ordering::SeqCst) < 260 {
                         if let Ok(head) = state.vm.mem.read(regs.x[0], 48) {
@@ -1589,7 +1602,7 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                             let fixed = base.wrapping_add(pc);
                             // Sanity: the redirected VA must be a plausible
                             // user address and must be executable/mappable.
-                            if fixed > pc && fixed >= 0x7000_0000_0000 {
+                            if fixed > pc && is_guest_user_addr(fixed) {
                                 // Guard against a rescue loop on the same bad
                                 // pc resolving to the same fixed target with
                                 // no forward progress: allow a bounded number
@@ -1821,7 +1834,7 @@ pub extern "C" fn darwin_uml_enter_guest(register_ptr: *mut c_void, fp_registers
                 if regs.is_user != 0 && addr != 0 && addr < LINKVA_MAX && addr >= 0x1_0000 {
                     if let Some(base) = find_guest_elf_base(&state.vm, pc) {
                         let fixed = base.wrapping_add(addr);
-                        if fixed > addr && fixed >= 0x7000_0000_0000 {
+                        if fixed > addr && is_guest_user_addr(fixed) {
                             static DATA_LV: std::sync::Mutex<std::collections::BTreeMap<u64, u32>> =
                                 std::sync::Mutex::new(std::collections::BTreeMap::new());
                             let mut allow = true;
@@ -2890,10 +2903,23 @@ mod tests {
 
         let fixed = found.wrapping_add(bad_pc);
         assert_eq!(fixed, base + bad_pc);
-        assert!(fixed > bad_pc && fixed >= 0x7000_0000_0000,
+        assert!(fixed > bad_pc && is_guest_user_addr(fixed),
                 "redirected VA must be a plausible user address");
 
         // A bogus LR in unmapped low memory must not yield a base.
         assert!(find_guest_elf_base(&vm, 0x197a00).is_none());
+    }
+
+    #[test]
+    fn guest_user_addr_covers_5555_aslr_and_excludes_physmem() {
+        // Real /init load base and stack from klog28, plus 0x7fff... mappings.
+        assert!(is_guest_user_addr(0x5555_68da_8000));
+        assert!(is_guest_user_addr(0x7fff_b526_c000));
+        assert!(is_guest_user_addr(0x7000_0000_1000));
+        // Native UML kernel image and guest physmem window (UML_PHYSMEM_BASE).
+        assert!(!is_guest_user_addr(0xc000_0000));
+        assert!(!is_guest_user_addr(0xc01c_0000));
+        assert!(!is_guest_user_addr(0xcc08_0000));
+        assert!(!is_guest_user_addr(0xffff_8000_0000_0000));
     }
 }
